@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "classification": "synthetic-laboratory-only",
+  "name": "C-exact-separate",
+  "regions": [
+    {
+      "va": 341114880,
+      "pa": 402653184,
+      "size": 33755136,
+      "owner": "laboratory-separate-backing",
+      "role": "Native pmap observed page-table pool; synthetic translation candidate",
+      "initial_byte": 167
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "enabled": true,
+  "classification": "synthetic-laboratory-only",
+  "va": 18446603336221831168,
+  "pa": 520093696,
+  "size": 4096,
+  "writable": false,
+  "executable": false,
+  "user": false,
+  "overrides": [
+    {
+      "offset": 1750,
+      "bytes_hex": "02"
+    },
+    {
+      "offset": 1752,
+      "bytes_hex": "08"
+    }
+  ],
+  "name": "C-flag-bit",
+  "pattern": "zero",
+  "hypothesis": "Copied bytes at VA +6d6 and +6d8 satisfy TEST bit1 and TEST mask78 in original 808c49e6..4a01; compare resulting native flag at 841bee68 with B."
+}

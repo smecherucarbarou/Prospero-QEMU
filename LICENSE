@@ -1,0 +1,54 @@
+MIT License
+
+Copyright (c) 2026 Prospero-QEMU contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+License Exceptions and Third-Party Notices
+================================================================================
+
+1. GPL-2.0-or-later Components (prospero/qemu/tree and qemu-overlay)
+   The following QEMU device models, machine definitions, CPU/target fragments,
+   build fragments, and TCG plugins are licensed under the GNU General Public
+   License, version 2 or later (SPDX-License-Identifier: GPL-2.0-or-later), as
+   specified in those files. The full text of GPL-2.0 is provided in
+   LICENSES/GPL-2.0-or-later.txt.
+
+   - prospero/qemu/tree/** (all C/H sources, meson.build, and contrib/plugins/prospero-mon.c)
+   - qemu-overlay/hw/char/ps5-titania-uart.c
+   - qemu-overlay/hw/char/trace-events.fragment
+   - qemu-overlay/hw/misc/ps5-mp4-assist.c
+   - qemu-overlay/hw/misc/ps5-native-budget.c
+   - qemu-overlay/hw/misc/ps5lab-irq-timer.c
+   - qemu-overlay/target/i386/ps5-cpuid-personality.inc
+   - qemu-overlay/target/i386/ps5-native-tsc-receipt.inc
+   - qemu-overlay/target/i386/ps5-xcr0-readback.inc
+
+2. QEMU Patch Series (prospero/qemu/patches and qemu-overlay/patches)
+   Patches under prospero/qemu/patches/*.patch and qemu-overlay/patches/*.patch
+   modify upstream QEMU files (pinned in tools.lock.json to QEMU v11.0.0,
+   commit 98b060da3a4f92b2a994ead5b16a87e783baf77c) and retain the licenses of
+   the respective upstream QEMU files (predominantly GPL-2.0-or-later). They
+   are not relicensed under MIT.
+
+3. Third-Party Components and References
+   External dependencies fetched at build or research time (such as QEMU and
+   Khronos Vulkan-Headers) retain their original upstream licenses. See
+   THIRD_PARTY_NOTICES.md for full attribution and license details.

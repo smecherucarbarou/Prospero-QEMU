@@ -1,0 +1,16 @@
+{
+  "distribution": "Alpine Linux",
+  "version": "3.24.4",
+  "architecture": "x86_64",
+  "iso_url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-virt-3.24.4-x86_64.iso",
+  "iso_bytes": 70254592,
+  "iso_sha256": "157d353f8e54252cad2d9812a0d56bb7fa2231fc154a110e1d180d7480ef8b4f",
+  "machine": "pc-i440fx-11.0",
+  "cpu": "EPYC",
+  "cpus": 2,
+  "memory_mib": 512,
+  "disk_bytes": 67108864,
+  "timeout_seconds": 180,
+  "log_limit_bytes": 16777216,
+  "boot_command": "virt console=ttyS0,115200 loglevel=7"
+}

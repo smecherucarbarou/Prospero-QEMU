@@ -1,0 +1,69 @@
+# Local dependencies and build outputs
+/third_party/
+/build/
+/dist/
+/runs/
+/inputs/
+/firmware/
+/research/
+/evidence/
+/dumps/
+/captures/
+/cache/
+
+# Firmware, executables and disk images
+*.elf
+*.self
+*.sprx
+*.prx
+*.pup
+*.pkg
+*.bin
+*.rom
+*.img
+*.iso
+*.vhd
+*.vhdx
+*.qcow2
+*.exe
+*.dll
+*.obj
+*.o
+*.a
+*.lib
+
+# Archives and runtime captures
+*.zip
+*.7z
+*.rar
+*.gz
+*.dump
+*.dmp
+*.log
+
+# Credentials
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+/secrets/
+/keys/
+/credentials/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Temporary files
+*.tmp
+*.bak
+.commitmsg*.txt
+.cm4.txt
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/

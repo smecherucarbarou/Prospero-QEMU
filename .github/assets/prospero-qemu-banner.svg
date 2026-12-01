@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 200" width="960" height="200" role="img" aria-label="Prospero-QEMU">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="55%" stop-color="#111a33"/>
+      <stop offset="100%" stop-color="#0d1b2a"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="200" rx="14" fill="url(#bg)"/>
+  <rect x="0" y="194" width="960" height="6" fill="url(#accent)"/>
+  <g transform="translate(54,44)" fill="none" stroke="url(#accent)" stroke-width="3">
+    <rect x="0" y="0" width="112" height="112" rx="16"/>
+    <rect x="20" y="20" width="72" height="72" rx="8" stroke-opacity="0.7"/>
+    <path d="M40 56h32M56 40v32" stroke-linecap="round"/>
+    <path d="M-12 28h12M-12 56h12M-12 84h12M112 28h12M112 56h12M112 84h12M28-12v12M56-12v12M84-12v12M28 112v12M56 112v12M84 112v12" stroke-opacity="0.55" stroke-linecap="round"/>
+  </g>
+  <text x="204" y="96" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="46" font-weight="700" fill="#f8fafc" letter-spacing="-0.5">Prospero-QEMU</text>
+  <text x="206" y="132" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="18" fill="#94a3b8">Experimental Full-System PlayStation 5 Hardware Emulation on QEMU v11.0.0</text>
+  <text x="206" y="160" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#38bdf8">x86-64 Zen 2 · SoC &amp; PCIe Fabric · Titania / Salina · Plaintext ELF Compatibility</text>
+</svg>

@@ -1,0 +1,445 @@
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -2188,6 +2188,12 @@
+     uint64_t tsc_offset;
+     /* Experimental architectural TSC offset, separate from SVM offset. */
+     uint64_t ps5lab_tsc_offset;
++    /* Opt-in, limited AMD legacy LBR model. Not architectural LBR Stack. */
++    uint64_t ps5lab_debugctl;
++    uint64_t ps5lab_lastbranch_from;
++    uint64_t ps5lab_lastbranch_to;
++    uint64_t ps5lab_lastint_from;
++    uint64_t ps5lab_lastint_to;
+     uint64_t intercept;
+     uint16_t intercept_cr_read;
+     uint16_t intercept_cr_write;
+@@ -2363,6 +2369,8 @@
+     bool expose_tcg;
+     bool ps5lab_tsc_msr;
+     bool ps5lab_strict_msr;
++    bool ps5lab_amd_lbr;
++    bool ps5lab_lbr_loaded;
+     bool migratable;
+     bool migrate_smi_count;
+     bool migrate_error_code;
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -9901,6 +9901,13 @@
+     Error *local_err = NULL;
+     unsigned requested_lbr_fmt;
+ 
++    if (cpu->ps5lab_amd_lbr &&
++        (!tcg_enabled() || !cpu->ps5lab_strict_msr || !IS_AMD_CPU(env) ||
++         x86_cpu_family(env->cpuid_version) != 0x17)) {
++        error_setg(errp, "x-ps5lab-amd-lbr requires TCG, strict MSR and AMD Family 17h");
++        return;
++    }
++
+ #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+     /* Use pc-relative instructions in system-mode */
+     tcg_cflags_set(cs, CF_PCREL);
+@@ -10652,6 +10659,7 @@
+     DEFINE_PROP_BOOL("tcg-cpuid", X86CPU, expose_tcg, true),
+     DEFINE_PROP_BOOL("x-ps5lab-tsc-msr", X86CPU, ps5lab_tsc_msr, false),
+     DEFINE_PROP_BOOL("x-ps5lab-strict-msr", X86CPU, ps5lab_strict_msr, false),
++    DEFINE_PROP_BOOL("x-ps5lab-amd-lbr", X86CPU, ps5lab_amd_lbr, false),
+     DEFINE_PROP_BOOL("x-migrate-smi-count", X86CPU, migrate_smi_count,
+                      true),
+     DEFINE_PROP_BOOL("x-migrate-error-code", X86CPU, migrate_error_code, true),
+--- a/target/i386/machine.c
++++ b/target/i386/machine.c
+@@ -310,12 +310,24 @@
+     return 0;
+ }
+ 
++static int cpu_pre_load(void *opaque)
++{
++    X86CPU *cpu = opaque;
++    cpu->ps5lab_lbr_loaded = false;
++    return 0;
++}
++
+ static int cpu_post_load(void *opaque, int version_id)
+ {
+     X86CPU *cpu = opaque;
+     CPUState *cs = CPU(cpu);
+     CPUX86State *env = &cpu->env;
+     int i;
++
++    if (cpu->ps5lab_amd_lbr && !cpu->ps5lab_lbr_loaded) {
++        error_report("Missing experimental AMD LBR migration state");
++        return -EINVAL;
++    }
+ 
+     if (env->tsc_khz && env->user_tsc_khz &&
+         env->tsc_khz != env->user_tsc_khz) {
+@@ -1560,6 +1572,38 @@
+     }
+ };
+ 
++static bool ps5lab_lbr_needed(void *opaque)
++{
++    return X86_CPU(opaque)->ps5lab_amd_lbr;
++}
++
++static int ps5lab_lbr_post_load(void *opaque, int version_id)
++{
++    X86CPU *cpu = opaque;
++    if (!cpu->ps5lab_amd_lbr || (cpu->env.ps5lab_debugctl & ~UINT64_C(0x3d))) {
++        error_report("Incompatible experimental AMD LBR migration configuration");
++        return -EINVAL;
++    }
++    cpu->ps5lab_lbr_loaded = true;
++    return 0;
++}
++
++static const VMStateDescription vmstate_ps5lab_lbr = {
++    .name = "cpu/ps5lab-amd-lbr",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = ps5lab_lbr_needed,
++    .post_load = ps5lab_lbr_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT64(env.ps5lab_debugctl, X86CPU),
++        VMSTATE_UINT64(env.ps5lab_lastbranch_from, X86CPU),
++        VMSTATE_UINT64(env.ps5lab_lastbranch_to, X86CPU),
++        VMSTATE_UINT64(env.ps5lab_lastint_from, X86CPU),
++        VMSTATE_UINT64(env.ps5lab_lastint_to, X86CPU),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ /* Experimental mode is opt-in; absent subsection preserves the stock format. */
+ static bool ps5lab_msr_needed(void *opaque)
+ {
+@@ -1787,6 +1831,7 @@
+     .version_id = 12,
+     .minimum_version_id = 11,
+     .pre_save = cpu_pre_save,
++    .pre_load = cpu_pre_load,
+     .post_load = cpu_post_load,
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINTTL_SUB_ARRAY(env.regs, X86CPU, 0, CPU_NB_REGS),
+@@ -1926,6 +1971,7 @@
+         &vmstate_msr_xfd,
+         &vmstate_msr_hwcr,
+         &vmstate_ps5lab_msr,
++        &vmstate_ps5lab_lbr,
+ #ifdef TARGET_X86_64
+         &vmstate_msr_fred,
+         &vmstate_amx_xtile,
+--- a/target/i386/helper.h
++++ b/target/i386/helper.h
+@@ -210,3 +210,6 @@
+ #include "tcg/ops_sse_header.h.inc"
+ 
+ DEF_HELPER_1(rdrand, tl, env)
++#ifndef CONFIG_USER_ONLY
++DEF_HELPER_3(ps5lab_lbr_branch, void, env, tl, tl)
++#endif
+--- a/target/i386/tcg/helper-tcg.h
++++ b/target/i386/tcg/helper-tcg.h
+@@ -21,6 +21,11 @@
+ #define I386_HELPER_TCG_H
+ 
+ #include "qemu/host-utils.h"
++
++#ifndef CONFIG_USER_ONLY
++void x86_ps5lab_lbr_exception(CPUX86State *env, int vector, int is_int,
++                             int is_hw, target_ulong from);
++#endif
+ 
+ /* Maximum instruction code size */
+ #define TARGET_MAX_INSN_SIZE 16
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -153,6 +153,44 @@
+ }
+ #endif
+ 
++void helper_ps5lab_lbr_branch(CPUX86State *env, target_ulong from,
++                             target_ulong to)
++{
++    if (!env_archcpu(env)->ps5lab_amd_lbr || !(env->ps5lab_debugctl & 1)) {
++        return;
++    }
++#ifdef TARGET_X86_64
++    if ((env->hflags & HF_CS64_MASK) &&
++        (target_ulong)sextract64(to, 0, (env->cr[4] & CR4_LA57_MASK) ? 57 : 48) != to) {
++        return; /* A noncanonical target cannot retire a branch. */
++    }
++#endif
++    env->ps5lab_lastbranch_from = from;
++    env->ps5lab_lastbranch_to = to;
++}
++
++void x86_ps5lab_lbr_exception(CPUX86State *env, int vector, int is_int,
++                             int is_hw, target_ulong from)
++{
++    if (!env_archcpu(env)->ps5lab_amd_lbr) {
++        return;
++    }
++    if (!is_int && !is_hw && vector == EXCP01_DB) {
++        /* Includes ICEBP. #DB freezes all four records. */
++        env->ps5lab_debugctl &= ~UINT64_C(3);
++        return;
++    }
++    if (env->ps5lab_debugctl & 1) {
++        if (is_int || is_hw || vector != EXCP12_MCHK) {
++            /* Preserve the preceding branch, before recording delivery. */
++            env->ps5lab_lastint_from = env->ps5lab_lastbranch_from;
++            env->ps5lab_lastint_to = env->ps5lab_lastbranch_to;
++        }
++        env->ps5lab_lastbranch_from = from;
++        env->ps5lab_lastbranch_to = env->eip;
++    }
++}
++
+ void helper_wrmsr(CPUX86State *env)
+ {
+     uint64_t val;
+@@ -164,6 +202,23 @@
+         ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
+ 
+     switch ((uint32_t)env->regs[R_ECX]) {
++    case 0x1d9: /* AMD Family 17h DebugCtl; experimental LBR subset. */
++        if (!env_archcpu(env)->ps5lab_amd_lbr) {
++            goto unhandled_write;
++        }
++        /* LBR and inert PBi only. BTF is unsupported, NOT a reserved bit.
++         * Unknown controls conservatively fault; this is not full DebugCtl.
++         */
++        if (val & ~UINT64_C(0x3d)) {
++            goto error;
++        }
++        env->ps5lab_debugctl = val;
++        break;
++    case 0x1db ... 0x1de:
++        if (!env_archcpu(env)->ps5lab_amd_lbr) {
++            goto unhandled_write;
++        }
++        goto error; /* Read-only, including writes of zero. */
+     case MSR_IA32_TSC:
+         if (!env_archcpu(env)->ps5lab_tsc_msr) {
+             goto unhandled_write;
+@@ -379,6 +434,19 @@
+     cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 0, GETPC());
+ 
+     switch ((uint32_t)env->regs[R_ECX]) {
++    case 0x1d9:
++    case 0x1db ... 0x1de:
++        if (!x86_cpu->ps5lab_amd_lbr) {
++            goto unhandled_read;
++        }
++        switch ((uint32_t)env->regs[R_ECX]) {
++        case 0x1d9: val = env->ps5lab_debugctl; break;
++        case 0x1db: val = env->ps5lab_lastbranch_from; break;
++        case 0x1dc: val = env->ps5lab_lastbranch_to; break;
++        case 0x1dd: val = env->ps5lab_lastint_from; break;
++        default: val = env->ps5lab_lastint_to; break;
++        }
++        break;
+     case MSR_IA32_TSC:
+         if (!x86_cpu->ps5lab_tsc_msr) {
+             goto unhandled_read;
+--- a/target/i386/tcg/seg_helper.c
++++ b/target/i386/tcg/seg_helper.c
+@@ -1194,6 +1194,7 @@
+ {
+     CPUX86State *env = &cpu->env;
+     uint64_t last_pc = env->eip + env->segs[R_CS].base;
++    target_ulong lbr_from = env->eip;
+ 
+     if (qemu_loglevel_mask(CPU_LOG_INT)) {
+         if ((env->cr[0] & CR0_PE_MASK)) {
+@@ -1267,6 +1268,9 @@
+ #endif
+ 
+     qemu_plugin_vcpu_interrupt_cb(CPU(cpu), last_pc);
++#ifndef CONFIG_USER_ONLY
++    x86_ps5lab_lbr_exception(env, intno, is_int, is_hw, lbr_from);
++#endif
+ }
+ 
+ void do_interrupt_x86_hardirq(CPUX86State *env, int intno, int is_hw)
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -114,6 +114,7 @@
+ #endif
+     bool vex_w; /* used by AVX even on 32-bit processors */
+     bool jmp_opt; /* use direct block chaining for direct jumps */
++    bool ps5lab_lbr;
+     bool cc_op_dirty;
+ 
+     CCOp cc_op;  /* current CC operation */
+@@ -595,6 +596,27 @@
+ /* Compute SEG:REG into DEST.  SEG is selected from the override segment
+    (OVR_SEG) and the default segment (DEF_SEG).  OVR_SEG may be -1 to
+    indicate no override.  */
++static void gen_ps5lab_lbr(DisasContext *s, TCGv from, TCGv to)
++{
++#ifndef CONFIG_USER_ONLY
++    if (s->ps5lab_lbr) {
++        gen_helper_ps5lab_lbr_branch(tcg_env, from, to);
++    }
++#endif
++}
++
++static void gen_ps5lab_lbr_rel(DisasContext *s, MemOp ot, int diff)
++{
++    if (s->ps5lab_lbr) {
++        TCGv target = tcg_temp_new();
++        tcg_gen_addi_tl(target, eip_next_tl(s), diff);
++        if (!CODE64(s)) {
++            tcg_gen_andi_tl(target, target, ot == MO_16 ? 0xffff : 0xffffffff);
++        }
++        gen_ps5lab_lbr(s, eip_cur_tl(s), target);
++    }
++}
++
+ static void gen_lea_v_seg_dest(DisasContext *s, MemOp aflag, TCGv dest, TCGv a0,
+                                int def_seg, int ovr_seg)
+ {
+@@ -1714,6 +1736,7 @@
+     gen_jmp_rel_csize(s, 0, 1);
+ 
+     gen_set_label(taken);
++    gen_ps5lab_lbr_rel(s, s->dflag, diff);
+     gen_jmp_rel(s, s->dflag, diff, 0);
+ }
+ 
+@@ -1777,6 +1800,7 @@
+ 
+ static void gen_far_call(DisasContext *s)
+ {
++    TCGv lbr_from = eip_cur_tl(s);
+     TCGv_i32 new_cs = tcg_temp_new_i32();
+     tcg_gen_trunc_tl_i32(new_cs, s->T1);
+     if (PE(s) && !VM86(s)) {
+@@ -1790,11 +1814,13 @@
+                               tcg_constant_i32(s->dflag - 1),
+                               eip_next_i32(s));
+     }
++    gen_ps5lab_lbr(s, lbr_from, cpu_eip);
+     s->base.is_jmp = DISAS_JUMP;
+ }
+ 
+ static void gen_far_jmp(DisasContext *s)
+ {
++    TCGv lbr_from = eip_cur_tl(s);
+     if (PE(s) && !VM86(s)) {
+         TCGv_i32 new_cs = tcg_temp_new_i32();
+         tcg_gen_trunc_tl_i32(new_cs, s->T1);
+@@ -1804,6 +1830,7 @@
+         gen_op_movl_seg_real(s, R_CS, s->T1);
+         gen_op_jmp_v(s, s->T0);
+     }
++    gen_ps5lab_lbr(s, lbr_from, cpu_eip);
+     s->base.is_jmp = DISAS_JUMP;
+ }
+ 
+@@ -3477,6 +3504,11 @@
+     dc->cpuid_7_0_ecx_features = env->features[FEAT_7_0_ECX];
+     dc->cpuid_7_1_eax_features = env->features[FEAT_7_1_EAX];
+     dc->cpuid_xsave_features = env->features[FEAT_XSAVE];
++#ifndef CONFIG_USER_ONLY
++    dc->ps5lab_lbr = X86_CPU(cpu)->ps5lab_amd_lbr;
++#else
++    dc->ps5lab_lbr = false;
++#endif
+     dc->jmp_opt = !((cflags & CF_NO_GOTO_TB) ||
+                     (flags & (HF_RF_MASK | HF_TF_MASK | HF_INHIBIT_IRQ_MASK)));
+ 
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -2271,12 +2271,14 @@
+ 
+ static void gen_IRET(DisasContext *s, X86DecodedInsn *decode)
+ {
++    TCGv lbr_from = eip_cur_tl(s);
+     if (!PE(s) || VM86(s)) {
+         gen_helper_iret_real(tcg_env, tcg_constant_i32(s->dflag - 1));
+     } else {
+         gen_helper_iret_protected(tcg_env, tcg_constant_i32(s->dflag - 1),
+                                   eip_next_i32(s));
+     }
++    gen_ps5lab_lbr(s, lbr_from, cpu_eip);
+     assume_cc_op(s, CC_OP_EFLAGS);
+     s->base.is_jmp = DISAS_EOB_ONLY;
+ }
+@@ -2302,11 +2304,13 @@
+ static void gen_JMP(DisasContext *s, X86DecodedInsn *decode)
+ {
+     gen_update_cc_op(s);
++    gen_ps5lab_lbr_rel(s, s->dflag, decode->immediate);
+     gen_jmp_rel(s, s->dflag, decode->immediate, 0);
+ }
+ 
+ static void gen_JMP_m(DisasContext *s, X86DecodedInsn *decode)
+ {
++    gen_ps5lab_lbr(s, eip_cur_tl(s), s->T0);
+     gen_op_jmp_v(s, s->T0);
+     gen_bnd_jmp(s);
+     s->base.is_jmp = DISAS_JUMP;
+@@ -3592,6 +3596,7 @@
+ 
+     MemOp ot = gen_pop_T0(s);
+     gen_stack_update(s, adjust + (1 << ot));
++    gen_ps5lab_lbr(s, eip_cur_tl(s), s->T0);
+     gen_op_jmp_v(s, s->T0);
+     gen_bnd_jmp(s);
+     s->base.is_jmp = DISAS_JUMP;
+@@ -3599,6 +3604,7 @@
+ 
+ static void gen_RETF(DisasContext *s, X86DecodedInsn *decode)
+ {
++    TCGv lbr_from = eip_cur_tl(s);
+     int16_t adjust = decode->e.op1 == X86_TYPE_I ? decode->immediate : 0;
+ 
+     if (!PE(s) || VM86(s)) {
+@@ -3620,6 +3626,7 @@
+         gen_helper_lret_protected(tcg_env, tcg_constant_i32(s->dflag - 1),
+                                   tcg_constant_i32(adjust));
+     }
++    gen_ps5lab_lbr(s, lbr_from, cpu_eip);
+     s->base.is_jmp = DISAS_EOB_ONLY;
+ }
+ 
+@@ -4115,9 +4122,11 @@
+ 
+ static void gen_SYSCALL(DisasContext *s, X86DecodedInsn *decode)
+ {
++    TCGv lbr_from = eip_cur_tl(s);
+     gen_update_cc_op(s);
+     gen_update_eip_cur(s);
+     gen_helper_syscall(tcg_env, cur_insn_len_i32(s));
++    gen_ps5lab_lbr(s, lbr_from, cpu_eip);
+     if (LMA(s)) {
+         assume_cc_op(s, CC_OP_EFLAGS);
+     }
+@@ -4132,19 +4141,25 @@
+ 
+ static void gen_SYSENTER(DisasContext *s, X86DecodedInsn *decode)
+ {
++    TCGv lbr_from = eip_cur_tl(s);
+     gen_helper_sysenter(tcg_env);
++    gen_ps5lab_lbr(s, lbr_from, cpu_eip);
+     s->base.is_jmp = DISAS_EOB_ONLY;
+ }
+ 
+ static void gen_SYSEXIT(DisasContext *s, X86DecodedInsn *decode)
+ {
++    TCGv lbr_from = eip_cur_tl(s);
+     gen_helper_sysexit(tcg_env, tcg_constant_i32(s->dflag - 1));
++    gen_ps5lab_lbr(s, lbr_from, cpu_eip);
+     s->base.is_jmp = DISAS_EOB_ONLY;
+ }
+ 
+ static void gen_SYSRET(DisasContext *s, X86DecodedInsn *decode)
+ {
++    TCGv lbr_from = eip_cur_tl(s);
+     gen_helper_sysret(tcg_env, tcg_constant_i32(s->dflag - 1));
++    gen_ps5lab_lbr(s, lbr_from, cpu_eip);
+     if (LMA(s)) {
+         assume_cc_op(s, CC_OP_EFLAGS);
+     }

@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "classification": "synthetic-laboratory-only",
+  "va": 18446603336221831168,
+  "pa": 520093696,
+  "size": 4096,
+  "writable": false,
+  "executable": false,
+  "user": false,
+  "overrides": [],
+  "name": "A-diagnostic",
+  "pattern": "diagnostic"
+}

@@ -1,0 +1,24 @@
+{
+  "name": "lab-reference-addresses",
+  "contract": "ps5lab-handoff-v1",
+  "software_origin": "synthetic",
+  "cpu": {"model": "EPYC", "count": 1, "tsc_msr": true, "strict_msr": true},
+  "memory": {
+    "ram_mib": 768,
+    "loader_phys": "0x100000",
+    "kernel_phys": "0x1e3f0000",
+    "kernel_va": "0xffffffff9e3f0000",
+    "kernel_entry": "0xffffffff9e642a90",
+    "dmap_base": "0xffff8e7700000000",
+    "dmap_gib": 4,
+    "tables_phys": "0x80000",
+    "info_phys": "0x90000",
+    "stack_top": "0x98000",
+    "uart_readonly": false
+  },
+  "devices": {"titania": true},
+  "deterministic": true,
+  "limits": {"timeout_s": 10, "trace_mib": 16},
+  "workload": {"fault_op": 0},
+  "expect": {"outcome": "completed"}
+}

@@ -1,0 +1,17 @@
+# Applied in order to pristine QEMU v11.0.0 (98b060d), paths relative to the repository root.
+qemu-overlay/patches/0001-tcg-tsc-msr-strict.patch
+qemu-overlay/patches/0002-tcg-canonical-segment-msr.patch
+qemu-overlay/patches/0003-tcg-preserve-tsc-on-init.patch
+qemu-overlay/patches/0004-tcg-iret-canonical-target.patch
+qemu-overlay/patches/0005-tcg-amd-legacy-lbr.patch
+qemu-overlay/patches/0006-tcg-sony-msr-experiment.patch
+prospero/qemu/patches/0007-prospero-platform-hooks.patch
+prospero/qemu/patches/0008-x86-drop-stale-extint-request.patch
+prospero/qemu/patches/0009-i440fx-configurable-devfn.patch
+prospero/qemu/patches/0010-tcg-family17h-pstate-msrs.patch
+prospero/qemu/patches/0011-tcg-pause-yields-host.patch
+prospero/qemu/patches/0012-tcg-ibs-msrs-raz.patch
+prospero/qemu/patches/0013-x86-fixed-tsc-apic-timer-clock.patch
+prospero/qemu/patches/0014-tcg-soc-timestamp-msr.patch
+prospero/qemu/patches/0015-nvme-queue-migration.patch
+prospero/qemu/patches/0016-xhci-split-control-td.patch

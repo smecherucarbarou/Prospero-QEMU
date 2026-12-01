@@ -1,0 +1,86 @@
+i440fx: configurable slots for the 82441 and the PIIX functions
+
+The prospero machine follows the PCI placement the 07.00 kernel
+whitelists: an AMD root complex at 00:00.0 and AMD host-bridge/GPP
+functions at 00:01.0/00:01.1.  The i440FX board stays, so SeaBIOS keeps
+PAM/SMRAM and the ISA devices: x-pci-devfn (i440FX-pcihost, default 0)
+moves the 82441 function and PCMachineClass.south_bridge_devfn (default
+00:01.0) moves the PIIX.  The PIIX ACPI IRQ-routing field now names the
+PIIX by its actual devfn instead of S08.  Defaults keep the existing
+placement and tables.
+
+--- a/include/hw/i386/pc.h
++++ b/include/hw/i386/pc.h
+@@ -89,6 +89,7 @@
+     /* Device configuration: */
+     bool pci_enabled;
+     const char *default_south_bridge;
++    int south_bridge_devfn;     /* i440FX boards: PIIX function 0 */
+ 
+     /* Compat options: */
+ 
+--- a/hw/i386/pc_piix.c
++++ b/hw/i386/pc_piix.c
+@@ -236,7 +236,7 @@
+ 
+     gsi_state = pc_gsi_create(&x86ms->gsi, true);
+ 
+-    pci_dev = pci_new_multifunction(-1, pcms->south_bridge);
++    pci_dev = pci_new_multifunction(pcmc->south_bridge_devfn, pcms->south_bridge);
+     object_property_set_bool(OBJECT(pci_dev), "has-usb",
+                              machine_usb(machine), &error_abort);
+     object_property_set_bool(OBJECT(pci_dev), "has-acpi",
+@@ -404,6 +404,7 @@
+     PCMachineClass *pcmc = PC_MACHINE_CLASS(m);
+     ObjectClass *oc = OBJECT_CLASS(m);
+     pcmc->default_south_bridge = TYPE_PIIX3_DEVICE;
++    pcmc->south_bridge_devfn = PCI_DEVFN(1, 0);
+     pcmc->pci_root_uid = 0;
+     pcmc->default_cpu_version = 1;
+ 
+--- a/hw/isa/piix.c
++++ b/hw/isa/piix.c
+@@ -383,12 +383,14 @@
+     Aml *field;
+     Aml *sb_scope = aml_scope("\\_SB");
+     BusState *bus = qdev_get_child_bus(DEVICE(adev), "isa.0");
++    g_autofree char *p40c = g_strdup_printf("PCI0.S%.02X.P40C",
++                                            PCI_DEVICE(adev)->devfn);
+ 
+     /* PIIX PCI to ISA irq remapping */
+     aml_append(scope, aml_operation_region("P40C", AML_PCI_CONFIG,
+                                            aml_int(0x60), 0x04));
+     /* Fields declarion has to happen *after* operation region */
+-    field = aml_field("PCI0.S08.P40C", AML_BYTE_ACC, AML_NOLOCK, AML_PRESERVE);
++    field = aml_field(p40c, AML_BYTE_ACC, AML_NOLOCK, AML_PRESERVE);
+     aml_append(field, aml_named_field("PRQ0", 8));
+     aml_append(field, aml_named_field("PRQ1", 8));
+     aml_append(field, aml_named_field("PRQ2", 8));
+--- a/hw/pci-host/i440fx.c
++++ b/hw/pci-host/i440fx.c
+@@ -58,6 +58,7 @@
+     bool pci_hole64_fix;
+ 
+     char *pci_type;
++    uint8_t pci_devfn;
+ };
+ 
+ #define I440FX_PAM      0x59
+@@ -271,7 +272,7 @@
+                          s->io_memory, 0, TYPE_PCI_BUS);
+     phb->bus = b;
+ 
+-    d = pci_create_simple(b, 0, s->pci_type);
++    d = pci_create_simple(b, s->pci_devfn, s->pci_type);
+     f = I440FX_PCI_DEVICE(d);
+ 
+     range_set_bounds(&s->pci_hole, s->below_4g_mem_size,
+@@ -362,6 +363,8 @@
+                      above_4g_mem_size, 0),
+     DEFINE_PROP_BOOL("x-pci-hole64-fix", I440FXState, pci_hole64_fix, true),
+     DEFINE_PROP_STRING(I440FX_HOST_PROP_PCI_TYPE, I440FXState, pci_type),
++    /* Slot/function of the PCI-facing 82441 function (default 00:00.0). */
++    DEFINE_PROP_UINT8("x-pci-devfn", I440FXState, pci_devfn, 0),
+ };
+ 
+ static void i440fx_pcihost_class_init(ObjectClass *klass, const void *data)

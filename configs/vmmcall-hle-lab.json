@@ -1,0 +1,22 @@
+{
+  "name": "vmmcall-hle-lab",
+  "enabled": false,
+  "classification": "synthetic-research-only",
+  "backend": "authored-svm-guest-only",
+  "sony": {
+    "rip": 18446744071576495327,
+    "selector": 20,
+    "opcode_hex": "0f01d9",
+    "calling_function": 18446744071576495312,
+    "policy": "retain-real-stop"
+  },
+  "synthetic": {
+    "call_site_label": "call_site",
+    "selector": 20,
+    "suboperation": 1,
+    "buffer_physical": 458752,
+    "buffer_bytes": 65536,
+    "error_code": 22,
+    "responses": ["unsupported-service", "synthetic-success", "synthetic-error"]
+  }
+}

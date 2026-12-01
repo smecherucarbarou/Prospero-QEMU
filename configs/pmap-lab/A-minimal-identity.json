@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "classification": "synthetic-laboratory-only",
+  "name": "A-minimal-identity",
+  "regions": [
+    {
+      "va": 341114880,
+      "pa": 341114880,
+      "size": 4096,
+      "owner": "observed-native-pmap-allocation",
+      "role": "Native pmap observed page-table pool; synthetic translation candidate",
+      "initial_byte": 167
+    }
+  ]
+}

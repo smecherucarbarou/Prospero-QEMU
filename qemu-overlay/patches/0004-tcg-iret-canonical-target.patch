@@ -1,0 +1,24 @@
+diff --git a/target/i386/tcg/seg_helper.c b/target/i386/tcg/seg_helper.c
+index 58aac72..63d5258 100644
+--- a/target/i386/tcg/seg_helper.c
++++ b/target/i386/tcg/seg_helper.c
+@@ -2126,6 +2126,19 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
+         if (shift == 2) {
+             new_esp = popq(&sa);
+             new_ss = popq(&sa) & 0xffff;
++            if (is_iret && (e2 & DESC_L_MASK)) {
++                int64_t sext;
++
++                /* Fault before committing CS/CPL, SS, RSP or RFLAGS.
++                 * A later instruction-fetch #GP has already changed CPL.
++                 * SYSRET has separate, vendor-specific semantics.
++                 */
++                sext = (int64_t)new_eip >>
++                       (get_pg_mode(env) & PG_MODE_LA57 ? 56 : 47);
++                if (sext != 0 && sext != -1) {
++                    raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
++                }
++            }
+         } else
+ #endif
+         {

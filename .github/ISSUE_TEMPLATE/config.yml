@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Research & Architecture Discussions
+    url: https://github.com/smecherucarbarou/Prospero-QEMU/discussions
+    about: Ask questions or discuss Prospero hardware modeling and research milestones.

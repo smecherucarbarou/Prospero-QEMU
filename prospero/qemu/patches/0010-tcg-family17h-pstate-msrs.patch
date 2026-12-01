@@ -1,0 +1,55 @@
+target/i386: model family 17h PStateDef MSRs for the prospero lab
+
+The 07.00 kernel (init_cpupstate) reads C001_0064..C001_006B and takes a
+#GP without them.  Under x-ps5lab-sony-msr-experiment, PStateDef0 is
+enabled with the core frequency of x-ps5lab-p0-mhz; the other P-states
+read as 0 (not known).
+
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -2380,6 +2380,7 @@
+     bool ps5lab_amd_lbr;
+     bool ps5lab_lbr_loaded;
+     bool ps5lab_sony_msr;
++    uint32_t ps5lab_p0_mhz;
+     /* Accepted for launcher compatibility; see hw/i386/prospero/hv.c. */
+     bool ps5lab_cpuid_masquerade;
+     bool ps5lab_sony_loaded;
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -10671,6 +10671,8 @@
+     DEFINE_PROP_BOOL("x-ps5lab-strict-msr", X86CPU, ps5lab_strict_msr, false),
+     DEFINE_PROP_BOOL("x-ps5lab-amd-lbr", X86CPU, ps5lab_amd_lbr, false),
+     DEFINE_PROP_BOOL("x-ps5lab-sony-msr-experiment", X86CPU, ps5lab_sony_msr, false),
++    /* PStateDef0 core frequency; laboratory default: PS5 CPU maximum. */
++    DEFINE_PROP_UINT32("x-ps5lab-p0-mhz", X86CPU, ps5lab_p0_mhz, 3500),
+     /* No CPUID effect: the prospero hypervisor model owns hypercall 0x1F. */
+     DEFINE_PROP_BOOL("x-ps5lab-cpuid-masquerade", X86CPU, ps5lab_cpuid_masquerade, false),
+     DEFINE_PROP_BOOL("x-migrate-smi-count", X86CPU, migrate_smi_count,
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -503,6 +503,24 @@
+         }
+         val = env->prospero_vm_cr;
+         break;
++    case 0xc0010064 ... 0xc001006b:
++        /*
++         * Family 17h PStateDef[0..7] (read only here).  The 07.00
++         * kernel's init_cpupstate (80a88a40) reads all eight and derives
++         * CoreCOF = 200 MHz * CpuFid / CpuDfsId.  P0 is enabled with the
++         * COF of x-ps5lab-p0-mhz (laboratory default 3500, the published
++         * PS5 CPU maximum; the fused value is not known), encoded with
++         * DID 8 (25 MHz steps).  P1-P7 are not known and read as 0.
++         */
++        if (!x86_cpu->ps5lab_sony_msr) {
++            goto unhandled_read;
++        }
++        val = 0;
++        if ((uint32_t)env->regs[R_ECX] == 0xc0010064) {
++            uint32_t mhz = x86_cpu->ps5lab_p0_mhz;
++            val = (1ULL << 63) | (8 << 8) | MIN(mhz / 25, 255);
++        }
++        break;
+     case 0xe7:
+     case 0xe8:
+         if (!x86_cpu->ps5lab_sony_msr) {

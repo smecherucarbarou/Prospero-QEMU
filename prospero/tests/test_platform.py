@@ -1,0 +1,207 @@
+"""Executable tests for the Prospero QEMU platform and launcher.
+
+PROSPERO_QEMU=<qemu-system-x86_64> enables tests that execute guests.
+PROSPERO_KERNEL=<700_t_manu_kernel.elf> additionally enables kernel tests
+(handoff layout always, boot frontier when PROSPERO_BOOT_TEST=1).
+"""
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from prospero.run import Qmp, free_port  # noqa: E402
+
+QEMU = os.environ.get('PROSPERO_QEMU')
+KERNEL = os.environ.get('PROSPERO_KERNEL')
+
+
+def build_guest(tmp):
+    src = Path(__file__).with_name('guest') / 'hvtest.S'
+    obj, out, elf = tmp / 'hvtest.o', tmp / 'hvtest.bin', tmp / 'hvtest.elf'
+    subprocess.run(['gcc', '-c', '-x', 'assembler-with-cpp', str(src), '-o', str(obj)], check=True)
+    for extra, target in ((['--oformat=binary'], out), ([], elf)):
+        subprocess.run(['ld', '-m', 'elf_x86_64', '-nostdlib', '-Ttext=0x100000', '-e', '_start', *extra,
+                        str(obj), '-o', str(target)], check=True)
+    nm = subprocess.run(['nm', str(elf)], check=True, capture_output=True, text=True).stdout
+    return out
+
+
+class Guest:
+    def __init__(self, args, tmp):
+        self.port = free_port()
+        self.console = tmp / 'console.log'
+        self.proc = subprocess.Popen([QEMU, *args, '-qmp', 'tcp:127.0.0.1:%d,server=on,wait=on' % self.port,
+                                      '-display', 'none', '-nodefaults', '-no-reboot',
+                                      '-action', 'shutdown=pause'],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.q = Qmp(self.port)
+
+    def run_until_stopped(self, timeout=20):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self.q.cmd('query-status')['running']:
+                return self.q.cmd('query-status')['status']
+            self.q.poll_events(0.2)
+        return 'running'
+
+    def close(self):
+        try:
+            self.q.cmd('quit')
+        except Exception:
+            pass
+        self.q.sock.close()
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+@unittest.skipUnless(QEMU, 'set PROSPERO_QEMU')
+class PlatformTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='prospero-test-'))
+        self.guest_bin = build_guest(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_hypervisor_calls_psp_mailbox_and_unknown_contract(self):
+        g = Guest(['-M', 'prospero,titania=uart', '-m', '256M', '-kernel', str(self.guest_bin),
+                   '-chardev', 'file,id=uart,path=%s' % (self.tmp / 'console.log')], self.tmp)
+        try:
+            status = g.run_until_stopped()
+            state = json.loads(g.q.cmd('qom-get', path='/machine/prospero-hv', property='state'))
+            blocker = g.q.cmd('qom-get', path='/machine/prospero-hv', property='blocker')
+            regs = g.q.hmp('info registers')
+        finally:
+            g.close()
+        console = (self.tmp / 'console.log').read_bytes()
+        self.assertEqual(console, b'TABCD', console)
+        self.assertEqual(status, 'paused')
+        self.assertTrue(state['identity_requested'])
+        self.assertEqual(state['tmr'], [dict(id=1, base=0x01000000, length=0x10000, committed=True)])
+        self.assertIn('PSP mailbox command 0x79 left pending', blocker)
+        self.assertIn('unimplemented hypercall selector', blocker)
+        self.assertRegex(regs, r'EAX=00000077')   # registers untouched at the stop
+
+    def test_stock_pc_machine_unchanged(self):
+        g = Guest(['-M', 'pc', '-m', '256M', '-kernel', str(self.guest_bin),
+                   '-chardev', 'file,id=dbg,path=%s' % (self.tmp / 'bios.log'),
+                   '-device', 'isa-debugcon,chardev=dbg,iobase=0x402'], self.tmp)
+        try:
+            status = g.run_until_stopped()
+            with self.assertRaises(RuntimeError):
+                g.q.cmd('qom-get', path='/machine/prospero-hv', property='state')
+            log = g.q.hmp('info registers')
+        finally:
+            g.close()
+        # SeaBIOS ran, then the guest's first VMMCALL raised #UD (no IDT: triple fault).
+        self.assertIn(b'SeaBIOS', (self.tmp / 'bios.log').read_bytes())
+        self.assertEqual(status, 'shutdown')      # triple fault, held by -action shutdown=pause
+        self.assertIn('EAX=0000001f', log)
+
+    def test_single_binary_accepts_legacy_cpu_properties(self):
+        g = Guest(['-M', 'pc', '-S', '-cpu', 'EPYC,x-ps5lab-strict-msr=on,x-ps5lab-tsc-msr=on,'
+                   'x-ps5lab-amd-lbr=on,x-ps5lab-sony-msr-experiment=on,x-ps5lab-cpuid-masquerade=on'], self.tmp)
+        try:
+            cpu = g.q.cmd('query-cpus-fast')[0]['qom-path']
+            values = [g.q.cmd('qom-get', path=cpu, property=p) for p in
+                      ('x-ps5lab-cpuid-masquerade', 'x-ps5lab-sony-msr-experiment')]
+        finally:
+            g.close()
+        self.assertEqual(values, [True, True])
+
+    def test_prospero_machine_defaults(self):
+        g = Guest(['-M', 'prospero', '-m', '256M', '-S'], self.tmp)
+        try:
+            cpu = g.q.cmd('query-cpus-fast')[0]['qom-path']
+            props = {p: g.q.cmd('qom-get', path=cpu, property=p) for p in
+                     ('x-ps5lab-strict-msr', 'x-ps5lab-tsc-msr', 'x-ps5lab-sony-msr-experiment', 'type')}
+            children = [c['name'] for c in g.q.cmd('qom-list', path='/machine')]
+        finally:
+            g.close()
+        self.assertEqual(props['type'], 'EPYC-x86_64-cpu')
+        self.assertTrue(props['x-ps5lab-strict-msr'] and props['x-ps5lab-sony-msr-experiment'])
+        for name in ('prospero-hv', 'prospero-psp', 'prospero-titania', 'prospero-mp4'):
+            self.assertIn(name, children)
+
+
+@unittest.skipUnless(KERNEL and Path(KERNEL).is_file(), 'set PROSPERO_KERNEL')
+class HandoffTests(unittest.TestCase):
+    def test_layout_follows_kernbase_relationship(self):
+        from prospero.boot import handoff
+        with tempfile.TemporaryDirectory() as tmp:
+            m = handoff.generate(KERNEL, ROOT / 'prospero/boot/profiles/pc-i440fx-16g.json', tmp)
+            loader = handoff.build_loader(m, tmp)
+            self.assertLessEqual(loader['size'], 0x2000)
+        self.assertEqual(m['relocations_total'], 67212)
+        self.assertEqual(m['relocations_applied'], 49290 + 2952)
+        self.assertEqual(m['relocations_outside_image'], 14970)
+        segs = [b for b in m['blobs'] if b['role'].startswith('PT_LOAD')]
+        self.assertEqual([b['pa'] for b in segs], [0x210000, 0xe60000, 0xe70000, 0x1938000])
+        self.assertEqual(m['environment_pa'], 0x46da000)          # page after the image end
+        self.assertEqual(m['kernend_pa'], m['module_pa'] + 0x1000)
+        self.assertEqual(m['loader_defines']['DMAP_PML4'], 0x15f)
+        starts = [int(d['start'], 16) for d in m['efi_descriptors']]
+        ends = [int(d['end'], 16) for d in m['efi_descriptors']]
+        self.assertEqual(starts, sorted(starts))
+        self.assertTrue(all(e <= s for e, s in zip(ends, starts[1:])))
+
+
+@unittest.skipUnless(QEMU and KERNEL and os.environ.get('PROSPERO_BOOT_TEST'), 'set PROSPERO_BOOT_TEST=1')
+class KernelBootTests(unittest.TestCase):
+    def test_previous_frontier_is_passed_autonomously(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'run'
+            subprocess.run([sys.executable, '-m', 'prospero.run', '--qemu', QEMU, '--kernel', KERNEL,
+                            '--cache', str(Path(tmp) / 'cache'), '--out', str(out), '--timeout', '8'],
+                           cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+            summary = json.loads((out / 'summary.json').read_text())
+            console = (out / 'console.log').read_bytes()
+        hits = {m.group(1): int(m.group(2)) for m in
+                (re.search(r'name=(\S+) .*hits=(\d+)', l) for l in summary['milestones']) if m}
+        self.assertIn(b'Kernel Build ID = 2e32fc7f88d38426', console)
+        self.assertEqual(hits.get('native-cr3-switch'), 1)
+        self.assertEqual(hits.get('sysinit-entry'), 1)
+        self.assertGreater(hits.get('sysinit-callback-return', 0), 48)
+        self.assertTrue(summary['dmap_slot_consistent'])
+        state = json.loads(summary['hv_state'])
+        self.assertEqual(sorted(t['id'] for t in state['tmr'] if t['committed']), [1, 6])
+
+
+    def test_checkpoint_at_sysinit_entry_resumes_to_same_frontier(self):
+        def run(tmp, name, *extra):
+            out = Path(tmp) / name
+            subprocess.run([sys.executable, '-m', 'prospero.run', '--qemu', QEMU, '--kernel', KERNEL,
+                            '--cache', str(Path(tmp) / 'cache'), '--out', str(out), '--timeout', '15', *extra],
+                           cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+            return json.loads((out / 'summary.json').read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            ck = Path(tmp) / 'sysinit.ckpt'
+            first = run(tmp, 'a', '--break', 'ffffffff8074c060', '--checkpoint', str(ck))
+            second = run(tmp, 'b', '--resume', str(ck))
+            on_disk = os.stat(ck).st_blocks * 512 if hasattr(os.stat(ck), 'st_blocks') else None
+        self.assertEqual(first['checkpoint']['status'], 'completed')
+        self.assertRegex(first['registers'], r'RIP=ffffffff8074c060')
+        names = ' '.join(second['milestones'])
+        self.assertIn('name=sysinit-callback-call', names)
+        # Frontier: native gc attach and gbase locks, then the sbl driver
+        # waits for PSP SBL firmware (recorded as a blocker).
+        self.assertIn('name=gc-pci-attach', names)
+        self.assertIn('name=gbase-lock-init', names)
+        self.assertIn('PSP SBL mailbox message id 2', second['hv_blocker'])
+        if on_disk is not None:
+            self.assertLess(on_disk, 256 << 20)      # sparse mapped-ram file
+
+
+if __name__ == '__main__':
+    unittest.main()

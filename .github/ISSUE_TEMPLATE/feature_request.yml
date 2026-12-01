@@ -1,0 +1,28 @@
+name: Feature Request
+description: Propose a clean-room hardware model improvement, test harness, or tooling enhancement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Contributions must follow our clean-room and licensing boundaries in `CONTRIBUTING.md`.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What capability or hardware model behavior would you like to add or improve?
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Technical Context
+      description: Relevant hardware subsystem, QEMU device, or synthetic test motivation.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: How can this change be verified using synthetic guests or qtest?

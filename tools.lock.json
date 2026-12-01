@@ -1,0 +1,22 @@
+{
+  "qemu": {
+    "url": "https://github.com/qemu/qemu.git",
+    "tag": "v11.0.0",
+    "commit": "98b060da3a4f92b2a994ead5b16a87e783baf77c"
+  },
+  "vulkan_headers": {
+    "url": "https://github.com/KhronosGroup/Vulkan-Headers.git",
+    "tag": "v1.4.357",
+    "commit": "e3b1eec08173d6b825cd3ac88c885a63b621504a"
+  },
+  "reference": {
+    "url": "https://github.com/R0nov4/ps5-kernel-qemu.git",
+    "commit": "429fe62d1f611f09a925354ab17f5ef65e1786bd",
+    "optional_historical": true
+  },
+  "firmware_metadata": {
+    "url": "https://github.com/MewX/ps5-official-firmware-list.git",
+    "commit": "6f4bc337885d51280529b729fed69ae11754066a",
+    "optional_historical": true
+  }
+}

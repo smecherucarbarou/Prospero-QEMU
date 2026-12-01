@@ -1,0 +1,41 @@
+{
+  "enabled": true,
+  "classification": "synthetic-laboratory-only",
+  "name": "G-native-pool-freelist",
+  "regions": [
+    {
+      "va": 341114880,
+      "pa": 341114880,
+      "size": 33755136,
+      "owner": "observed-native-pmap-allocation",
+      "role": "Native pmap observed page-table pool; synthetic translation candidate",
+      "initial_byte": 167
+    },
+    {
+      "va": 18446655980010213376,
+      "pa": 374870016,
+      "size": 397312,
+      "owner": "observed-native-pmap-allocation",
+      "role": "Native pmap metadata: pool page count times 48, physical base from RBX and virtual base from native R15",
+      "initial_byte": 167
+    },
+    {
+      "va": 18446655980012830720,
+      "pa": 377487360,
+      "size": 33554432,
+      "owner": "observed-native-pmap-allocation",
+      "role": "Second native pmap page pool; fault REP RDI plus native RBX physical base, 32 MiB exact",
+      "initial_byte": 167
+    },
+    {
+      "va": 18446655980046385152,
+      "pa": 411041792,
+      "size": 65536,
+      "owner": "observed-native-pmap-allocation",
+      "role": "Native 80BA61E0 freelist: 0x1fff pointer stores plus null terminator; physical base from original RBX",
+      "initial_byte": 167
+    }
+  ],
+  "native_batches": true,
+  "table_arena_bytes": 393216
+}

@@ -1,0 +1,183 @@
+--- a/target/i386/cpu-dump.c
++++ b/target/i386/cpu-dump.c
+@@ -504,6 +504,23 @@
+         }
+     }
+     qemu_fprintf(f, "EFER=%016" PRIx64 "\n", env->efer);
++    if (X86_CPU(cs)->ps5lab_sony_msr) {
++        qemu_fprintf(f, "PS5LAB_SYNTHETIC_SONY_CONTROL=%016" PRIx64 "\n",
++                     env->ps5lab_sony_control);
++        for (i = 0; i < 8; i++) {
++            qemu_fprintf(f, "PS5LAB_SYNTHETIC_SONY_BANK%d=%016" PRIx64 "\n",
++                         i, env->ps5lab_sony_bank[i]);
++        }
++        qemu_fprintf(f, "PS5LAB_ARCH_MSR_c0000081=%016" PRIx64 "\n", env->star);
++#ifdef TARGET_X86_64
++        qemu_fprintf(f, "PS5LAB_ARCH_MSR_c0000082=%016" PRIx64 "\n", (uint64_t)env->lstar);
++        qemu_fprintf(f, "PS5LAB_ARCH_MSR_c0000083=%016" PRIx64 "\n", (uint64_t)env->cstar);
++        qemu_fprintf(f, "PS5LAB_ARCH_MSR_c0000084=%016" PRIx64 "\n", (uint64_t)env->fmask);
++#endif
++        qemu_fprintf(f, "PS5LAB_ARCH_MSR_174=%016" PRIx64 "\n", (uint64_t)env->sysenter_cs);
++        qemu_fprintf(f, "PS5LAB_ARCH_MSR_175=%016" PRIx64 "\n", (uint64_t)env->sysenter_esp);
++        qemu_fprintf(f, "PS5LAB_ARCH_MSR_176=%016" PRIx64 "\n", (uint64_t)env->sysenter_eip);
++    }
+     if (flags & CPU_DUMP_FPU) {
+         int fptag;
+         const uint64_t avx512_mask = XSTATE_OPMASK_MASK | \
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -9901,6 +9901,13 @@
+     Error *local_err = NULL;
+     unsigned requested_lbr_fmt;
+ 
++    if (cpu->ps5lab_sony_msr &&
++        (!tcg_enabled() || !cpu->ps5lab_strict_msr || !IS_AMD_CPU(env) ||
++         x86_cpu_family(env->cpuid_version) != 0x17)) {
++        error_setg(errp, "x-ps5lab-sony-msr-experiment requires TCG, strict MSR and AMD Family 17h");
++        return;
++    }
++
+     if (cpu->ps5lab_amd_lbr &&
+         (!tcg_enabled() || !cpu->ps5lab_strict_msr || !IS_AMD_CPU(env) ||
+          x86_cpu_family(env->cpuid_version) != 0x17)) {
+@@ -10660,6 +10667,7 @@
+     DEFINE_PROP_BOOL("x-ps5lab-tsc-msr", X86CPU, ps5lab_tsc_msr, false),
+     DEFINE_PROP_BOOL("x-ps5lab-strict-msr", X86CPU, ps5lab_strict_msr, false),
+     DEFINE_PROP_BOOL("x-ps5lab-amd-lbr", X86CPU, ps5lab_amd_lbr, false),
++    DEFINE_PROP_BOOL("x-ps5lab-sony-msr-experiment", X86CPU, ps5lab_sony_msr, false),
+     DEFINE_PROP_BOOL("x-migrate-smi-count", X86CPU, migrate_smi_count,
+                      true),
+     DEFINE_PROP_BOOL("x-migrate-error-code", X86CPU, migrate_error_code, true),
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -2194,6 +2194,9 @@
+     uint64_t ps5lab_lastbranch_to;
+     uint64_t ps5lab_lastint_from;
+     uint64_t ps5lab_lastint_to;
++    /* Synthetic Sony compatibility experiment, independent of legacy LBR. */
++    uint64_t ps5lab_sony_control;
++    uint64_t ps5lab_sony_bank[8];
+     uint64_t intercept;
+     uint16_t intercept_cr_read;
+     uint16_t intercept_cr_write;
+@@ -2371,6 +2374,8 @@
+     bool ps5lab_strict_msr;
+     bool ps5lab_amd_lbr;
+     bool ps5lab_lbr_loaded;
++    bool ps5lab_sony_msr;
++    bool ps5lab_sony_loaded;
+     bool migratable;
+     bool migrate_smi_count;
+     bool migrate_error_code;
+--- a/target/i386/machine.c
++++ b/target/i386/machine.c
+@@ -314,6 +314,7 @@
+ {
+     X86CPU *cpu = opaque;
+     cpu->ps5lab_lbr_loaded = false;
++    cpu->ps5lab_sony_loaded = false;
+     return 0;
+ }
+ 
+@@ -323,6 +324,11 @@
+     CPUState *cs = CPU(cpu);
+     CPUX86State *env = &cpu->env;
+     int i;
++
++    if (cpu->ps5lab_sony_msr && !cpu->ps5lab_sony_loaded) {
++        error_report("Missing synthetic Sony MSR migration state");
++        return -EINVAL;
++    }
+ 
+     if (cpu->ps5lab_amd_lbr && !cpu->ps5lab_lbr_loaded) {
+         error_report("Missing experimental AMD LBR migration state");
+@@ -1605,6 +1611,35 @@
+ };
+ 
+ /* Experimental mode is opt-in; absent subsection preserves the stock format. */
++static bool ps5lab_sony_needed(void *opaque)
++{
++    return X86_CPU(opaque)->ps5lab_sony_msr;
++}
++
++static int ps5lab_sony_post_load(void *opaque, int version_id)
++{
++    X86CPU *cpu = opaque;
++    if (!cpu->ps5lab_sony_msr || cpu->env.ps5lab_sony_control > 1) {
++        error_report("Incompatible synthetic Sony MSR migration state");
++        return -EINVAL;
++    }
++    cpu->ps5lab_sony_loaded = true;
++    return 0;
++}
++
++static const VMStateDescription vmstate_ps5lab_sony = {
++    .name = "cpu/ps5lab-sony-msr-experiment",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = ps5lab_sony_needed,
++    .post_load = ps5lab_sony_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT64(env.ps5lab_sony_control, X86CPU),
++        VMSTATE_UINT64_ARRAY(env.ps5lab_sony_bank, X86CPU, 8),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static bool ps5lab_msr_needed(void *opaque)
+ {
+     X86CPU *cpu = opaque;
+@@ -1972,6 +2007,7 @@
+         &vmstate_msr_hwcr,
+         &vmstate_ps5lab_msr,
+         &vmstate_ps5lab_lbr,
++        &vmstate_ps5lab_sony,
+ #ifdef TARGET_X86_64
+         &vmstate_msr_fred,
+         &vmstate_amx_xtile,
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -202,6 +202,24 @@
+         ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
+ 
+     switch ((uint32_t)env->regs[R_ECX]) {
++    case 0xc000010f:
++        if (!env_archcpu(env)->ps5lab_sony_msr) {
++            goto unhandled_write;
++        }
++        /* Laboratory hypothesis only: accept exactly the observed write.
++         * Bit 0 is NOT mapped to AMD LBR Stack bit 6. No recording effects.
++         */
++        if (val != 1) {
++            goto error;
++        }
++        env->ps5lab_sony_control = val;
++        break;
++    case 0xc0000110 ... 0xc0000117:
++        if (!env_archcpu(env)->ps5lab_sony_msr) {
++            goto unhandled_write;
++        }
++        env->ps5lab_sony_bank[(uint32_t)env->regs[R_ECX] - 0xc0000110] = val;
++        break;
+     case 0x1d9: /* AMD Family 17h DebugCtl; experimental LBR subset. */
+         if (!env_archcpu(env)->ps5lab_amd_lbr) {
+             goto unhandled_write;
+@@ -434,6 +452,18 @@
+     cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 0, GETPC());
+ 
+     switch ((uint32_t)env->regs[R_ECX]) {
++    case 0xc000010f:
++        if (!x86_cpu->ps5lab_sony_msr) {
++            goto unhandled_read;
++        }
++        val = env->ps5lab_sony_control;
++        break;
++    case 0xc0000110 ... 0xc0000117:
++        if (!x86_cpu->ps5lab_sony_msr) {
++            goto unhandled_read;
++        }
++        val = env->ps5lab_sony_bank[(uint32_t)env->regs[R_ECX] - 0xc0000110];
++        break;
+     case 0x1d9:
+     case 0x1db ... 0x1de:
+         if (!x86_cpu->ps5lab_amd_lbr) {

@@ -1,0 +1,55 @@
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -129,6 +129,29 @@
+         break;
+     }
+ }
++
++#ifdef TARGET_X86_64
++/* Standard FS/GS MSRs must contain a CPU-canonical address. Strict mode is
++ * opt-in; this is an architectural check, not a PS5 platform register model.
++ * CPU width, rather than CR4.LA57, determines MSR address canonicality.
++ */
++static bool ps5lab_valid_segment_base(CPUX86State *env, uint64_t value)
++{
++    unsigned bits = cpu_x86_virtual_addr_width(env);
++
++    if (!env_archcpu(env)->ps5lab_strict_msr ||
++        (uint64_t)sextract64(value, 0, bits) == value) {
++        return true;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR,
++                  "PS5LAB-MSR rejected-write index=0x%08x value=0x%016"
++                  PRIx64 " rip=0x%016" PRIx64 " cpu=%d virtual-bits=%u"
++                  " reason=noncanonical policy=gp\n",
++                  (uint32_t)env->regs[R_ECX], value, (uint64_t)env->eip,
++                  env_cpu(env)->cpu_index, bits);
++    return false;
++}
++#endif
+ 
+ void helper_wrmsr(CPUX86State *env)
+ {
+@@ -226,12 +249,21 @@
+         env->fmask = val;
+         break;
+     case MSR_FSBASE:
++        if (!ps5lab_valid_segment_base(env, val)) {
++            goto error;
++        }
+         env->segs[R_FS].base = val;
+         break;
+     case MSR_GSBASE:
++        if (!ps5lab_valid_segment_base(env, val)) {
++            goto error;
++        }
+         env->segs[R_GS].base = val;
+         break;
+     case MSR_KERNELGSBASE:
++        if (!ps5lab_valid_segment_base(env, val)) {
++            goto error;
++        }
+         env->kernelgsbase = val;
+         break;
+ #endif

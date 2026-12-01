@@ -1,0 +1,9 @@
+{
+  "machine": "pc-i440fx-11.0",
+  "cpu": "EPYC",
+  "memory_mib": 256,
+  "cpus": 1,
+  "accel": "tcg,thread=single",
+  "icount": "shift=0,align=off,sleep=off",
+  "titania_base": "0xc1010100"
+}

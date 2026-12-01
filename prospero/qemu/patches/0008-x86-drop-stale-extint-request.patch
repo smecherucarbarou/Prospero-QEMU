@@ -1,0 +1,35 @@
+diff --git a/hw/intc/apic.c b/hw/intc/apic.c
+index 8766ed0..538ef19 100644
+--- a/hw/intc/apic.c
++++ b/hw/intc/apic.c
+@@ -999,7 +999,14 @@ static int apic_register_write(APICCommonState *s, int index, uint64_t val)
+             s->lvt[n] = val;
+             if (n == APIC_LVT_TIMER) {
+                 apic_timer_update(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+-            } else if (n == APIC_LVT_LINT0 && apic_check_pic(s)) {
++            } else if (n == APIC_LVT_LINT0) {
++                /*
++                 * Masking LINT0 while the PIC still asserts INTR must also
++                 * withdraw the interrupt request that the earlier ExtINT
++                 * delivery raised; otherwise the CPU later services a
++                 * request for which no vector exists.
++                 */
++                apic_check_pic(s);
+                 apic_update_irq(s);
+             }
+         }
+diff --git a/target/i386/tcg/system/seg_helper.c b/target/i386/tcg/system/seg_helper.c
+index 8c7856b..4d1cfe6 100644
+--- a/target/i386/tcg/system/seg_helper.c
++++ b/target/i386/tcg/system/seg_helper.c
+@@ -206,6 +206,10 @@ bool x86_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+         intno = cpu_get_pic_interrupt(env);
+         qemu_log_mask(CPU_LOG_INT,
+                       "Servicing hardware INT=0x%02x\n", intno);
++        if (intno < 0) {
++            /* Stale request: neither the APIC nor the PIC has a vector. */
++            return false;
++        }
+         do_interrupt_x86_hardirq(env, intno, 1);
+         break;
+     case CPU_INTERRUPT_VIRQ:

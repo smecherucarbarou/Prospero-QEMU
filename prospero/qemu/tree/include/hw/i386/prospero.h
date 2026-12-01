@@ -1,0 +1,120 @@
+/*
+ * Prospero (PS5) laboratory platform for QEMU.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Only behaviour observed in the original kernel or documented by public
+ * hardware references is modelled.  Unknown contracts stop the VM with a
+ * recorded reason instead of returning a fabricated result.
+ */
+#ifndef HW_I386_PROSPERO_H
+#define HW_I386_PROSPERO_H
+
+#include "qom/object.h"
+
+#define TYPE_PROSPERO_MACHINE   MACHINE_TYPE_NAME("prospero")
+#define TYPE_PROSPERO_HV        "prospero-hv"
+#define TYPE_PROSPERO_PSP       "prospero-psp"
+#define TYPE_PROSPERO_TITANIA   "prospero-titania"
+#define TYPE_PROSPERO_MP4       "prospero-mp4-assist"
+#define TYPE_PROSPERO_GPU       "prospero-gpu"
+#define TYPE_PROSPERO_HOSTB     "prospero-hostb"
+#define TYPE_PROSPERO_GPP_SOC   "prospero-gpp-soc"
+#define TYPE_PROSPERO_GPP_GFX   "prospero-gpp-gfx"
+#define TYPE_PROSPERO_TITANIA_F0 "prospero-titania-f0"
+#define TYPE_PROSPERO_TITANIA_GLUE "prospero-titania-glue"
+#define TYPE_PROSPERO_REGFN     "prospero-regfn"
+#define TYPE_PROSPERO_PSP_PCI   "prospero-psp-pci"
+#define TYPE_PROSPERO_PCIFN     "prospero-pci-function"
+#define PROSPERO_SOC_BUS        0x40
+#define TYPE_PROSPERO_ECAM      "prospero-ecam"
+#define PROSPERO_ECAM_BASE      0xd0000000ULL
+#define TYPE_PROSPERO_PCIE_FN   "prospero-pcie-function"
+#define TYPE_PROSPERO_RC        "prospero-root-complex"
+#define PROSPERO_GPU_BUS        0x20
+
+/* DCN scanout model inside the GPU register file (dcn.c) */
+#define PROSPERO_DCN_N_OTG      4
+#define PROSPERO_DCN_FIRST      0xd300u     /* DMU segment 2 base, bytes */
+#define PROSPERO_DCN_END        0x16000u
+typedef struct ProsperoDcn ProsperoDcn;
+ProsperoDcn *prospero_dcn_create(PCIDevice *gpu, uint32_t *regs,
+                                 int64_t *otg_start_ns);
+uint32_t prospero_dcn_read(ProsperoDcn *d, uint32_t off, uint32_t v);
+void prospero_dcn_write(ProsperoDcn *d, uint32_t off, uint32_t v,
+                        uint32_t old);
+const char *prospero_dcn_state(ProsperoDcn *d);
+
+/* Physical addresses observed in the 07.00 kernel's own constants. */
+#define PROSPERO_TITANIA_BASE   0xc1010100ULL  /* console UART, 16 bytes */
+#define PROSPERO_MP4_BASE       0xe04f6000ULL  /* MP4 assist, 4 words    */
+#define PROSPERO_PSP_PAGE       0xfdc10000ULL  /* PSP C2P mailbox page   */
+#define PROSPERO_PSP_CMDRESP    0x570          /* returned by 808c4580   */
+
+#define PROSPERO_TMR_SLOTS      32
+
+typedef struct ProsperoTmr {
+    bool reserved;      /* hypervisor reservation (VMMCALL 0x14) */
+    bool committed;     /* PSP accepted matching descriptor (cmd 0x75) */
+    uint64_t base;
+    uint64_t length;
+} ProsperoTmr;
+
+/* Hypervisor model, consulted by the PSP mailbox for TMR commands. */
+Object *prospero_hv_get(void);
+ProsperoTmr *prospero_hv_tmr(Object *hv, uint32_t id);
+void prospero_hv_note_blocker(Object *hv, const char *fmt, ...)
+    G_GNUC_PRINTF(2, 3);
+
+void prospero_fabric_create(Object *owner, PCIBus *root, PCIBus **soc_bus,
+                            PCIBus **gpu_bus);
+void prospero_ecam_create(Object *owner, PCIBus *root);
+PCIDevice *prospero_titania_f0_create(Object *owner, PCIBus *bus);
+PCIDevice *prospero_titania_glue_create(Object *owner, PCIBus *bus);
+/* hv_iommu.c: DMA translation the hypervisor's IOMMU calls configure. */
+void prospero_hv_iommu_cover(Object *owner, PCIBus *bus);
+bool prospero_hv_iommu_attach(uint16_t devid);
+void prospero_hv_iommu_set_cmdbuf(uint64_t pa);
+void prospero_regfn_preset(PCIDevice *d, int bar, uint32_t offset,
+                           uint32_t value);
+typedef void (*ProsperoRegFnHook)(void *opaque, int bar, uint64_t offset,
+                                  uint64_t value, unsigned size,
+                                  uint8_t *store);
+void prospero_regfn_add_hook(PCIDevice *d, ProsperoRegFnHook hook,
+                             void *opaque);
+uint8_t *prospero_regfn_store(PCIDevice *d, int bar);
+MemoryRegion *prospero_regfn_bar_mr(PCIDevice *d, int bar);
+void prospero_regfn_msi(PCIDevice *d, unsigned vector);
+void prospero_salina_emc_attach(PCIDevice *glue);
+void prospero_mp4_fw_attach(PCIDevice *mp4);
+void prospero_salina_usbphy_attach(PCIDevice *fn);
+void prospero_salina_sflash_attach(PCIDevice *glue);
+void prospero_salina_ahci_attach(PCIDevice *fn, const char *drive_id);
+void prospero_salina_xhci_attach(PCIDevice *fn, const char *drive_id);
+void prospero_regfn_add_counter(PCIDevice *d, int bar, uint32_t offset,
+                                uint64_t hz);
+void prospero_regfn_add_ack(PCIDevice *d, int bar, uint32_t ctl,
+                            uint32_t ctl_mask, uint32_t sts,
+                            uint32_t sts_set, uint32_t sts_clear);
+bool prospero_hv_iommu_set_root(uint16_t devid, uint32_t pasid, uint64_t root);
+PCIDevice *prospero_regfn_create(Object *owner, const char *name, PCIBus *bus,
+                                 int devfn, uint16_t vendor, uint16_t device,
+                                 uint32_t class_code, const uint32_t *bars,
+                                 uint32_t msi_vectors, int socts_bar,
+                                 uint32_t socts_offset, uint8_t revision,
+                                 bool pcie);
+/* prospero_sbl_doorbell result bit: a reply was written at pa; post it. */
+#define PROSPERO_SBL_REPLY  (1u << 31)
+uint32_t prospero_sbl_doorbell(unsigned channel, uint32_t cmd, uint64_t pa);
+/* C2P command 0x79 (synchronous SysMail); false = failed with -5 */
+bool prospero_sbl_sysmail_sync(uint64_t pa);
+void prospero_psp_pci_notify(void);
+bool prospero_sbl_scanout_region(unsigned index, uint64_t *base,
+                                 uint64_t *size);
+typedef struct SysBusDevice SysBusDevice;
+void prospero_psp_pci_create(Object *owner, PCIBus *bus, SysBusDevice *mbox);
+PCIDevice *prospero_pcifn_create(Object *owner, const char *name, PCIBus *bus,
+                                 int devfn, uint16_t vendor, uint16_t device,
+                                 uint32_t class_code, bool pcie);
+
+#endif

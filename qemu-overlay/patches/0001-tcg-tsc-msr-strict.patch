@@ -1,0 +1,175 @@
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index c6fd1dc..d6fb2c4 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -10650,6 +10650,8 @@ static const Property x86_cpu_properties[] = {
+                      false),
+     DEFINE_PROP_BOOL("vmware-cpuid-freq", X86CPU, vmware_cpuid_freq, true),
+     DEFINE_PROP_BOOL("tcg-cpuid", X86CPU, expose_tcg, true),
++    DEFINE_PROP_BOOL("x-ps5lab-tsc-msr", X86CPU, ps5lab_tsc_msr, false),
++    DEFINE_PROP_BOOL("x-ps5lab-strict-msr", X86CPU, ps5lab_strict_msr, false),
+     DEFINE_PROP_BOOL("x-migrate-smi-count", X86CPU, migrate_smi_count,
+                      true),
+     DEFINE_PROP_BOOL("x-migrate-error-code", X86CPU, migrate_error_code, true),
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index 0b53915..5edf4ff 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -2186,6 +2186,8 @@ typedef struct CPUArchState {
+ 
+     uint64_t vm_vmcb;
+     uint64_t tsc_offset;
++    /* Experimental architectural TSC offset, separate from SVM offset. */
++    uint64_t ps5lab_tsc_offset;
+     uint64_t intercept;
+     uint16_t intercept_cr_read;
+     uint16_t intercept_cr_write;
+@@ -2359,6 +2361,8 @@ struct ArchCPU {
+     bool force_features;
+     bool expose_kvm;
+     bool expose_tcg;
++    bool ps5lab_tsc_msr;
++    bool ps5lab_strict_msr;
+     bool migratable;
+     bool migrate_smi_count;
+     bool migrate_error_code;
+diff --git a/target/i386/machine.c b/target/i386/machine.c
+index 48a2a4b..4881245 100644
+--- a/target/i386/machine.c
++++ b/target/i386/machine.c
+@@ -1560,6 +1560,25 @@ static const VMStateDescription vmstate_msr_xfd = {
+     }
+ };
+ 
++/* Experimental mode is opt-in; absent subsection preserves the stock format. */
++static bool ps5lab_msr_needed(void *opaque)
++{
++    X86CPU *cpu = opaque;
++    return cpu->ps5lab_tsc_msr || cpu->ps5lab_strict_msr;
++}
++static const VMStateDescription vmstate_ps5lab_msr = {
++    .name = "cpu/ps5lab-msr",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = ps5lab_msr_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(ps5lab_tsc_msr, X86CPU),
++        VMSTATE_BOOL(ps5lab_strict_msr, X86CPU),
++        VMSTATE_UINT64(env.ps5lab_tsc_offset, X86CPU),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static bool msr_hwcr_needed(void *opaque)
+ {
+     X86CPU *cpu = opaque;
+@@ -1906,6 +1925,7 @@ const VMStateDescription vmstate_x86_cpu = {
+         &vmstate_pdptrs,
+         &vmstate_msr_xfd,
+         &vmstate_msr_hwcr,
++        &vmstate_ps5lab_msr,
+ #ifdef TARGET_X86_64
+         &vmstate_msr_fred,
+         &vmstate_amx_xtile,
+diff --git a/target/i386/tcg/emit.c.inc b/target/i386/tcg/emit.c.inc
+index ce636b6..96dcd29 100644
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -3552,6 +3552,8 @@ static void gen_RDMSR(DisasContext *s, X86DecodedInsn *decode)
+ {
+     gen_update_cc_op(s);
+     gen_update_eip_cur(s);
++    /* MSR_TSC can read virtual time; required under icount. */
++    translator_io_start(&s->base);
+     gen_helper_rdmsr(tcg_env);
+ }
+ #else
+@@ -4692,6 +4694,8 @@ static void gen_WRMSR(DisasContext *s, X86DecodedInsn *decode)
+ {
+     gen_update_cc_op(s);
+     gen_update_eip_cur(s);
++    /* MSR_TSC can read virtual time; required under icount. */
++    translator_io_start(&s->base);
+     gen_helper_wrmsr(tcg_env);
+     s->base.is_jmp = DISAS_EOB_NEXT;
+ }
+diff --git a/target/i386/tcg/misc_helper.c b/target/i386/tcg/misc_helper.c
+index 2b5f092..55e446d 100644
+--- a/target/i386/tcg/misc_helper.c
++++ b/target/i386/tcg/misc_helper.c
+@@ -70,7 +70,7 @@ void helper_rdtsc(CPUX86State *env)
+     }
+     cpu_svm_check_intercept_param(env, SVM_EXIT_RDTSC, 0, GETPC());
+ 
+-    val = cpu_get_tsc(env) + env->tsc_offset;
++    val = cpu_get_tsc(env) + env->tsc_offset + env->ps5lab_tsc_offset;
+     env->regs[R_EAX] = (uint32_t)(val);
+     env->regs[R_EDX] = (uint32_t)(val >> 32);
+ }
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index bb79d4e..9579458 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/log.h"
+ #include "qemu/main-loop.h"
+ #include "cpu.h"
+ #include "exec/helper-proto.h"
+@@ -140,6 +141,12 @@ void helper_wrmsr(CPUX86State *env)
+         ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
+ 
+     switch ((uint32_t)env->regs[R_ECX]) {
++    case MSR_IA32_TSC:
++        if (!env_archcpu(env)->ps5lab_tsc_msr) {
++            goto unhandled_write;
++        }
++        env->ps5lab_tsc_offset = val - cpu_get_tsc(env) - env->tsc_offset;
++        break;
+     case MSR_IA32_SYSENTER_CS:
+         env->sysenter_cs = val & 0xffff;
+         break;
+@@ -318,7 +325,13 @@ void helper_wrmsr(CPUX86State *env)
+             }
+             break;
+         }
+-        /* XXX: exception? */
++unhandled_write:
++        qemu_log_mask(LOG_UNIMP, "PS5LAB-MSR write index=0x%08x policy=%s\n",
++                      (uint32_t)env->regs[R_ECX],
++                      env_archcpu(env)->ps5lab_strict_msr ? "gp" : "ignore");
++        if (env_archcpu(env)->ps5lab_strict_msr) {
++            goto error;
++        }
+         break;
+     }
+     return;
+@@ -334,6 +347,12 @@ void helper_rdmsr(CPUX86State *env)
+     cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 0, GETPC());
+ 
+     switch ((uint32_t)env->regs[R_ECX]) {
++    case MSR_IA32_TSC:
++        if (!x86_cpu->ps5lab_tsc_msr) {
++            goto unhandled_read;
++        }
++        val = cpu_get_tsc(env) + env->tsc_offset + env->ps5lab_tsc_offset;
++        break;
+     case MSR_IA32_SYSENTER_CS:
+         val = env->sysenter_cs;
+         break;
+@@ -493,7 +512,12 @@ void helper_rdmsr(CPUX86State *env)
+             val = env->mce_banks[offset];
+             break;
+         }
+-        /* XXX: exception? */
++unhandled_read:
++        qemu_log_mask(LOG_UNIMP, "PS5LAB-MSR read index=0x%08x policy=%s\n",
++                      (uint32_t)env->regs[R_ECX], x86_cpu->ps5lab_strict_msr ? "gp" : "zero");
++        if (x86_cpu->ps5lab_strict_msr) {
++            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
++        }
+         val = 0;
+         break;
+     }

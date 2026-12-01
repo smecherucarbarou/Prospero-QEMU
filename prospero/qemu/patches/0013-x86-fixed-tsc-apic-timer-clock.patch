@@ -1,0 +1,121 @@
+x86: fixed-rate TSC and configurable APIC timer clock for the ps5lab
+
+The 07.00 kernel assumes a 1.6 GHz TSC (DELAY, boot banner) and
+calibrates the local APIC timer against 25 MHz (80e8e710: 25,000,000 /
+divider within 0.7-1.3x of the measured count).  With the TSC on host
+cycles and the APIC timer at 1 GHz on the virtual clock, calibration
+fails and no event timer is accepted ("failed to find a polling timer").
+
+- X86CPU x-ps5lab-tsc-khz (default 0 = unchanged): TSC counts at that
+  rate on QEMU_CLOCK_VIRTUAL, the clock the APIC timer uses, and CPUID
+  80000007h reports it invariant (the kernel then uses it for DELAY).
+- apic-common x-timer-tick-ns (default 1 = 1 GHz, unchanged): period of
+  the APIC timer input clock.
+
+--- a/include/hw/i386/apic_internal.h
++++ b/include/hw/i386/apic_internal.h
+@@ -176,6 +176,7 @@
+ 
+     uint32_t divide_conf;
+     int count_shift;
++    uint32_t tick_ns;           /* timer input period; 1 = 1 GHz (default) */
+     uint32_t initial_count;
+     int64_t initial_count_load_time;
+     int64_t next_time;
+--- a/hw/intc/apic_common.c
++++ b/hw/intc/apic_common.c
+@@ -140,7 +140,8 @@
+         return false;
+     }
+ 
+-    d = (current_time - s->initial_count_load_time) >> s->count_shift;
++    d = ((current_time - s->initial_count_load_time) / MAX(s->tick_ns, 1)) >>
++        s->count_shift;
+ 
+     if (s->lvt[APIC_LVT_TIMER] & APIC_LVT_TIMER_PERIODIC) {
+         if (!s->initial_count) {
+@@ -154,7 +155,8 @@
+         }
+         d = (uint64_t)s->initial_count + 1;
+     }
+-    s->next_time = s->initial_count_load_time + (d << s->count_shift);
++    s->next_time = s->initial_count_load_time +
++        (d << s->count_shift) * MAX(s->tick_ns, 1);
+     s->timer_expiry = s->next_time;
+     return true;
+ }
+@@ -163,8 +165,8 @@
+ {
+     int64_t d;
+     uint32_t val;
+-    d = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->initial_count_load_time) >>
+-        s->count_shift;
++    d = ((qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->initial_count_load_time) /
++         MAX(s->tick_ns, 1)) >> s->count_shift;
+     if (s->lvt[APIC_LVT_TIMER] & APIC_LVT_TIMER_PERIODIC) {
+         /* periodic */
+         val = s->initial_count - (d % ((uint64_t)s->initial_count + 1));
+@@ -390,6 +392,8 @@
+ 
+ static const Property apic_properties_common[] = {
+     DEFINE_PROP_UINT8("version", APICCommonState, version, 0x14),
++    /* Timer input clock period in ns (1 = QEMU's 1 GHz; 40 = 25 MHz). */
++    DEFINE_PROP_UINT32("x-timer-tick-ns", APICCommonState, tick_ns, 1),
+     DEFINE_PROP_BIT("vapic", APICCommonState, vapic_control, VAPIC_ENABLE_BIT,
+                     true),
+ };
+--- a/hw/i386/x86-cpu.c
++++ b/hw/i386/x86-cpu.c
+@@ -23,6 +23,8 @@
+ #include "qemu/osdep.h"
+ #include "system/whpx.h"
+ #include "system/cpu-timers.h"
++#include "qemu/timer.h"
++#include "qemu/host-utils.h"
+ #include "trace.h"
+ 
+ #include "hw/i386/x86.h"
+@@ -34,6 +36,12 @@
+ /* TSC handling */
+ uint64_t cpu_get_tsc(CPUX86State *env)
+ {
++    uint32_t khz = env_archcpu(env)->ps5lab_tsc_khz;
++
++    if (khz) {
++        /* Fixed-rate TSC on the virtual clock, like the APIC timer. */
++        return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), khz, 1000000);
++    }
+     return cpus_get_elapsed_ticks();
+ }
+ 
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -2381,6 +2381,7 @@
+     bool ps5lab_lbr_loaded;
+     bool ps5lab_sony_msr;
+     uint32_t ps5lab_p0_mhz;
++    uint32_t ps5lab_tsc_khz;
+     /* Accepted for launcher compatibility; see hw/i386/prospero/hv.c. */
+     bool ps5lab_cpuid_masquerade;
+     bool ps5lab_sony_loaded;
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -9032,6 +9032,9 @@
+         }
+         *ecx = 0;
+         *edx = env->features[FEAT_8000_0007_EDX];
++        if (cpu->ps5lab_tsc_khz) {
++            *edx |= CPUID_APM_INVTSC;   /* fixed-rate TSC: invariant */
++        }
+         break;
+     case 0x80000008:
+         /* virtual & phys address size in low 2 bytes. */
+@@ -10673,6 +10676,8 @@
+     DEFINE_PROP_BOOL("x-ps5lab-sony-msr-experiment", X86CPU, ps5lab_sony_msr, false),
+     /* PStateDef0 core frequency; laboratory default: PS5 CPU maximum. */
+     DEFINE_PROP_UINT32("x-ps5lab-p0-mhz", X86CPU, ps5lab_p0_mhz, 3500),
++    /* Non-zero: TSC counts at this rate on QEMU's virtual clock. */
++    DEFINE_PROP_UINT32("x-ps5lab-tsc-khz", X86CPU, ps5lab_tsc_khz, 0),
+     /* No CPUID effect: the prospero hypervisor model owns hypercall 0x1F. */
+     DEFINE_PROP_BOOL("x-ps5lab-cpuid-masquerade", X86CPU, ps5lab_cpuid_masquerade, false),
+     DEFINE_PROP_BOOL("x-migrate-smi-count", X86CPU, migrate_smi_count,

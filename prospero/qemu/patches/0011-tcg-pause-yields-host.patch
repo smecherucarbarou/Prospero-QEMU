@@ -1,0 +1,35 @@
+target/i386: application processors yield the host thread on PAUSE
+
+With MTTCG each vCPU has a host thread.  The 07.00 kernel parks 15 APs
+in a PAUSE spin until SMP release, which on a small host starves the
+BSP.  Under x-ps5lab-sony-msr-experiment, PAUSE on an AP sleeps the vCPU
+thread for 200 us before leaving the TB; guest time is unaffected.
+
+--- a/target/i386/tcg/misc_helper.c
++++ b/target/i386/tcg/misc_helper.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "system/tcg.h"
+ #include "qemu/log.h"
+ #include "cpu.h"
+ #include "exec/helper-proto.h"
+@@ -96,6 +97,17 @@
+     do_end_instruction(env);
+     helper_rechecking_single_step(env);
+ 
++    /*
++     * ps5lab: with one host thread per vCPU, a guest spin-wait on PAUSE
++     * (e.g. APs waiting for release) would take host CPU from the vCPUs
++     * doing work.  Application processors yield the host thread briefly;
++     * guest-visible time (TSC, timers) is unaffected, only wall-clock
++     * scheduling changes.  The BSP is never delayed.
++     */
++    if (env_archcpu(env)->ps5lab_sony_msr && qemu_tcg_mttcg_enabled() &&
++        cs->cpu_index != 0) {
++        g_usleep(200);
++    }
+     /* Just let another CPU run.  */
+     cs->exception_index = EXCP_INTERRUPT;
+     cpu_loop_exit(cs);

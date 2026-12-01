@@ -1,0 +1,19 @@
+# Addresses in the 07.00 manu kernel (link address, slide 0). Observation only.
+# <vaddr> <name> [log=N] [reg=NAME]
+ffffffff80450280 kernel-entry
+ffffffff80aa3480 pmap-bootstrap-entry
+ffffffff80aa44ac native-cr3-switch
+ffffffff80bca015 pmap-bootstrap-return
+ffffffff80dc22c9 hv-cpuid-identity-call log=4
+ffffffff80dc24df hv-tmr-reserve-call log=8
+ffffffff80dc24fc hv-tmr-compensate-call log=8
+ffffffff8050b6f0 psp-mailbox-helper log=8
+ffffffff80bcf240 app-memory-panic-branch
+ffffffff8074c060 sysinit-entry
+ffffffff8074c1a0 sysinit-callback-call log=2000 reg=rcx
+ffffffff8074c1a2 sysinit-callback-return log=2000
+ffffffff804b6410 kernel-trap-handler-observed log=16
+ffffffff80814af7 run16-final-rip
+ffffffff806b0c80 gc-pci-attach
+ffffffff80ba6320 gbase-lock-init
+ffffffff80bd4120 mp3-sysinit

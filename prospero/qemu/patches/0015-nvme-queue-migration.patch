@@ -1,0 +1,348 @@
+diff -ru a/hw/nvme/ctrl.c b/hw/nvme/ctrl.c
+--- a/hw/nvme/ctrl.c	2026-11-28 15:15:21.038000000 +0000
++++ b/hw/nvme/ctrl.c	2026-11-28 15:25:08.585000000 +0000
+@@ -9504,6 +9504,322 @@
+     return pci_default_read_config(dev, address, len);
+ }
+ 
++/*
++ * Prospero: serialisation of an enabled controller.
++ *
++ * Upstream marks the NVMe controller unmigratable.  This subsection saves
++ * the run-time state needed to resume an enabled, quiescent controller:
++ * page size, doorbell-buffer configuration, the AER state and the
++ * configuration and head/tail/phase of every submission and completion
++ * queue.  Saving is refused while any command other than an outstanding
++ * Asynchronous Event Request is in flight, or while a completion is still
++ * waiting to be posted, so no request or DMA state needs to be carried.
++ * A device model embedding NvmeCtrl adds a subsection (named after its
++ * own vmsd, as subsection lookup requires) using these callbacks and the
++ * mig_blob_len/mig_blob fields.
++ */
++#define NVME_MIG_MAGIC   0x4e4d4731u   /* "NMG1" */
++
++typedef struct QEMU_PACKED NvmeMigHdr {
++    uint32_t magic;
++    uint16_t page_bits;
++    uint8_t  qs_created;
++    uint8_t  dbbuf_enabled;
++    uint64_t dbbuf_dbs;
++    uint64_t dbbuf_eis;
++    uint64_t host_timestamp;
++    int64_t  timestamp_age_ms;
++    uint32_t irq_status;
++    uint32_t dn;
++    uint32_t async_config;
++    uint16_t temp_thresh_hi;
++    uint16_t temp_thresh_low;
++    uint8_t  aer_mask;
++    uint8_t  outstanding_aers;
++    uint16_t aer_queued;
++    uint16_t ncq;
++    uint16_t nsq;
++} NvmeMigHdr;
++
++typedef struct QEMU_PACKED NvmeMigCq {
++    uint64_t dma_addr;
++    uint32_t head, tail;
++    uint16_t cqid, vector, size, irq_enabled;
++    uint8_t  phase;
++} NvmeMigCq;
++
++typedef struct QEMU_PACKED NvmeMigSq {
++    uint64_t dma_addr;
++    uint32_t head, tail;
++    uint16_t sqid, cqid, size;
++} NvmeMigSq;
++
++static bool nvme_mig_is_aer(NvmeCtrl *n, NvmeRequest *req)
++{
++    for (int i = 0; i < n->outstanding_aers; i++) {
++        if (n->aer_reqs[i] == req) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool nvme_mig_pre_save(void *opaque, Error **errp)
++{
++    NvmeCtrl *n = opaque;
++    NvmeMigHdr h = { 0 };
++    NvmeAsyncEvent *ev;
++    GByteArray *b;
++    int ncq = 0, nsq = 0;
++    uint32_t i;
++
++    g_free(n->mig_blob);
++    n->mig_blob = NULL;
++    n->mig_blob_len = 0;
++
++    if (!NVME_CC_EN(ldl_le_p(&n->bar.cc)) || !n->cq[0]) {
++        return true;
++    }
++    if (n->cmb.cmse || n->pmr.cmse) {
++        error_setg(errp, "nvme: CMB/PMR enabled; not supported for migration");
++        return false;
++    }
++    for (i = 0; i <= n->params.max_ioqpairs; i++) {
++        NvmeSQueue *sq = n->sq[i];
++        NvmeCQueue *cq = n->cq[i];
++        NvmeRequest *r;
++
++        if (cq) {
++            if (!QTAILQ_EMPTY(&cq->req_list)) {
++                error_setg(errp, "nvme: CQ %u has unposted completions", i);
++                return false;
++            }
++            ncq++;
++        }
++        if (sq) {
++            QTAILQ_FOREACH(r, &sq->out_req_list, entry) {
++                if (i != 0 || !nvme_mig_is_aer(n, r)) {
++                    error_setg(errp, "nvme: SQ %u has a command in flight "
++                               "(opcode 0x%x)", i, r->cmd.opcode);
++                    return false;
++                }
++            }
++            if (sq->head != sq->tail) {
++                error_setg(errp, "nvme: SQ %u has unfetched commands", i);
++                return false;
++            }
++            nsq++;
++        }
++    }
++
++    h.magic = NVME_MIG_MAGIC;
++    h.page_bits = n->page_bits;
++    h.qs_created = n->qs_created;
++    h.dbbuf_enabled = n->dbbuf_enabled;
++    h.dbbuf_dbs = n->dbbuf_dbs;
++    h.dbbuf_eis = n->dbbuf_eis;
++    h.host_timestamp = n->host_timestamp;
++    h.timestamp_age_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) -
++                         n->timestamp_set_qemu_clock_ms;
++    h.irq_status = n->irq_status;
++    h.dn = n->dn;
++    h.async_config = n->features.async_config;
++    h.temp_thresh_hi = n->features.temp_thresh_hi;
++    h.temp_thresh_low = n->features.temp_thresh_low;
++    h.aer_mask = n->aer_mask;
++    h.outstanding_aers = n->outstanding_aers;
++    h.aer_queued = n->aer_queued;
++    h.ncq = ncq;
++    h.nsq = nsq;
++
++    b = g_byte_array_new();
++    g_byte_array_append(b, (uint8_t *)&h, sizeof(h));
++    for (i = 0; i < n->outstanding_aers; i++) {
++        uint16_t cid = n->aer_reqs[i]->cqe.cid;
++        g_byte_array_append(b, (uint8_t *)&cid, sizeof(cid));
++    }
++    QTAILQ_FOREACH(ev, &n->aer_queue, entry) {
++        g_byte_array_append(b, (uint8_t *)&ev->result, sizeof(ev->result));
++    }
++    for (i = 0; i <= n->params.max_ioqpairs; i++) {
++        NvmeCQueue *cq = n->cq[i];
++        NvmeMigCq m;
++
++        if (!cq) {
++            continue;
++        }
++        m = (NvmeMigCq) {
++            .dma_addr = cq->dma_addr, .head = cq->head, .tail = cq->tail,
++            .cqid = cq->cqid, .vector = cq->vector, .size = cq->size,
++            .irq_enabled = cq->irq_enabled, .phase = cq->phase,
++        };
++        g_byte_array_append(b, (uint8_t *)&m, sizeof(m));
++    }
++    for (i = 0; i <= n->params.max_ioqpairs; i++) {
++        NvmeSQueue *sq = n->sq[i];
++        NvmeMigSq m;
++
++        if (!sq) {
++            continue;
++        }
++        m = (NvmeMigSq) {
++            .dma_addr = sq->dma_addr, .head = sq->head, .tail = sq->tail,
++            .sqid = sq->sqid, .cqid = sq->cqid, .size = sq->size,
++        };
++        g_byte_array_append(b, (uint8_t *)&m, sizeof(m));
++    }
++    n->mig_blob_len = b->len;
++    n->mig_blob = g_byte_array_free(b, false);
++    return true;
++}
++
++int nvme_mig_post_save(void *opaque)
++{
++    NvmeCtrl *n = opaque;
++
++    g_free(n->mig_blob);
++    n->mig_blob = NULL;
++    n->mig_blob_len = 0;
++    return 0;
++}
++
++bool nvme_mig_post_load(void *opaque, int version_id, Error **errp)
++{
++    NvmeCtrl *n = opaque;
++    const uint8_t *p = n->mig_blob, *end = p + n->mig_blob_len;
++    NvmeMigHdr h;
++    bool ok = false;
++    int i;
++
++    if (!n->mig_blob_len) {
++        return true;
++    }
++#define TAKE(dst) do {                                         \
++        if (p + sizeof(*(dst)) > end) { goto bad; }            \
++        memcpy((dst), p, sizeof(*(dst))); p += sizeof(*(dst)); \
++    } while (0)
++    TAKE(&h);
++    if (h.magic != NVME_MIG_MAGIC || h.outstanding_aers > n->params.aerl + 1 ||
++        !NVME_CC_EN(ldl_le_p(&n->bar.cc)) || n->cq[0] || n->sq[0]) {
++        goto bad;
++    }
++    n->page_bits = h.page_bits;
++    n->page_size = 1u << h.page_bits;
++    n->max_prp_ents = n->page_size / sizeof(uint64_t);
++    n->qs_created = h.qs_created;
++    n->dbbuf_enabled = h.dbbuf_enabled;
++    n->dbbuf_dbs = h.dbbuf_dbs;
++    n->dbbuf_eis = h.dbbuf_eis;
++    n->host_timestamp = h.host_timestamp;
++    n->timestamp_set_qemu_clock_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) -
++                                     h.timestamp_age_ms;
++    n->irq_status = h.irq_status;
++    n->dn = h.dn;
++    n->features.async_config = h.async_config;
++    n->features.temp_thresh_hi = h.temp_thresh_hi;
++    n->features.temp_thresh_low = h.temp_thresh_low;
++    n->aer_mask = h.aer_mask;
++
++    {
++        uint16_t cids[256];
++
++        for (i = 0; i < h.outstanding_aers; i++) {
++            TAKE(&cids[i]);
++        }
++        for (i = 0; i < h.aer_queued; i++) {
++            NvmeAsyncEvent *ev = g_new0(NvmeAsyncEvent, 1);
++            if (p + sizeof(ev->result) > end) {
++                g_free(ev);
++                goto bad;
++            }
++            memcpy(&ev->result, p, sizeof(ev->result));
++            p += sizeof(ev->result);
++            QTAILQ_INSERT_TAIL(&n->aer_queue, ev, entry);
++            n->aer_queued++;
++        }
++        for (i = 0; i < h.ncq; i++) {
++            NvmeMigCq m;
++            NvmeCQueue *cq;
++
++            TAKE(&m);
++            if (m.cqid > n->params.max_ioqpairs || n->cq[m.cqid] || !m.size ||
++                m.head >= m.size || m.tail >= m.size) {
++                goto bad;
++            }
++            cq = m.cqid ? g_new0(NvmeCQueue, 1) : &n->admin_cq;
++            nvme_init_cq(cq, n, m.dma_addr, m.cqid, m.vector, m.size,
++                         m.irq_enabled);
++            cq->head = m.head;
++            cq->tail = m.tail;
++            cq->phase = m.phase;
++        }
++        for (i = 0; i < h.nsq; i++) {
++            NvmeMigSq m;
++            NvmeSQueue *sq;
++
++            TAKE(&m);
++            if (m.sqid > n->params.max_ioqpairs || n->sq[m.sqid] || !m.size ||
++                m.cqid > n->params.max_ioqpairs || !n->cq[m.cqid] ||
++                m.head >= m.size || m.tail >= m.size) {
++                goto bad;
++            }
++            sq = m.sqid ? g_new0(NvmeSQueue, 1) : &n->admin_sq;
++            nvme_init_sq(sq, n, m.dma_addr, m.sqid, m.cqid, m.size);
++            sq->head = m.head;
++            sq->tail = m.tail;
++        }
++        if (h.outstanding_aers && !n->sq[0]) {
++            goto bad;
++        }
++        for (i = 0; i < h.outstanding_aers; i++) {
++            NvmeSQueue *sq = n->sq[0];
++            NvmeRequest *req = QTAILQ_FIRST(&sq->req_list);
++
++            QTAILQ_REMOVE(&sq->req_list, req, entry);
++            QTAILQ_INSERT_TAIL(&sq->out_req_list, req, entry);
++            nvme_req_clear(req);
++            req->cmd.opcode = NVME_ADM_CMD_ASYNC_EV_REQ;
++            req->cmd.cid = cids[i];
++            req->cqe.cid = cids[i];
++            n->aer_reqs[i] = req;
++        }
++        n->outstanding_aers = h.outstanding_aers;
++    }
++#undef TAKE
++
++    /* as nvme_start_ctrl: attach the supported, non-detached namespaces */
++    for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
++        NvmeNamespace *ns = nvme_subsys_ns(n->subsys, i);
++
++        if (!ns || (!ns->params.shared && ns->ctrl != n)) {
++            continue;
++        }
++        if (nvme_csi_supported(n, ns->csi) && !ns->params.detached) {
++            if (!ns->attached || ns->params.shared) {
++                nvme_attach_ns(n, ns);
++            }
++        }
++    }
++    nvme_update_dsm_limits(n, NULL);
++    ok = true;
++bad:
++    g_free(n->mig_blob);
++    n->mig_blob = NULL;
++    n->mig_blob_len = 0;
++    if (!ok) {
++        error_setg(errp, "nvme: invalid queue state in migration stream");
++    }
++    return ok;
++}
++
++bool nvme_mig_needed(void *opaque)
++{
++    NvmeCtrl *n = opaque;
++
++    return NVME_CC_EN(ldl_le_p(&n->bar.cc)) && n->cq[0];
++}
++
++
+ static const VMStateDescription nvme_vmstate = {
+     .name = "nvme",
+     .unmigratable = 1,
+diff -ru a/hw/nvme/nvme.h b/hw/nvme/nvme.h
+--- a/hw/nvme/nvme.h	2026-11-28 15:15:21.038000000 +0000
++++ b/hw/nvme/nvme.h	2026-11-28 15:25:08.586000000 +0000
+@@ -666,8 +666,18 @@
+ 
+     /* Socket mapping to SPDM over NVMe Security In/Out commands */
+     int spdm_socket;
++
++    /* Prospero: transient queue-state blob for nvme_vmstate_queues */
++    uint8_t     *mig_blob;
++    uint32_t    mig_blob_len;
+ } NvmeCtrl;
+ 
++/* Prospero: queue-state migration callbacks (see ctrl.c) */
++bool nvme_mig_needed(void *opaque);
++bool nvme_mig_pre_save(void *opaque, Error **errp);
++int nvme_mig_post_save(void *opaque);
++bool nvme_mig_post_load(void *opaque, int version_id, Error **errp);
++
+ typedef enum NvmeResetType {
+     NVME_RESET_FUNCTION   = 0,
+     NVME_RESET_CONTROLLER = 1,

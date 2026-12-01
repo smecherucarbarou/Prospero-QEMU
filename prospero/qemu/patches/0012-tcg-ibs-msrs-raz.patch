@@ -1,0 +1,41 @@
+target/i386: IBS MSRs read as zero for the ps5lab CPU
+
+The 07.00 kernel reads IBS_OP_CTL in an interrupt path without checking
+CPUID and took #GP with interrupts disabled in a loop.  Under
+x-ps5lab-sony-msr-experiment, C001_1030-C001_103A read 0 (IBS disabled,
+no valid sample) and ignore writes.
+
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -237,6 +237,11 @@
+             env->prospero_aperf_offset = cpu_get_tsc(env) - val;
+         }
+         break;
++    case 0xc0011030 ... 0xc001103a: /* IBS (see helper_rdmsr) */
++        if (!env_archcpu(env)->ps5lab_sony_msr) {
++            goto unhandled_write;
++        }
++        break;
+     case 0xc0010114: /* VM_CR */
+         /*
+          * AMD64 APM vol. 2, 15.30.1: DPD(0), R_INIT(1), DIS_A20M(2),
+@@ -503,6 +508,19 @@
+         }
+         val = env->prospero_vm_cr;
+         break;
++    case 0xc0011030 ... 0xc001103a:
++        /*
++         * Instruction-Based Sampling control/status/data MSRs (family 17h
++         * PPR).  The 07.00 kernel reads IBS_OP_CTL (C001_1033) in an
++         * interrupt path (8078cd80) whatever CPUID says.  IBS is not
++         * implemented: the registers read 0 (no sample valid, sampling
++         * disabled) and writes are ignored.
++         */
++        if (!x86_cpu->ps5lab_sony_msr) {
++            goto unhandled_read;
++        }
++        val = 0;
++        break;
+     case 0xc0010064 ... 0xc001006b:
+         /*
+          * Family 17h PStateDef[0..7] (read only here).  The 07.00

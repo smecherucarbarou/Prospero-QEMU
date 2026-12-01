@@ -1,0 +1,254 @@
+diff --git a/contrib/plugins/meson.build b/contrib/plugins/meson.build
+index 099319e..1acfb4c 100644
+--- a/contrib/plugins/meson.build
++++ b/contrib/plugins/meson.build
+@@ -9,6 +9,7 @@ contrib_plugins = [
+ 'howvec.c',
+ 'hwprofile.c',
+ 'ips.c',
++'prospero-mon.c',
+ 'stoptrigger.c',
+ 'traps.c',
+ 'uftrace.c',
+diff --git a/hw/i386/Kconfig b/hw/i386/Kconfig
+index 12473ac..cb80d8b 100644
+--- a/hw/i386/Kconfig
++++ b/hw/i386/Kconfig
+@@ -71,6 +71,11 @@ config PC_ACPI
+     select PFLASH_CFI01
+     depends on ACPI_SMBUS
+ 
++config PROSPERO
++    bool
++    default y
++    depends on I440FX
++
+ config I440FX
+     bool
+     default y
+diff --git a/hw/i386/meson.build b/hw/i386/meson.build
+index 63ae57b..9318047 100644
+--- a/hw/i386/meson.build
++++ b/hw/i386/meson.build
+@@ -14,6 +14,7 @@ i386_ss.add(when: 'CONFIG_X86_IOMMU', if_true: files('x86-iommu.c'),
+ i386_ss.add(when: 'CONFIG_AMD_IOMMU', if_true: files('amd_iommu.c'),
+                                       if_false: files('amd_iommu-stub.c'))
+ i386_ss.add(when: 'CONFIG_I440FX', if_true: files('pc_piix.c'))
++subdir('prospero')
+ i386_ss.add(when: 'CONFIG_ISAPC', if_true: files('isapc.c'))
+ i386_ss.add(when: 'CONFIG_MICROVM', if_true: files('x86-common.c', 'microvm.c', 'acpi-microvm.c', 'microvm-dt.c'))
+ i386_ss.add(when: 'CONFIG_NITRO_ENCLAVE', if_true: files('nitro_enclave.c'))
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index 5f0d85d..14cb4ab 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -51,6 +51,9 @@
+ #include "disas/capstone.h"
+ #include "cpu-internal.h"
+ 
++
++X86HypercallHandler x86_hypercall_handler;
++
+ static void x86_cpu_realizefn(DeviceState *dev, Error **errp);
+ static void x86_cpu_get_supported_cpuid(uint32_t func, uint32_t index,
+                                         uint32_t *eax, uint32_t *ebx,
+@@ -10668,6 +10671,8 @@ static const Property x86_cpu_properties[] = {
+     DEFINE_PROP_BOOL("x-ps5lab-strict-msr", X86CPU, ps5lab_strict_msr, false),
+     DEFINE_PROP_BOOL("x-ps5lab-amd-lbr", X86CPU, ps5lab_amd_lbr, false),
+     DEFINE_PROP_BOOL("x-ps5lab-sony-msr-experiment", X86CPU, ps5lab_sony_msr, false),
++    /* No CPUID effect: the prospero hypervisor model owns hypercall 0x1F. */
++    DEFINE_PROP_BOOL("x-ps5lab-cpuid-masquerade", X86CPU, ps5lab_cpuid_masquerade, false),
+     DEFINE_PROP_BOOL("x-migrate-smi-count", X86CPU, migrate_smi_count,
+                      true),
+     DEFINE_PROP_BOOL("x-migrate-error-code", X86CPU, migrate_error_code, true),
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index 343e4e7..cc00e97 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -2197,6 +2197,11 @@ typedef struct CPUArchState {
+     /* Synthetic Sony compatibility experiment, independent of legacy LBR. */
+     uint64_t ps5lab_sony_control;
+     uint64_t ps5lab_sony_bank[8];
++    /* Prospero: AMD MPERF/APERF (MSR 0xE7/0xE8), counting with the TSC. */
++    uint64_t prospero_mperf_offset;
++    uint64_t prospero_aperf_offset;
++    /* Prospero: AMD VM_CR (MSR 0xC0010114). */
++    uint64_t prospero_vm_cr;
+     uint64_t intercept;
+     uint16_t intercept_cr_read;
+     uint16_t intercept_cr_write;
+@@ -2375,6 +2380,8 @@ struct ArchCPU {
+     bool ps5lab_amd_lbr;
+     bool ps5lab_lbr_loaded;
+     bool ps5lab_sony_msr;
++    /* Accepted for launcher compatibility; see hw/i386/prospero/hv.c. */
++    bool ps5lab_cpuid_masquerade;
+     bool ps5lab_sony_loaded;
+     bool migratable;
+     bool migrate_smi_count;
+@@ -3132,4 +3139,17 @@ static inline bool ctl_has_irq(CPUX86State *env)
+ #define SUB_COUT_VEC(op1, op2, result) \
+    MAJ_INV1(op1, op2, result)
+ 
++/*
++ * Optional hypervisor model for VMMCALL issued outside SVM guest mode.
++ * Installed by a board (e.g. the prospero machine); NULL otherwise, in
++ * which case VMMCALL behaves exactly as before.
++ */
++typedef enum X86HypercallResult {
++    X86_HYPERCALL_UNHANDLED,    /* raise #UD as without a hypervisor */
++    X86_HYPERCALL_HANDLED,      /* registers updated, continue after VMMCALL */
++    X86_HYPERCALL_STOP,         /* VM stop requested, remain at VMMCALL */
++} X86HypercallResult;
++typedef X86HypercallResult (*X86HypercallHandler)(X86CPU *cpu);
++extern X86HypercallHandler x86_hypercall_handler;
++
+ #endif /* I386_CPU_H */
+diff --git a/target/i386/machine.c b/target/i386/machine.c
+index 51dace6..8c40d3c 100644
+--- a/target/i386/machine.c
++++ b/target/i386/machine.c
+@@ -1627,6 +1627,24 @@ static int ps5lab_sony_post_load(void *opaque, int version_id)
+     return 0;
+ }
+ 
++static bool prospero_perf_needed(void *opaque)
++{
++    return X86_CPU(opaque)->ps5lab_sony_msr;
++}
++
++static const VMStateDescription vmstate_prospero_perf = {
++    .name = "cpu/prospero-mperf-aperf",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = prospero_perf_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT64(env.prospero_mperf_offset, X86CPU),
++        VMSTATE_UINT64(env.prospero_aperf_offset, X86CPU),
++        VMSTATE_UINT64(env.prospero_vm_cr, X86CPU),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription vmstate_ps5lab_sony = {
+     .name = "cpu/ps5lab-sony-msr-experiment",
+     .version_id = 1,
+@@ -2008,6 +2026,7 @@ const VMStateDescription vmstate_x86_cpu = {
+         &vmstate_ps5lab_msr,
+         &vmstate_ps5lab_lbr,
+         &vmstate_ps5lab_sony,
++        &vmstate_prospero_perf,
+ #ifdef TARGET_X86_64
+         &vmstate_msr_fred,
+         &vmstate_amx_xtile,
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index ee6747b..dcef56e 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -220,6 +220,39 @@ void helper_wrmsr(CPUX86State *env)
+         }
+         env->ps5lab_sony_bank[(uint32_t)env->regs[R_ECX] - 0xc0000110] = val;
+         break;
++    case 0xe7: /* MPERF */
++    case 0xe8: /* APERF */
++        /*
++         * AMD family 17h implements both as writable 64-bit counters
++         * (AMD64 APM vol. 2, 17.3).  The 07.00 kernel writes MPERF
++         * without checking CPUID 6.  Without a P-state model both count
++         * at the TSC rate.
++         */
++        if (!env_archcpu(env)->ps5lab_sony_msr) {
++            goto unhandled_write;
++        }
++        if ((uint32_t)env->regs[R_ECX] == 0xe7) {
++            env->prospero_mperf_offset = cpu_get_tsc(env) - val;
++        } else {
++            env->prospero_aperf_offset = cpu_get_tsc(env) - val;
++        }
++        break;
++    case 0xc0010114: /* VM_CR */
++        /*
++         * AMD64 APM vol. 2, 15.30.1: DPD(0), R_INIT(1), DIS_A20M(2),
++         * LOCK(3), SVMDIS(4).  The reset value 0 means SVM is available
++         * and unlocked, matching CPUID.  SVMDIS cannot change once LOCK
++         * is set.  Only the register is modelled, not DPD/R_INIT effects.
++         */
++        if (!env_archcpu(env)->ps5lab_sony_msr) {
++            goto unhandled_write;
++        }
++        if (val & ~UINT64_C(0x1f) ||
++            ((env->prospero_vm_cr & 8) && ((val ^ env->prospero_vm_cr) & 0x18))) {
++            goto error;
++        }
++        env->prospero_vm_cr = val;
++        break;
+     case 0x1d9: /* AMD Family 17h DebugCtl; experimental LBR subset. */
+         if (!env_archcpu(env)->ps5lab_amd_lbr) {
+             goto unhandled_write;
+@@ -464,6 +497,21 @@ void helper_rdmsr(CPUX86State *env)
+         }
+         val = env->ps5lab_sony_bank[(uint32_t)env->regs[R_ECX] - 0xc0000110];
+         break;
++    case 0xc0010114:
++        if (!x86_cpu->ps5lab_sony_msr) {
++            goto unhandled_read;
++        }
++        val = env->prospero_vm_cr;
++        break;
++    case 0xe7:
++    case 0xe8:
++        if (!x86_cpu->ps5lab_sony_msr) {
++            goto unhandled_read;
++        }
++        val = cpu_get_tsc(env) - ((uint32_t)env->regs[R_ECX] == 0xe7 ?
++                                  env->prospero_mperf_offset :
++                                  env->prospero_aperf_offset);
++        break;
+     case 0x1d9:
+     case 0x1db ... 0x1de:
+         if (!x86_cpu->ps5lab_amd_lbr) {
+diff --git a/target/i386/tcg/system/svm_helper.c b/target/i386/tcg/system/svm_helper.c
+index d5ffabc..9dcdf6c 100644
+--- a/target/i386/tcg/system/svm_helper.c
++++ b/target/i386/tcg/system/svm_helper.c
+@@ -471,6 +471,20 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
+ void helper_vmmcall(CPUX86State *env)
+ {
+     cpu_svm_check_intercept_param(env, SVM_EXIT_VMMCALL, 0, GETPC());
++    if (x86_hypercall_handler && !(env->hflags & HF_GUEST_MASK)) {
++        switch (x86_hypercall_handler(env_archcpu(env))) {
++        case X86_HYPERCALL_HANDLED:
++            return;
++        case X86_HYPERCALL_STOP: {
++            CPUState *cs = env_cpu(env);
++            cs->halted = 1;
++            cs->exception_index = EXCP_HLT;
++            cpu_loop_exit(cs);
++        }
++        case X86_HYPERCALL_UNHANDLED:
++            break;
++        }
++    }
+     raise_exception(env, EXCP06_ILLOP);
+ }
+ 
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index d59c94f..128d87c 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -2970,12 +2970,14 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
+             break;
+ 
+         case 0xd9: /* VMMCALL */
+-            if (!SVME(s)) {
++            if (!SVME(s) && !x86_hypercall_handler) {
+                 goto illegal_op;
+             }
+             gen_update_cc_op(s);
+             gen_update_eip_cur(s);
+             gen_helper_vmmcall(tcg_env);
++            /* A hypervisor model may have changed registers. */
++            s->base.is_jmp = DISAS_EOB_NEXT;
+             break;
+ 
+         case 0xda: /* VMLOAD */

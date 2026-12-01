@@ -1,0 +1,33 @@
+{
+  "name": "reference-1360-authorized-inputs-only",
+  "contract": "reference-1360-trampoline",
+  "software_origin": "user-supplied",
+  "status": "audit-template-only; not an execution authorization or a validated Sony boot contract",
+  "cpu": {"model": "EPYC", "count": 8, "tsc_msr": true, "strict_msr": true},
+  "memory": {
+    "ram_mib": 2048,
+    "loader_phys": "0x100000",
+    "kernel_phys": "0x1e3f0000",
+    "kernel_va": "0xffffffff9e3f0000",
+    "kernel_entry": "0xffffffff9e642a90",
+    "dmap_base": "0xffff8e7700000000",
+    "dmap_gib": 1,
+    "tables_phys": "0x80000",
+    "info_phys": "0x9b000",
+    "stack_top": "0x97000",
+    "uart_readonly": false
+  },
+  "devices": {"titania": true},
+  "handoff": {
+    "source": "pinned public reference trampoline, not an independently verified original loader",
+    "metadata_phys": "0x22224000",
+    "physfree": "0x22225000",
+    "stack_format": "dword zero, modulep >> 12, physfree >> 12 at RSP+0,+4,+8",
+    "gs_base": "0xffffffff80099000",
+    "kernel_gs_base": "0x0"
+  },
+  "deterministic": false,
+  "limits": {"timeout_s": 60, "trace_mib": 32},
+  "workload": {"fault_op": 0},
+  "expect": {"outcome": "observe"}
+}

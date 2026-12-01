@@ -1,0 +1,29 @@
+target/i386: SoC timestamp MSR C001_10AD for the ps5lab CPU
+
+The 07.00 kernel mp4 driver (80dca910) reads MSR C001_10AD, a 64-bit
+SoC timestamp, and compares it with the MP4 coprocessor copy.  Under
+x-ps5lab-sony-msr-experiment it reads a 100 MHz count of the virtual
+clock (rate not known); writes are not accepted.
+
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -508,6 +508,19 @@
+         }
+         val = env->prospero_vm_cr;
+         break;
++    case 0xc00110ad:
++        /*
++         * 64-bit SoC timestamp the 07.00 kernel's mp4 driver compares with
++         * the MP4 coprocessor's copy (80dca910: MSR vs BAR2 +0x10058/
++         * +0x1005c, up to 32 correction rounds).  Not documented; its rate
++         * is not known.  Modelled as a 100 MHz count of QEMU's virtual
++         * clock, the same count hw/i386/prospero/regfn.c exposes for MP4.
++         */
++        if (!x86_cpu->ps5lab_sony_msr) {
++            goto unhandled_read;
++        }
++        val = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 1, 10);
++        break;
+     case 0xc0011030 ... 0xc001103a:
+         /*
+          * Instruction-Based Sampling control/status/data MSRs (family 17h

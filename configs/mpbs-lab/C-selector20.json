@@ -1,0 +1,19 @@
+{
+  "enabled": true,
+  "classification": "synthetic-laboratory-only",
+  "va": 18446603336221831168,
+  "pa": 520093696,
+  "size": 4096,
+  "writable": false,
+  "executable": false,
+  "user": false,
+  "overrides": [
+    {
+      "offset": 864,
+      "bytes_hex": "20"
+    }
+  ],
+  "name": "C-selector20",
+  "pattern": "zero",
+  "hypothesis": "Original 808c4d60 copies byte from 841bee30 (source VA 9b360), masks 60, accepts 20 or 40. Explicit categorical-value hypothesis; not authenticated."
+}

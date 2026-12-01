@@ -1,0 +1,372 @@
+/*
+ * Prospero register-store PCI function.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * EXPERIMENTAL: a PCI function with the identity the kernel probes for,
+ * memory BARs that only store what is written (first accesses logged,
+ * bounded), an optional MSI capability and an optional PCIe capability.
+ * It stands in for SoC functions whose registers are not known yet, so
+ * that their drivers attach and the accesses they make become visible.
+ * Nothing behind the registers is modelled, except optionally a mirror
+ * of the SoC timestamp (socts-bar/socts-offset: high word, then low word
+ * latched by the high read), the counter the CPU reads as MSR C001_10AD
+ * (patch 0014): 100 MHz of QEMU's virtual clock, rate not known.
+ */
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "qemu/units.h"
+#include "qapi/error.h"
+#include "hw/pci/pci.h"
+#include "hw/pci/pci_device.h"
+#include "hw/pci/msi.h"
+#include "hw/pci/pcie.h"
+#include "qemu/timer.h"
+#include "hw/core/qdev-properties.h"
+#include "migration/vmstate.h"
+#include "hw/i386/prospero.h"
+
+OBJECT_DECLARE_SIMPLE_TYPE(ProsperoRegFn, PROSPERO_REGFN)
+
+#define REGFN_BARS      6
+#define REGFN_LOG_MAX   256
+#define REGFN_ACKS      8
+#define REGFN_COUNTERS  4
+
+/* A 32-bit free-running counter register. */
+typedef struct RegFnCounter {
+    int bar;
+    uint32_t offset;
+    uint64_t hz;
+} RegFnCounter;
+
+/* A status register that follows bits of a control register. */
+typedef struct RegFnAck {
+    int bar;
+    uint32_t ctl, ctl_mask, sts, sts_set, sts_clear;
+} RegFnAck;
+
+typedef struct RegFnBar {
+    struct ProsperoRegFn *s;
+    int index;
+    MemoryRegion container;
+    MemoryRegion mr;
+    uint64_t offset;                /* into the shared store */
+} RegFnBar;
+
+struct ProsperoRegFn {
+    PCIDevice parent_obj;
+    char *label;
+    uint16_t vendor_id, device_id;
+    uint32_t class_code;
+    uint8_t revision;
+    uint32_t bar_size[REGFN_BARS];
+    uint32_t msi_vectors;
+    bool pcie;
+    int32_t socts_bar;
+    uint32_t socts_offset;
+    uint32_t socts_lo;
+    RegFnBar bar[REGFN_BARS];
+    uint8_t *store;
+    uint32_t store_size;
+    uint32_t logged;
+    RegFnAck acks[REGFN_ACKS];
+    unsigned nacks;
+    ProsperoRegFnHook hook[4];
+    void *hook_opaque[4];
+    unsigned nhooks;
+    RegFnCounter counters[REGFN_COUNTERS];
+    unsigned ncounters;
+};
+
+static uint64_t regfn_read(void *o, hwaddr a, unsigned size)
+{
+    RegFnBar *b = o;
+    ProsperoRegFn *s = b->s;
+    uint64_t v = ldn_le_p(s->store + b->offset + a, size);
+
+    for (unsigned i = 0; i < s->ncounters; i++) {
+        RegFnCounter *c = &s->counters[i];
+
+        if (c->bar == b->index && a == c->offset && size == 4) {
+            return (uint32_t)muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                                      c->hz, NANOSECONDS_PER_SECOND);
+        }
+    }
+    if (b->index == s->socts_bar && size == 4) {
+        if (a == s->socts_offset) {
+            uint64_t t = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 1, 10);
+
+            s->socts_lo = t;
+            return t >> 32;
+        }
+        if (a == s->socts_offset + 4) {
+            return s->socts_lo;
+        }
+    }
+
+    if (s->logged < REGFN_LOG_MAX) {
+        s->logged++;
+        qemu_log_mask(LOG_UNIMP, "%s: BAR%d read  +0x%06" HWADDR_PRIx
+                      " (%u) = 0x%" PRIx64 "\n", s->label, b->index, a, size, v);
+    }
+    return v;
+}
+
+static void regfn_write(void *o, hwaddr a, uint64_t v, unsigned size)
+{
+    RegFnBar *b = o;
+    ProsperoRegFn *s = b->s;
+
+    if (s->logged < REGFN_LOG_MAX) {
+        s->logged++;
+        qemu_log_mask(LOG_UNIMP, "%s: BAR%d write +0x%06" HWADDR_PRIx
+                      " (%u) = 0x%" PRIx64 "\n", s->label, b->index, a, size, v);
+    }
+    stn_le_p(s->store + b->offset + a, size, v);
+    for (unsigned i = 0; i < s->nhooks; i++) {
+        s->hook[i](s->hook_opaque[i], b->index, a, v, size,
+                   s->store + b->offset);
+    }
+    for (unsigned i = 0; i < s->nacks; i++) {
+        RegFnAck *k = &s->acks[i];
+
+        if (k->bar == b->index && a == k->ctl && size == 4) {
+            stl_le_p(s->store + b->offset + k->sts,
+                     (v & k->ctl_mask) ? k->sts_set : k->sts_clear);
+        }
+    }
+}
+
+static const MemoryRegionOps regfn_ops = {
+    .read = regfn_read,
+    .write = regfn_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 8 },
+};
+
+static void regfn_realize(PCIDevice *pd, Error **errp)
+{
+    ProsperoRegFn *s = PROSPERO_REGFN(pd);
+    uint64_t total = 0;
+
+    if (!s->label) {
+        s->label = g_strdup("prospero-regfn");
+    }
+    pci_config_set_vendor_id(pd->config, s->vendor_id);
+    pci_config_set_device_id(pd->config, s->device_id);
+    pci_config_set_revision(pd->config, s->revision);
+    pci_config_set_class(pd->config, s->class_code >> 8);
+    pd->config[PCI_CLASS_PROG] = s->class_code & 0xff;
+    for (int i = 0; i < REGFN_BARS; i++) {
+        if (s->bar_size[i]) {
+            if (!is_power_of_2(s->bar_size[i]) || s->bar_size[i] < 4096) {
+                error_setg(errp, "%s: BAR%d size must be a power of two "
+                           ">= 4 KiB", s->label, i);
+                return;
+            }
+            total += s->bar_size[i];
+        }
+    }
+    if (total > 256 * MiB) {
+        error_setg(errp, "%s: BARs too large for a register store", s->label);
+        return;
+    }
+    s->store_size = total;
+    s->store = g_malloc0(MAX(total, 1));
+    total = 0;
+    for (int i = 0; i < REGFN_BARS; i++) {
+        RegFnBar *b = &s->bar[i];
+
+        if (!s->bar_size[i]) {
+            continue;
+        }
+        b->s = s;
+        b->index = i;
+        b->offset = total;
+        total += s->bar_size[i];
+        memory_region_init(&b->container, OBJECT(s), s->label, s->bar_size[i]);
+        memory_region_init_io(&b->mr, OBJECT(s), &regfn_ops, b, s->label,
+                              s->bar_size[i]);
+        memory_region_add_subregion(&b->container, 0, &b->mr);
+        pci_register_bar(pd, i, PCI_BASE_ADDRESS_SPACE_MEMORY, &b->container);
+    }
+    pci_config_set_interrupt_pin(pd->config, 1);
+    if (s->msi_vectors && msi_init(pd, 0x50, s->msi_vectors, true, true,
+                                   errp) < 0) {
+        return;
+    }
+    if (s->pcie && pcie_endpoint_cap_init(pd, 0x80) < 0) {
+        error_setg(errp, "%s: PCIe capability", s->label);
+    }
+}
+
+static void regfn_exit(PCIDevice *pd)
+{
+    g_free(PROSPERO_REGFN(pd)->store);
+}
+
+static const Property regfn_props[] = {
+    DEFINE_PROP_STRING("label", ProsperoRegFn, label),
+    DEFINE_PROP_UINT16("vendor-id", ProsperoRegFn, vendor_id, 0),
+    DEFINE_PROP_UINT16("device-id", ProsperoRegFn, device_id, 0),
+    DEFINE_PROP_UINT32("class-code", ProsperoRegFn, class_code, 0),
+    DEFINE_PROP_UINT8("revision", ProsperoRegFn, revision, 0),
+    DEFINE_PROP_UINT32("bar0", ProsperoRegFn, bar_size[0], 0),
+    DEFINE_PROP_UINT32("bar1", ProsperoRegFn, bar_size[1], 0),
+    DEFINE_PROP_UINT32("bar2", ProsperoRegFn, bar_size[2], 0),
+    DEFINE_PROP_UINT32("bar3", ProsperoRegFn, bar_size[3], 0),
+    DEFINE_PROP_UINT32("bar4", ProsperoRegFn, bar_size[4], 0),
+    DEFINE_PROP_UINT32("bar5", ProsperoRegFn, bar_size[5], 0),
+    DEFINE_PROP_UINT32("msi-vectors", ProsperoRegFn, msi_vectors, 0),
+    DEFINE_PROP_BOOL("pcie", ProsperoRegFn, pcie, false),
+    DEFINE_PROP_INT32("socts-bar", ProsperoRegFn, socts_bar, -1),
+    DEFINE_PROP_UINT32("socts-offset", ProsperoRegFn, socts_offset, 0),
+};
+
+static const VMStateDescription vmstate_regfn = {
+    .name = TYPE_PROSPERO_REGFN,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, ProsperoRegFn),
+        VMSTATE_UINT32(logged, ProsperoRegFn),
+        VMSTATE_UINT32(socts_lo, ProsperoRegFn),
+        VMSTATE_VBUFFER_UINT32(store, ProsperoRegFn, 1, NULL, store_size),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static void regfn_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(oc);
+
+    k->realize = regfn_realize;
+    k->exit = regfn_exit;
+    dc->vmsd = &vmstate_regfn;
+    dc->desc = "Prospero PCI function with register-store BARs (experimental)";
+    dc->user_creatable = false;
+    device_class_set_props(dc, regfn_props);
+}
+
+static const TypeInfo regfn_info = {
+    .name = TYPE_PROSPERO_REGFN,
+    .parent = TYPE_PCI_DEVICE,
+    .instance_size = sizeof(ProsperoRegFn),
+    .class_init = regfn_class_init,
+    .interfaces = (const InterfaceInfo[]) {
+        { INTERFACE_PCIE_DEVICE },
+        { }
+    },
+};
+
+static void regfn_register(void)
+{
+    type_register_static(&regfn_info);
+}
+type_init(regfn_register)
+
+PCIDevice *prospero_regfn_create(Object *owner, const char *name, PCIBus *bus,
+                                 int devfn, uint16_t vendor, uint16_t device,
+                                 uint32_t class_code, const uint32_t *bars,
+                                 uint32_t msi_vectors, int socts_bar,
+                                 uint32_t socts_offset, uint8_t revision,
+                                 bool pcie)
+{
+    PCIDevice *d = pci_new_multifunction(devfn, TYPE_PROSPERO_REGFN);
+    static const char *const props[REGFN_BARS] = {
+        "bar0", "bar1", "bar2", "bar3", "bar4", "bar5"
+    };
+
+    qdev_prop_set_string(DEVICE(d), "label", name);
+    qdev_prop_set_uint16(DEVICE(d), "vendor-id", vendor);
+    qdev_prop_set_uint16(DEVICE(d), "device-id", device);
+    qdev_prop_set_uint32(DEVICE(d), "class-code", class_code);
+    for (int i = 0; i < REGFN_BARS; i++) {
+        qdev_prop_set_uint32(DEVICE(d), props[i], bars[i]);
+    }
+    qdev_prop_set_uint32(DEVICE(d), "msi-vectors", msi_vectors);
+    qdev_prop_set_int32(DEVICE(d), "socts-bar", socts_bar);
+    qdev_prop_set_uint32(DEVICE(d), "socts-offset", socts_offset);
+    qdev_prop_set_uint8(DEVICE(d), "revision", revision);
+    qdev_prop_set_bit(DEVICE(d), "pcie", pcie);
+    object_property_add_child(owner, name, OBJECT(d));
+    pci_realize_and_unref(d, bus, &error_fatal);
+    return d;
+}
+
+/* Initial content of a register (the store is not cleared on reset). */
+void prospero_regfn_preset(PCIDevice *d, int bar, uint32_t offset,
+                           uint32_t value)
+{
+    ProsperoRegFn *s = PROSPERO_REGFN(d);
+
+    assert(bar < REGFN_BARS && offset + 4 <= s->bar_size[bar]);
+    stl_le_p(s->store + s->bar[bar].offset + offset, value);
+}
+
+/*
+ * Make status register sts (same BAR) read sts_set while the control
+ * register ctl has any of ctl_mask set, sts_clear otherwise (request /
+ * acknowledge handshakes the drivers poll).
+ */
+void prospero_regfn_add_ack(PCIDevice *d, int bar, uint32_t ctl,
+                            uint32_t ctl_mask, uint32_t sts,
+                            uint32_t sts_set, uint32_t sts_clear)
+{
+    ProsperoRegFn *s = PROSPERO_REGFN(d);
+
+    assert(s->nacks < REGFN_ACKS);
+    s->acks[s->nacks++] = (RegFnAck) { bar, ctl, ctl_mask, sts, sts_set,
+                                       sts_clear };
+    prospero_regfn_preset(d, bar, sts, sts_clear);
+}
+
+/* Called after each register write, with the BAR's store. */
+void prospero_regfn_add_hook(PCIDevice *d, ProsperoRegFnHook hook,
+                             void *opaque)
+{
+    ProsperoRegFn *s = PROSPERO_REGFN(d);
+
+    assert(s->nhooks < ARRAY_SIZE(s->hook));
+    s->hook[s->nhooks] = hook;
+    s->hook_opaque[s->nhooks++] = opaque;
+}
+
+/* The register store behind a BAR (models backing registers with state). */
+uint8_t *prospero_regfn_store(PCIDevice *d, int bar)
+{
+    ProsperoRegFn *s = PROSPERO_REGFN(d);
+
+    assert(bar < REGFN_BARS && s->bar_size[bar]);
+    return s->store + s->bar[bar].offset;
+}
+
+/* Raise MSI vector v of the function (no-op while MSI is disabled). */
+void prospero_regfn_msi(PCIDevice *d, unsigned v)
+{
+    if (msi_enabled(d) && v < msi_nr_vectors_allocated(d)) {
+        msi_notify(d, v);
+    }
+}
+
+/* Container MemoryRegion for a BAR (allows overlaying real sub-controllers). */
+MemoryRegion *prospero_regfn_bar_mr(PCIDevice *d, int bar)
+{
+    ProsperoRegFn *s = PROSPERO_REGFN(d);
+
+    assert(bar >= 0 && bar < REGFN_BARS && s->bar_size[bar]);
+    return &s->bar[bar].container;
+}
+
+/* A read-only 32-bit counter at bar/offset, counting at hz. */
+void prospero_regfn_add_counter(PCIDevice *d, int bar, uint32_t offset,
+                                uint64_t hz)
+{
+    ProsperoRegFn *s = PROSPERO_REGFN(d);
+
+    assert(s->ncounters < REGFN_COUNTERS);
+    s->counters[s->ncounters++] = (RegFnCounter) { bar, offset, hz };
+}

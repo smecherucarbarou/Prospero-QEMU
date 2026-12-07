@@ -1,0 +1,46 @@
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -582,6 +582,10 @@
+     NvmeParams   params;
+     NvmeBus      bus;
+-
++
++    /* Optional hooks for an embedded vendor controller. */
++    uint16_t (*vendor_admin)(NvmeCtrl *n, NvmeRequest *req);
++    void (*vendor_reset)(NvmeCtrl *n);
++
+     uint16_t    cntlid;
+     bool        qs_created;
+     uint32_t    page_size;
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -7578,6 +7578,16 @@
+     trace_pci_nvme_admin_cmd(nvme_cid(req), nvme_sqid(req), req->cmd.opcode,
+                              nvme_adm_opc_str(req->cmd.opcode));
+-
++
++    /* Embedded controllers may implement their own vendor admin protocol.
++     * Ordinary NVMe controllers retain the upstream rejection path. */
++    if (req->cmd.opcode >= 0xc0 && n->vendor_admin) {
++        if (NVME_CMD_FLAGS_PSDT(req->cmd.flags) != NVME_PSDT_PRP ||
++            NVME_CMD_FLAGS_FUSE(req->cmd.flags)) {
++            return NVME_INVALID_FIELD | NVME_DNR;
++        }
++        return n->vendor_admin(n, req);
++    }
++
+     if (!(n->cse.acs[req->cmd.opcode] & NVME_CMD_EFF_CSUPP)) {
+         trace_pci_nvme_err_invalid_admin_opc(req->cmd.opcode);
+         return NVME_INVALID_OPCODE | NVME_DNR;
+@@ -7893,6 +7903,10 @@
+     NvmeSecCtrlEntry *sctrl;
+     NvmeNamespace *ns;
+     int i;
++
++    if (n->vendor_reset) {
++        n->vendor_reset(n);
++    }
+-
++
+     for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
+         ns = nvme_ns(n, i);

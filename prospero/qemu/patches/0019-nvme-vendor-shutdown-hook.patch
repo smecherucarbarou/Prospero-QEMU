@@ -1,0 +1,26 @@
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -585,7 +585,8 @@
+     /* Optional hooks for an embedded vendor controller. */
+     uint16_t (*vendor_admin)(NvmeCtrl *n, NvmeRequest *req);
+     void (*vendor_reset)(NvmeCtrl *n);
+-
++    void (*vendor_shutdown)(NvmeCtrl *n);
++
+     uint16_t    cntlid;
+     bool        qs_created;
+     uint32_t    page_size;
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -7978,6 +7978,10 @@
+     NvmeNamespace *ns;
+     int i;
+-
++
++    if (n->vendor_shutdown) {
++        n->vendor_shutdown(n);
++    }
++
+     if (n->pmr.dev) {
+         memory_region_msync(&n->pmr.dev->mr, 0, n->pmr.dev->size);
+     }

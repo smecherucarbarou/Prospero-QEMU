@@ -1,0 +1,78 @@
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -586,6 +586,8 @@
+     uint16_t (*vendor_admin)(NvmeCtrl *n, NvmeRequest *req);
+     void (*vendor_reset)(NvmeCtrl *n);
+     void (*vendor_shutdown)(NvmeCtrl *n);
++    bool (*embedded_admin)(NvmeCtrl *n, NvmeRequest *req, uint16_t *status);
++    bool (*embedded_io)(NvmeCtrl *n, NvmeRequest *req, uint16_t *status);
+ 
+     uint16_t    cntlid;
+     bool        qs_created;
+@@ -748,6 +750,8 @@
+ }
+ 
+ void nvme_attach_ns(NvmeCtrl *n, NvmeNamespace *ns);
++uint16_t nvme_embedded_transfer(NvmeCtrl *n, void *ptr, uint32_t len,
++                                 NvmeTxDirection dir, NvmeRequest *req);
+ uint16_t nvme_bounce_data(NvmeCtrl *n, void *ptr, uint32_t len,
+                           NvmeTxDirection dir, NvmeRequest *req);
+ uint16_t nvme_bounce_mdata(NvmeCtrl *n, void *ptr, uint32_t len,
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -1415,6 +1415,13 @@
+     return nvme_tx(n, &req->sg, ptr, len, NVME_TX_DIRECTION_TO_DEVICE);
+ }
+ 
++/* Transfer already mapped/validated embedded-controller PRPs without PI. */
++uint16_t nvme_embedded_transfer(NvmeCtrl *n, void *ptr, uint32_t len,
++                                 NvmeTxDirection dir, NvmeRequest *req)
++{
++    return nvme_tx(n, &req->sg, ptr, len, dir);
++}
++
+ uint16_t nvme_bounce_data(NvmeCtrl *n, void *ptr, uint32_t len,
+                           NvmeTxDirection dir, NvmeRequest *req)
+ {
+@@ -4668,6 +4675,17 @@
+ 
+     trace_pci_nvme_io_cmd(nvme_cid(req), nsid, nvme_sqid(req),
+                           req->cmd.opcode, nvme_io_opc_str(req->cmd.opcode));
++
++    if (n->embedded_io) {
++        uint16_t status;
++        if (NVME_CMD_FLAGS_FUSE(req->cmd.flags) ||
++            NVME_CMD_FLAGS_PSDT(req->cmd.flags) != NVME_PSDT_PRP) {
++            return NVME_INVALID_FIELD | NVME_DNR;
++        }
++        if (n->embedded_io(n, req, &status)) {
++            return status;
++        }
++    }
+ 
+     /*
+      * In the base NVM command set, Flush may apply to all namespaces
+@@ -7602,6 +7620,13 @@
+         return NVME_INVALID_FIELD;
+     }
+ 
++    if (n->embedded_admin) {
++        uint16_t status;
++        if (n->embedded_admin(n, req, &status)) {
++            return status;
++        }
++    }
++
+     switch (req->cmd.opcode) {
+     case NVME_ADM_CMD_DELETE_SQ:
+         return nvme_del_sq(n, req);
+@@ -7813,7 +7838,8 @@
+             break;
+         }
+ 
+-        atomic = nvme_get_atomic(n, &cmd);
++        /* Embedded I/O owns its addressing/serialization, including LP SLBAs. */
++        atomic = n->embedded_io ? NULL : nvme_get_atomic(n, &cmd);
+ 
+         cmd_is_atomic = false;
+         if (sq->sqid && atomic) {

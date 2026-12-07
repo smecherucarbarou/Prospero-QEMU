@@ -1,0 +1,80 @@
+Open the SDL window at no more than 1280x720 (or 2/3 of the desktop) and raise it.
+
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -80,9 +80,39 @@
+     return NULL;
+ }
+ 
++/*
++ * A guest mode as large as the host monitor would put the title bar off screen.
++ * Shrink to the usable desktop area, keeping the aspect ratio.
++ */
++static void sdl2_fit_to_display(struct sdl2_console *scon, int *w, int *h)
++{
++    SDL_Rect area;
++    int display = scon->real_window ?
++        SDL_GetWindowDisplayIndex(scon->real_window) : 0;
++
++    *w = surface_width(scon->surface);
++    *h = surface_height(scon->surface);
++    if (display < 0 || SDL_GetDisplayUsableBounds(display, &area)) {
++        return;
++    }
++    /* Always a movable window, never one that fills the desktop. */
++    area.w = MIN(area.w * 2 / 3, 1280);
++    area.h = MIN(area.h * 2 / 3, 720);
++    if (area.w > 0 && area.h > 0 && (*w > area.w || *h > area.h)) {
++        if ((int64_t)*w * area.h > (int64_t)*h * area.w) {
++            *h = (int64_t)*h * area.w / *w;
++            *w = area.w;
++        } else {
++            *w = (int64_t)*w * area.h / *h;
++            *h = area.h;
++        }
++    }
++}
++
+ void sdl2_window_create(struct sdl2_console *scon)
+ {
+     int flags = 0;
++    int w, h;
+ 
+     if (!scon->surface) {
+         return;
+@@ -103,11 +133,16 @@
+     }
+ #endif
+ 
+-    scon->real_window = SDL_CreateWindow("", SDL_WINDOWPOS_UNDEFINED,
+-                                         SDL_WINDOWPOS_UNDEFINED,
+-                                         surface_width(scon->surface),
+-                                         surface_height(scon->surface),
+-                                         flags);
++    sdl2_fit_to_display(scon, &w, &h);
++    scon->real_window = SDL_CreateWindow("", SDL_WINDOWPOS_CENTERED,
++                                         SDL_WINDOWPOS_CENTERED,
++                                         w, h, flags);
++    if (!scon->hidden) {
++        /* Started from a background launcher, the window opens unfocused. */
++        SDL_SetWindowAlwaysOnTop(scon->real_window, SDL_TRUE);
++        SDL_SetWindowAlwaysOnTop(scon->real_window, SDL_FALSE);
++        SDL_RaiseWindow(scon->real_window);
++    }
+     if (scon->opengl) {
+         const char *driver = "opengl";
+ 
+@@ -156,9 +191,10 @@
+         return;
+     }
+ 
+-    SDL_SetWindowSize(scon->real_window,
+-                      surface_width(scon->surface),
+-                      surface_height(scon->surface));
++    int w, h;
++
++    sdl2_fit_to_display(scon, &w, &h);
++    SDL_SetWindowSize(scon->real_window, w, h);
+ }
+ 
+ static void sdl2_redraw(struct sdl2_console *scon)

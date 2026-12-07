@@ -15,3 +15,9 @@ prospero/qemu/patches/0013-x86-fixed-tsc-apic-timer-clock.patch
 prospero/qemu/patches/0014-tcg-soc-timestamp-msr.patch
 prospero/qemu/patches/0015-nvme-queue-migration.patch
 prospero/qemu/patches/0016-xhci-split-control-td.patch
+prospero/qemu/patches/0017-nvme-vendor-admin-hooks.patch
+prospero/qemu/patches/0018-ppm-visible-row-bytes.patch
+prospero/qemu/patches/0019-nvme-vendor-shutdown-hook.patch
+prospero/qemu/patches/0020-nvme-embedded-command-hooks.patch
+prospero/qemu/patches/0021-hpet-configurable-clock-period.patch
+prospero/qemu/patches/0022-sdl2-fit-window-to-display.patch

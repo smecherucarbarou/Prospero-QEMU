@@ -1,0 +1,94 @@
+hpet: configurable main counter period
+
+The 07.00 kernel's Titania hpet_pci driver does not take the period from
+the capability register on this platform: when its platform method
+(80538cd0) reports true it fixes the period at 80,000,000 fs
+(80def5df..5fe) and registers "HPET" as a 12.5 MHz timecounter and event
+timer.  QEMU's HPET counts at a fixed 10 ns (100 MHz), so guest uptime and
+every HPET-programmed event ran 8x faster than the virtual clock.
+
+- hpet x-clk-period-ns (default HPET_CLK_PERIOD = 10, unchanged): period
+  of the main counter; the capability register reports the same period.
+
+--- a/hw/timer/hpet.c
++++ b/hw/timer/hpet.c
+@@ -91,6 +91,7 @@
+     uint64_t isr;               /* interrupt status reg */
+     uint64_t hpet_counter;      /* main counter */
+     uint8_t  hpet_id;           /* instance id */
++    uint32_t clk_period_ns;     /* main counter period (default 10 ns) */
+ };
+ 
+ static uint32_t hpet_in_legacy_mode(HPETState *s)
+@@ -128,14 +129,14 @@
+     return ((int64_t)(b - a) < 0);
+ }
+ 
+-static uint64_t ticks_to_ns(uint64_t value)
++static uint64_t ticks_to_ns(HPETState *s, uint64_t value)
+ {
+-    return value * HPET_CLK_PERIOD;
++    return value * s->clk_period_ns;
+ }
+ 
+-static uint64_t ns_to_ticks(uint64_t value)
++static uint64_t ns_to_ticks(HPETState *s, uint64_t value)
+ {
+-    return value / HPET_CLK_PERIOD;
++    return value / s->clk_period_ns;
+ }
+ 
+ static uint64_t hpet_fixup_reg(uint64_t new, uint64_t old, uint64_t mask)
+@@ -157,12 +158,12 @@
+ 
+ static uint64_t hpet_get_ticks(HPETState *s)
+ {
+-    return ns_to_ticks(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->hpet_offset);
++    return ns_to_ticks(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->hpet_offset);
+ }
+ 
+ static uint64_t hpet_get_ns(HPETState *s, uint64_t tick)
+ {
+-    return ticks_to_ns(tick) - s->hpet_offset;
++    return ticks_to_ns(s, tick) - s->hpet_offset;
+ }
+ 
+ /*
+@@ -514,7 +515,7 @@
+             if (activating_bit(old_val, new_val, HPET_CFG_ENABLE)) {
+                 /* Enable main counter and interrupt generation. */
+                 s->hpet_offset =
+-                    ticks_to_ns(s->hpet_counter) - qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++                    ticks_to_ns(s, s->hpet_counter) - qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                 for (i = 0; i < s->num_timers; i++) {
+                     if (timer_enabled(&s->timer[i]) && (s->isr & (1 << i))) {
+                         update_irq(&s->timer[i], 1);
+@@ -727,6 +728,10 @@
+         error_setg(errp, "hpet.hpet-intcap not initialized");
+         return;
+     }
++    if (!s->clk_period_ns) {
++        error_setg(errp, "hpet.x-clk-period-ns must be non-zero");
++        return;
++    }
+     if (hpet_fw_cfg.count == UINT8_MAX) {
+         /* first instance */
+         hpet_fw_cfg.count = 0;
+@@ -753,7 +758,7 @@
+     /* 64-bit General Capabilities and ID Register; LegacyReplacementRoute. */
+     s->capability = 0x8086a001ULL;
+     s->capability |= (s->num_timers - 1) << HPET_ID_NUM_TIM_SHIFT;
+-    s->capability |= ((uint64_t)(HPET_CLK_PERIOD * FS_PER_NS) << 32);
++    s->capability |= ((uint64_t)s->clk_period_ns * FS_PER_NS) << 32;
+ 
+     qdev_init_gpio_in(dev, hpet_handle_legacy_irq, 2);
+     qdev_init_gpio_out(dev, &s->pit_enabled, 1);
+@@ -763,6 +768,8 @@
+     DEFINE_PROP_UINT8("timers", HPETState, num_timers, HPET_MIN_TIMERS),
+     DEFINE_PROP_BIT("msi", HPETState, flags, HPET_MSI_SUPPORT, false),
+     DEFINE_PROP_UINT32(HPET_INTCAP, HPETState, intcap, 0),
++    DEFINE_PROP_UINT32("x-clk-period-ns", HPETState, clk_period_ns,
++                       HPET_CLK_PERIOD),
+ };
+ 
+ static void hpet_device_class_init(ObjectClass *klass, const void *data)

@@ -50,5 +50,7 @@ if [ ! -f "$OUT/build.ninja" ]; then
         --disable-tools --disable-guest-agent "${extra[@]}")
 fi
 plugin=$(ninja -C "$OUT" -t targets all | sed -n "s|^\(contrib/plugins/[^:]*prospero-mon\.[a-z]*\):.*|\1|p" | head -1)
-ninja -C "$OUT" -j "$JOBS" qemu-system-x86_64 "$plugin"
-echo "$OUT/qemu-system-x86_64"
+exe=qemu-system-x86_64
+case "$(uname -s)" in MINGW*|MSYS*) exe=$exe.exe ;; esac
+ninja -C "$OUT" -j "$JOBS" "$exe" "$plugin"
+echo "$OUT/$exe"

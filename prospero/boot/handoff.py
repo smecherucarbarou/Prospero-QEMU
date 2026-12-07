@@ -143,6 +143,31 @@ def _record(tag, payload):
     return struct.pack('<II', tag, len(payload)) + payload + bytes((-len(payload)) % 8)
 
 
+def gpu_rom_input(profile, profile_path):
+    """Optional, hash-bound captured ROM data; never an authorization record."""
+    spec = profile.get('legacy_gpu_rom')
+    if spec is None:
+        return None
+    path = Path(spec['path'])
+    if not path.is_absolute():
+        path = Path(profile_path).resolve().parent / path
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != spec['sha256']:
+        raise HandoffError('Captured GPU ROM digest mismatch')
+    if not 0x100 <= len(raw) <= 0x10000 or raw[:2] != b'\x55\xaa' or raw[2]*512 != len(raw):
+        raise HandoffError('Invalid captured GPU ROM size/header')
+    pcir, atom = struct.unpack_from('<H',raw,0x18)[0], struct.unpack_from('<H',raw,0x48)[0]
+    if pcir+24 > len(raw) or atom+40 > len(raw) or raw[pcir:pcir+4] != b'PCIR' or raw[atom+4:atom+8] != b'ATOM':
+        raise HandoffError('Captured GPU ROM lacks bounded PCIR/ATOM headers')
+    vendor, device = struct.unpack_from('<HH',raw,pcir+4)
+    if vendor != 0x1002 or device not in (0x13fa,0x13fb,0x13fc,0x13db,0x13dc):
+        raise HandoffError('Captured GPU ROM is not a supported Prospero GPU candidate')
+    return raw, dict(path=str(path),sha256=digest,bytes=len(raw),vendor=vendor,device=device,
+                    checksum_mod256=sum(raw)&255,source=spec['source'],
+                    scope='Captured memory copy, unchanged; no signature authentication or factory-ROM claim')
+
+
 def generate(kernel, profile_path, out_dir, *, mpbs_selector=0x20, allow_unsupported=False):
     kernel = Path(kernel)
     data = kernel.read_bytes()
@@ -176,10 +201,14 @@ def generate(kernel, profile_path, out_dir, *, mpbs_selector=0x20, allow_unsuppo
     reservations = [
         dict(start=0, end=0x1000, type=0, role='Real-mode IVT/BDA'),
         dict(start=0x70000, end=0x100000, type=0, role='Loader stack, page tables, boot page, BIOS'),
-        dict(start=LOADER_LOAD, end=LOADER_LOAD + 0x2000, type=2, role='Laboratory loader'),
+        dict(start=LOADER_LOAD, end=LOADER_LOAD + (0x12000 if profile.get('legacy_gpu_rom') else 0x2000), type=2, role='Laboratory loader'),
         dict(start=pa(first) & ~(PAGE - 1), end=env_pa, type=2, role='Kernel image'),
         dict(start=env_pa, end=(alloc_end + PAGE - 1) & ~(PAGE - 1), type=2,
              role='Environment, module metadata, kernel stack and DPCPU'),
+        # The 07.00 kernel's create_pagetables removes this range from its
+        # direct map (80aa43b3), so the console memory map cannot offer it as
+        # RAM: a page allocated there faults in pmap_zero_page.
+        dict(start=0x64000000, end=0x64800000, type=0, role='Kernel direct-map hole'),
     ] + [dict(start=m['start'], end=m['end'], type=11, role='MMIO ' + m['name']) for m in profile['mmio']]
     efi, descs = _efi_map(profile['e820'], profile['ram_bytes'], reservations)
 
@@ -238,6 +267,12 @@ def generate(kernel, profile_path, out_dir, *, mpbs_selector=0x20, allow_unsuppo
         raise HandoffError('Direct map does not fit in one PDPT')
     if TABLES + defines['TABLE_PAGES'] * PAGE > LOW_PAGE or STACK_TOP + 12 > TABLES:
         raise HandoffError('Loader tables overlap the boot page or stack')
+    gpu_rom = gpu_rom_input(profile,profile_path)
+    if gpu_rom is not None:
+        raw, gpu_rom_metadata = gpu_rom
+        (out/'captured-gpu-rom.bin').write_bytes(raw)
+        defines.update(GPU_ROM_BYTES=len(raw),
+                       GPU_ROM_PCI_ID=(gpu_rom_metadata['device']<<16)|gpu_rom_metadata['vendor'])
     manifest = dict(schema='prospero-handoff-v1', kernel_sha256=digest, entry=entry,
                     kernbase=KERNBASE, slide=0, relocations_total=len(relocs), relocations_applied=applied,
                     relocations_outside_image=len(relocs) - applied, environment_pa=env_pa,
@@ -249,12 +284,18 @@ def generate(kernel, profile_path, out_dir, *, mpbs_selector=0x20, allow_unsuppo
                     efi_descriptors=[{k: (hex(v) if isinstance(v, int) and k != 'type' else v) for k, v in d.items()}
                                      for d in descs],
                     laboratory_choices=LAB_CHOICES)
+    if gpu_rom is not None:
+        manifest['legacy_gpu_rom'] = gpu_rom_metadata
+        manifest['loader_reservation'] = 0x12000
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=1))
     return manifest
 
 
-def build_loader(manifest, out_dir, cc='gcc', ld='ld'):
+def build_loader(manifest, out_dir, cc=None, ld=None):
     import shutil, subprocess
+    import os
+    cc = cc or ((shutil.which('clang') or 'clang.exe') if os.name == 'nt' else 'gcc')
+    ld = ld or ((shutil.which('ld.lld') or 'ld.lld.exe') if os.name == 'nt' else 'ld')
     out = Path(out_dir)
     src = Path(__file__).with_name('loader.S')
     defs = ['-D%s=%#x' % (k, v) for k, v in manifest['loader_defines'].items()]
@@ -271,7 +312,10 @@ def build_loader(manifest, out_dir, cc='gcc', ld='ld'):
     nm = subprocess.run([nm_bin, str(out / 'loader.elf')], check=True, capture_output=True, text=True).stdout
     symbols = {name: int(addr, 16) for addr, _, name in (l.split() for l in nm.splitlines() if len(l.split()) == 3)}
     size = (out / 'loader.bin').stat().st_size
-    if size > 0x2000:
+    if size > manifest.get('loader_reservation',0x2000):
         raise HandoffError('Loader exceeds its reservation')
-    return dict(path='loader.bin', size=size, exception_stop=symbols['exception_stop'],
-                e820_mismatch=symbols['e820_mismatch'])
+    result = dict(path='loader.bin', size=size, exception_stop=symbols['exception_stop'],
+                  e820_mismatch=symbols['e820_mismatch'])
+    if 'GPU_ROM_BYTES' in manifest['loader_defines']:
+        result['gpu_rom_mismatch'] = symbols['gpu_rom_mismatch']
+    return result

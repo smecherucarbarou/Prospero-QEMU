@@ -122,6 +122,37 @@ start32:
         or $0x0002, %ax
         out %ax, %dx
 6:
+#if defined(GPU_ROM_BYTES) && GPU_ROM_BYTES
+        /* Optional captured-ROM handoff after the Multiboot ROM has finished.
+         * Use i440FX PAM shadow RAM, not a guest kernel write or a fake BIOS
+         * command result. Keep the captured bytes and require the matching PCI
+         * identity. Default profiles do not compile this path. */
+        mov $0x80200000, %eax
+        call cfg_rd
+        cmp $GPU_ROM_PCI_ID, %eax
+        jne gpu_rom_mismatch
+        mov $0x80003858, %eax          /* machine.c places i440FX at 00:07.0 */
+        call cfg_rd
+        or $0x33330000, %eax           /* PAM1/2: C0000-CFFFF RAM R/W */
+        mov %eax, %ecx
+        mov $0x80003858, %eax
+        call cfg_wr
+        mov $captured_gpu_rom, %esi   /* loaded with this Multiboot image */
+        mov $0xc0000, %edi
+        mov $GPU_ROM_BYTES, %ecx
+        rep movsb
+        mov $captured_gpu_rom, %esi
+        mov $0xc0000, %edi
+        mov $GPU_ROM_BYTES, %ecx
+        repe cmpsb
+        jne gpu_rom_mismatch          /* never hand off a silently lost ROM */
+        mov $0x80003858, %eax
+        call cfg_rd
+        and $0xddddffff, %eax         /* PAM1/2: RAM read, write-protect */
+        mov %eax, %ecx
+        mov $0x80003858, %eax
+        call cfg_wr
+#endif
         /* Clear and build page tables. */
         mov $TABLES, %edi
         mov $(TABLE_PAGES * 1024), %ecx
@@ -192,6 +223,12 @@ cfg_rd:
         mov $0xcfc, %dx
         in %dx, %eax
         ret
+#if defined(GPU_ROM_BYTES) && GPU_ROM_BYTES
+gpu_rom_mismatch:
+        cli
+        hlt
+        jmp gpu_rom_mismatch
+#endif
 /* CONFIG_ADDRESS in %eax, value in %ecx (clobbers %dx). */
 cfg_wr:
         mov $0xcf8, %dx
@@ -398,4 +435,9 @@ idt:
 expected_mmap:
 #include "expected-mmap.inc"
 expected_mmap_end:
+#if defined(GPU_ROM_BYTES) && GPU_ROM_BYTES
+        .balign 16
+captured_gpu_rom:
+        .incbin "captured-gpu-rom.bin"
+#endif
 image_end:

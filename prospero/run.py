@@ -10,6 +10,7 @@ It never changes guest registers or memory after start.
 import argparse
 import datetime as dt
 import hashlib
+import gzip
 import json
 import os
 import platform
@@ -27,6 +28,21 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_KERNEL = os.environ.get('PROSPERO_KERNEL', '')
 DEFAULT_PROFILE = ROOT / 'prospero/boot/profiles/pc-i440fx-16g.json'
 DEFAULT_MILESTONES = ROOT / 'prospero/boot/milestones-0700.txt'
+
+
+def gpu_rom_arguments(manifest, extra):
+    rom = manifest.get('legacy_gpu_rom')
+    if not rom:
+        return []
+    prefix = 'prospero-gpu.device-id='
+    settings = [extra[i + 1][len(prefix):] for i, arg in enumerate(extra[:-1])
+                if arg == '-global' and extra[i + 1].startswith(prefix)]
+    settings += [arg[len('-global=' + prefix):] for arg in extra
+                 if arg.startswith('-global=' + prefix)]
+    device = rom['device']
+    if any(int(value, 0) != device for value in settings):
+        raise ValueError(f'GPU device ID must match captured ATOM ROM ({device:#06x})')
+    return [] if settings else ['-global', f'{prefix}{device:#06x}']
 
 
 class Qmp:
@@ -100,7 +116,7 @@ class Rsp:
     def packet(self, body, wait=True):
         data = body.encode()
         self.sock.sendall(b'$' + data + b'#%02x' % (sum(data) & 0xff))
-        return self.reply() if wait else None
+        return self.reply(timeout=30) if wait else None
 
     def reply(self, timeout=None):
         self.sock.settimeout(timeout)
@@ -134,6 +150,9 @@ def prepare_inputs(args):
                  (ROOT / 'prospero/boot/handoff.py').read_bytes(), (ROOT / 'prospero/boot/loader.S').read_bytes(),
                  str(args.mpbs_selector).encode()):
         key.update(hashlib.sha256(part).digest())
+    gpu_rom = handoff.gpu_rom_input(json.loads(Path(args.profile).read_text()),args.profile)
+    if gpu_rom is not None:
+        key.update(hashlib.sha256(gpu_rom[0]).digest())
     if args.kenv:
         key.update(hashlib.sha256(('|'.join(args.kenv)).encode()).digest())
     cache = Path(args.cache) / key.hexdigest()[:16]
@@ -184,6 +203,8 @@ def main(argv=None):
     p.add_argument('--timeout', type=float, default=600, help='wall-clock limit in seconds')
     p.add_argument('--budget-mib', type=float, default=100, help='diagnostic output budget per run')
     p.add_argument('--mpbs-selector', type=lambda v: int(v, 0), default=0x20)
+    p.add_argument('--system-ex-img', type=Path,
+                   help='attach a read-only /system_ex FAT32 image as salina-usb1 (/dev/da2)')
     p.add_argument('--kenv', action='append', default=[],
                    help='KEY=VALUE entry written into the FreeBSD kernel environment page (MODINFOMD_ENVP)')
     p.add_argument('--probe-phys', action='append', default=[],
@@ -199,6 +220,12 @@ def main(argv=None):
                    help='hex guest address: stop there via gdbstub hardware breakpoint (debugging)')
     p.add_argument('--keep-running-after-panic', action='store_true',
                    help='do not stop when the console shows a kernel panic')
+    p.add_argument('--stop-on-console', action='append', default=[],
+                   help='regex pattern on console.log: stop after --stop-grace seconds when matched')
+    p.add_argument('--stop-grace', type=float, default=2.0,
+                   help='seconds to wait after --stop-on-console match before stopping (default: 2.0)')
+    p.add_argument('--dump-pid', type=lambda s: int(s, 0), default=None,
+                   help='at final stop, walk allproc (0xffffffff83e45d50) and dump threads of this PID')
     p.add_argument('--uart-archive', default=os.environ.get('PROSPERO_UART_ARCHIVE', str(ROOT / 'runs' / 'uart-logs')),
                    help='every run copies its raw console log here (timestamped)')
     p.add_argument('--watch', dest='watchpoints', action='append', default=[],
@@ -208,14 +235,26 @@ def main(argv=None):
                    help='with --break: record HMP output at each of the first N hits, then stop')
     p.add_argument('--smp', default='1',
                    help='-smp value (the console has 8 cores / 16 threads)')
+    p.add_argument('--display', default='none',
+                   help='QEMU -display backend (default: none; e.g. sdl)')
     p.add_argument('--qemu-arg', action='append', default=[],
                    help='extra QEMU argument (e.g. -global prospero-gpu.device-id=0x13e9)')
     p.add_argument('--hmp', action='append', default=[],
                    help='HMP command run when execution stops (debugging, output kept in summary)')
+    p.add_argument('--follow', action='append', default=[], metavar='REG+HEXOFF:HMP',
+                   help='at each breakpoint hit, read the pointer at REG+OFF and run HMP with {p} replaced')
+    p.add_argument('--walk', action='append', default=[], metavar='HEXVA',
+                   help='4-level page-table walk of a guest virtual address at final stop (read-only)')
+    p.add_argument('--read-hit-memory', action='append', default=[], metavar='NAME:REG:BYTES',
+                   help='read at final stop from a logged milestone register (1..256 bytes)')
     p.add_argument('--trace', default='guest_errors,unimp', help='QEMU -d categories (bounded by budget)')
-    p.add_argument('--cc', default=os.environ.get('CC', 'gcc'))
-    p.add_argument('--ld', default=os.environ.get('LD', 'ld'))
+    p.add_argument('--cc', default=os.environ.get('CC') or
+                   ((shutil.which('clang') or 'clang.exe') if os.name == 'nt' else 'gcc'))
+    p.add_argument('--ld', default=os.environ.get('LD') or
+                   ((shutil.which('ld.lld') or 'ld.lld.exe') if os.name == 'nt' else 'ld'))
     args = p.parse_args(argv)
+    if args.system_ex_img and not args.system_ex_img.is_file():
+        p.error('--system-ex-img image does not exist')
 
     qemu = Path(args.qemu).resolve()
     plugin = Path(args.plugin) if args.plugin else next(
@@ -225,6 +264,10 @@ def main(argv=None):
     run = Path(args.out or ROOT / 'runs' / ('prospero-' + stamp)).resolve()
     run.mkdir(parents=True, exist_ok=False)
     cache, manifest, loader = prepare_inputs(args)
+    try:
+        rom_args = gpu_rom_arguments(manifest, args.qemu_arg)
+    except ValueError as error:
+        p.error(str(error))
 
     milestones = run / 'milestones.txt'
     milestones.write_text(Path(args.milestones).read_text() +
@@ -235,7 +278,7 @@ def main(argv=None):
     backend = 'memory-backend-ram,id=ram,size=%d' % ram + (',reserve=off' if args.no_reserve else '')
     cmd = [str(qemu), *(['-L', bios] if bios else []),
            '-machine', 'prospero,memory-backend=ram,titania=uart,hv-unsupported=' + args.hv_unsupported,
-           '-object', backend, '-smp', args.smp, '-nodefaults', '-display', 'none', '-no-user-config',
+           '-object', backend, '-smp', args.smp, '-nodefaults', '-display', args.display, '-no-user-config',
            '-chardev', 'file,id=uart,path=%s' % (run / 'console.log'),
            '-kernel', str(cache / loader['path']),
            '-qmp', 'tcp:127.0.0.1:%d,server=on,wait=on' % qmp_port,
@@ -247,7 +290,9 @@ def main(argv=None):
         cmd += ['-plugin', '%s,out=%s,milestones=%s,interval=5' % (plugin, run / 'monitor.log', milestones)]
     if args.icount:
         cmd += ['-icount', args.icount]
-    cmd += args.qemu_arg
+    if args.system_ex_img:
+        cmd += ['-drive', f'if=none,id=salina-usb1,format=raw,readonly=on,file={args.system_ex_img.resolve()}']
+    cmd += rom_args + args.qemu_arg
     gdb_port = free_port() if args.breakpoints or args.watchpoints else None
     if gdb_port:
         cmd += ['-gdb', 'tcp:127.0.0.1:%d' % gdb_port]
@@ -286,6 +331,9 @@ def main(argv=None):
         budget = args.budget_mib * (1 << 20)
         peak_rss = 0
         panic_seen = None
+        console_match_seen = None
+        console_match_pat = None
+        stop_patterns = [re.compile(pat.encode('utf-8')) for pat in args.stop_on_console]
         while True:
             if rsp:
                 try:
@@ -294,9 +342,24 @@ def main(argv=None):
                     if m:
                         q.cpu_index = int(m.group(1), 16) - 1
                     hits = summary.setdefault('break_hits', [])
-                    hits.append({c: q.hmp(c)[:4000] for c in ['info registers'][:0] + args.hmp})
+                    hit = {c: q.hmp(c)[:4000] for c in args.hmp}
+                    for spec in args.follow:
+                        expr, _, command = spec.partition(':')
+                        reg, sign, off = re.fullmatch(r'(\w+)([+-]?)(\w*)', expr).groups()
+                        value = re.search(r'\b%s\s*=\s*([0-9a-f]{16})' % reg.upper(),
+                                          q.hmp('info registers'))
+                        at = int(value.group(1), 16) + int((sign or '+') + (off or '0'), 16)
+                        got = re.search(r':\s*0x([0-9a-f]{16})', q.hmp('x/1gx %#x' % (at & (2**64 - 1))))
+                        hit[spec] = (q.hmp(command.replace('{p}', '0x' + got.group(1)))[:6000]
+                                     if got else 'pointer unreadable')
+                    hits.append(hit)
                     if len(hits) < args.break_hits:
-                        rsp.packet('s')          # step off the breakpoint first
+                        try:
+                            rsp.packet('s')      # step off the breakpoint first
+                        except (socket.timeout, TimeoutError):
+                            q.cmd('stop')
+                            summary['stop'] = 'debugger-step-timeout'
+                            break
                         rsp.packet('c', wait=False)
                         continue
                     summary['stop'] = 'breakpoint:' + stop
@@ -304,6 +367,11 @@ def main(argv=None):
                 except (socket.timeout, TimeoutError):
                     pass
             ev = q.poll_events(0.05 if rsp else 1.0)
+            # With hardware breakpoints, RSP owns debug-stop handling. A STOP
+            # event can reach QMP before the corresponding RSP reply; treating
+            # it as a terminal guest stop races the next native breakpoint.
+            if rsp and ev and ev['event'] == 'STOP' and not ev.get('data', {}).get('reason'):
+                ev = None
             elapsed = time.monotonic() - started
             peak_rss = max(peak_rss, rss_bytes(proc.pid) or 0)
             console_path = run / 'console.log'
@@ -315,6 +383,18 @@ def main(argv=None):
                 elif panic_seen is not None and time.monotonic() - panic_seen > 1.0:
                     q.cmd('stop')
                     summary['stop'] = 'guest-panic'
+                    break
+            if stop_patterns and console_path.exists():
+                tail = console_path.read_bytes()[-65536:]
+                if console_match_seen is None:
+                    for pat in stop_patterns:
+                        if pat.search(tail):
+                            console_match_seen = time.monotonic()
+                            console_match_pat = pat.pattern.decode('utf-8', 'replace')
+                            break
+                elif time.monotonic() - console_match_seen >= args.stop_grace:
+                    q.cmd('stop')
+                    summary['stop'] = 'console-match:' + (console_match_pat or '')
                     break
             if ev and ev['event'] in ('STOP', 'SHUTDOWN', 'GUEST_PANICKED', 'RESET'):
                 status = q.cmd('query-status')
@@ -344,11 +424,136 @@ def main(argv=None):
         summary['status'] = q.cmd('query-status')
         summary['registers'] = q.hmp('info registers')
         summary['hmp'] = {}
+        summary['hit_memory'] = {}
+        observed_monitor = ((run / 'monitor.log').read_text(errors='replace')
+                            if args.read_hit_memory else '')
+        for request in args.read_hit_memory:
+            name, register, count = request.split(':')
+            count = int(count)
+            if not 1 <= count <= 256 or not re.fullmatch(r'[a-z0-9]+', register):
+                raise ValueError('invalid bounded milestone-memory read')
+            matches = re.findall(r'^hit name=' + re.escape(name) + r' .*?\b' +
+                                 register + r'=(0x[0-9a-f]+)', observed_monitor, re.M)
+            if matches:
+                address = int(matches[-1], 16)
+                summary['hit_memory'][request] = dict(address=hex(address),
+                    data=q.hmp('x/%dbx %#x' % (count, address)))
         for i, c in enumerate(args.hmp):
             out = q.hmp(c)
             summary['hmp'][c] = out[:20000]
             if len(out) > 20000:        # full text beside the summary, bounded
                 (run / ('hmp-%d.txt' % i)).write_text(out[:4 << 20])
+        for text in args.walk:
+            va = int(text, 16)
+            table = int(re.search(r'CR3=([0-9a-f]+)', summary['registers']).group(1), 16)
+            levels = []
+            for shift in (39, 30, 21, 12):
+                slot = (table & 0x000ffffffffff000) + ((va >> shift) & 0x1ff) * 8
+                entry = int(q.hmp('xp/1gx %#x' % slot).split()[1], 16)
+                levels.append([hex(slot), hex(entry)])
+                if not entry & 1 or (shift in (30, 21) and entry & 0x80):
+                    break
+                table = entry
+            summary.setdefault('walk', {})[hex(va)] = levels
+        if args.dump_pid is not None:
+            def _rd64(va):
+                m = re.search(r':\s*0x([0-9a-f]{16})', q.hmp('x/1gx %#x' % va))
+                return int(m.group(1), 16) if m else 0
+            def _rdp64(pa):
+                m = re.search(r':\s*0x([0-9a-f]{16})', q.hmp('xp/1gx %#x' % pa))
+                return int(m.group(1), 16) if m else 0
+            def _rdstr(va):
+                out = q.hmp('x/4gx %#x' % va)
+                bs = b''.join(int(x, 16).to_bytes(8, 'little') for x in re.findall(r'0x([0-9a-f]{16})', out))
+                return bs.split(b'\x00', 1)[0].decode('ascii', 'replace')
+            def _u2p(cr3, va):
+                if not cr3 or va >= 0x0000800000000000:
+                    return 0
+                tbl = cr3 & 0x000ffffffffff000
+                for shift in (39, 30, 21, 12):
+                    ent = _rdp64(tbl + ((va >> shift) & 0x1ff) * 8)
+                    if not (ent & 1):
+                        return 0
+                    if shift in (30, 21) and (ent & 0x80):
+                        mask = (1 << shift) - 1
+                        return (ent & 0x000ffffffffff000 & ~mask) | (va & mask)
+                    tbl = ent & 0x000ffffffffff000
+                return tbl | (va & 0xfff)
+            def _rdu64(cr3, va):
+                pa = _u2p(cr3, va)
+                return _rdp64(pa) if pa else 0
+            p = _rd64(0xffffffff83e45d50)
+            found_p = 0
+            for _ in range(256):
+                if not p or (p >> 48) != 0xffff:
+                    break
+                pid_word = _rd64(p + 0xb8)
+                pid = (pid_word >> 32) & 0xffffffff
+                if pid == args.dump_pid:
+                    found_p = p
+                    break
+                p = _rd64(p)
+            proc_cr3 = 0
+            if found_p:
+                vm = _rd64(found_p + 0x200)
+                if vm and (vm >> 48) == 0xffff:
+                    # 7.00 pmap_activate_sw (0xffffffff80ab4261):
+                    # vm_pmap is at vmspace+0x2e8, pm_cr3 is at pmap+0x28 => vmspace+0x310.
+                    proc_cr3 = _rd64(vm + 0x310) & 0x000ffffffffff000
+            dump = {'proc': hex(found_p), 'cr3': hex(proc_cr3), 'threads': []}
+            if found_p:
+                td = _rd64(found_p + 0x10)
+                for _ in range(128):
+                    if not td or (td >> 48) != 0xffff:
+                        break
+                    qwords = []
+                    for off in range(0, 0x500, 0x100):
+                        raw = q.hmp('x/32gx %#x' % (td + off))
+                        qwords.extend(int(x, 16) for x in re.findall(r'0x([0-9a-f]{16})', raw))
+                    tid = (qwords[0x98 // 8] >> 32) & 0xffffffff if len(qwords) > 0x98 // 8 else 0
+                    kstrs = {}
+                    frame_info = None
+                    for idx, val in enumerate(qwords):
+                        off = idx * 8
+                        if 0xffffffff81000000 <= val < 0xffffffff81800000 and off >= 0x40:
+                            s = _rdstr(val)
+                            if s and all(32 <= ord(c) < 127 for c in s):
+                                kstrs[hex(off)] = s
+                        if 0xffffff8000000000 <= val < 0xffffff9000000000 and off >= 0x380 and frame_info is None:
+                            if _rd64(val + 0xf0) == 0x43:
+                                rip = _rd64(val + 0xe8)
+                                rsp = _rd64(val + 0x100)
+                                rbp = _rd64(val + 0x40)
+                                rdi = _rd64(val + 0x00)
+                                bt = [hex(rip)]
+                                cur_bp = rbp
+                                for _f in range(10):
+                                    if not proc_cr3 or cur_bp < 0x10000 or cur_bp >= 0x0000800000000000 or (cur_bp & 7):
+                                        break
+                                    nxt = _rdu64(proc_cr3, cur_bp)
+                                    ret = _rdu64(proc_cr3, cur_bp + 8)
+                                    if not ret or ret >= 0x0000800000000000:
+                                        break
+                                    bt.append(hex(ret))
+                                    if nxt <= cur_bp or nxt - cur_bp > 0x100000:
+                                        break
+                                    cur_bp = nxt
+                                umtx_val = None
+                                if proc_cr3 and kstrs.get('0x100') in ('umtxn', 'ucond', 'usem') and 0x10000 <= rdi < 0x0000800000000000:
+                                    umtx_val = hex(_rdu64(proc_cr3, rdi))
+                                frame_info = {
+                                    'off': hex(off), 'va': hex(val),
+                                    'rip': hex(rip), 'rsp': hex(rsp), 'rbp': hex(rbp),
+                                    'rax': hex(_rd64(val + 0x30)),
+                                    'rdi': hex(rdi),
+                                    'rsi': hex(_rd64(val + 0x08)),
+                                    'rdx': hex(_rd64(val + 0x10)),
+                                    'bt': bt,
+                                    'umtx': umtx_val,
+                                }
+                    dump['threads'].append({'td': hex(td), 'tid': hex(tid), 'kstrs': kstrs, 'frame': frame_info})
+                    td = qwords[2] if len(qwords) > 2 else 0
+            summary['pid_dump'] = dump
         for name, prop in (('hv_state', 'state'), ('hv_blocker', 'blocker')):
             summary[name] = q.cmd('qom-get', path='/machine/prospero-hv', property=prop)
         try:
@@ -369,6 +574,17 @@ def main(argv=None):
             summary['screen'] = shot.name if shot.exists() else None
         except RuntimeError as exc:
             summary['screen'] = 'screendump failed: %s' % exc
+            # Some minimal QEMU builds have no PNG encoder. Preserve the
+            # actual PPM output losslessly without retaining 6 MiB of black.
+            try:
+                ppm = run / 'screen.ppm'
+                q.cmd('screendump', filename=str(ppm.resolve()), format='ppm')
+                with ppm.open('rb') as src, gzip.open(run / 'screen.ppm.gz', 'wb') as dst:
+                    shutil.copyfileobj(src, dst)
+                ppm.unlink()
+                summary['screen'] = 'screen.ppm.gz'
+            except RuntimeError as ppm_exc:
+                summary['screen_ppm_error'] = str(ppm_exc)
         if args.probe_phys:
             try:
                 _probe = {}
@@ -384,6 +600,15 @@ def main(argv=None):
             summary['scanout'] = q.cmd('qom-get', path='/machine/prospero-gpu', property='scanout')
         except RuntimeError:
             summary['scanout'] = None
+        try:
+            # Bounded by the BAR5 register file; one record per touched dword:
+            # [byte offset, final stored value, was read, was written].
+            touched = json.loads(q.cmd('qom-get', path='/machine/prospero-gpu', property='register-state'))
+            (run / 'gpu-registers.json').write_text(json.dumps(touched, separators=(',', ':')))
+            summary['gpu_registers'] = dict(path='gpu-registers.json', count=len(touched))
+            summary['gpu_commands'] = json.loads(q.cmd('qom-get', path='/machine/prospero-gpu', property='command-state'))
+        except RuntimeError:
+            summary['gpu_registers'] = None
         summary['titania_tx_bytes'] = q.cmd('qom-get', path='/machine/prospero-titania', property='tx-bytes')
         if args.checkpoint:
             q.cmd('migrate-set-capabilities', capabilities=[{'capability': 'mapped-ram', 'state': True}])
@@ -403,12 +628,15 @@ def main(argv=None):
         q.cmd('quit')
     except (OSError, ConnectionError, RuntimeError) as exc:
         summary['observer_error'] = '%s: %s' % (type(exc).__name__, exc)
+        summary['stop'] = 'observer-error'
     finally:
         try:
             proc.wait(timeout=30)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait(timeout=5)
         stderr.close()
+    summary['qemu_returncode'] = proc.returncode
     mon = (run / 'monitor.log').read_text(errors='replace').splitlines() if (run / 'monitor.log').exists() else []
     summary['milestones'] = [l for l in mon if l.startswith('summary-milestone') and ' hits=0 ' not in l]
     summary['monitor_summary'] = next((l for l in reversed(mon) if l.startswith('summary ')), None)
@@ -431,7 +659,7 @@ def main(argv=None):
                       if k in summary}, indent=1))
     for line in summary['milestones']:
         print(line)
-    return 0
+    return 1 if summary.get('observer_error') or proc.returncode else 0
 
 
 if __name__ == '__main__':

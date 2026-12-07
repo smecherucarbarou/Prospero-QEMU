@@ -25,6 +25,15 @@
  * timeout path then runs and the reason is recorded as a blocker.
  * Trusted-memory enforcement itself is not modelled.
  *
+ * SBL replies.  There is a single reply-address register pair (+0x55c/+0x560)
+ * and the host acknowledges each reply by writing +0x558: the ISR (80671240)
+ * acks at once, except for message slot 15 whose handler acks after
+ * processing (80671a95).  The guest may have several requests outstanding
+ * (33 slots of 0x800 bytes), so a new reply must not replace one that has not
+ * been acknowledged, or that request's waiter never wakes while holding
+ * whatever locks it took (for example "auth sm sx").  Replies are therefore
+ * queued and presented one at a time.
+ *
  * Every other register of the page is a store (0 after reset): those are
  * message registers the PSP firmware would write (for example the SBL
  * status block at +0xa40, read by the "sbl" driver at attach, which
@@ -47,6 +56,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(ProsperoPsp, PROSPERO_PSP)
 #define PSP_RECOVERY (1u << 30)
 #define PSP_CMD(v)   (((v) >> 16) & 0xff)
 
+#define SBL_REPLY_ACK   0x558
+#define SBL_REPLY_LO    0x55c
+#define SBL_REPLY_HI    0x560
+/* More than the kernel's 33 message slots. */
+#define SBL_REPLY_DEPTH 64
+
 struct ProsperoPsp {
     SysBusDevice parent_obj;
     MemoryRegion mmio;
@@ -57,6 +72,9 @@ struct ProsperoPsp {
     uint32_t pending_cmd;
     uint32_t regs[0x1000 / 4];
     uint32_t seen[0x1000 / 4 / 32];
+    uint64_t reply[SBL_REPLY_DEPTH];    /* ring; [reply_head] is presented */
+    uint32_t reply_head;
+    uint32_t reply_count;
 };
 
 static void psp_note(ProsperoPsp *s, hwaddr addr, bool write, uint64_t v)
@@ -114,6 +132,40 @@ static void psp_tmr_setup(ProsperoPsp *s)
     s->pending_cmd = 0;
     memset(s->regs, 0, sizeof(s->regs));
     s->cmdresp = PSP_READY;            /* command field cleared, status 0 */
+}
+
+static void psp_reply_present(ProsperoPsp *s)
+{
+    uint64_t pa = s->reply[s->reply_head];
+
+    s->regs[SBL_REPLY_LO >> 2] = pa;
+    s->regs[SBL_REPLY_HI >> 2] = pa >> 32;
+    prospero_psp_pci_notify();
+}
+
+static void psp_reply_post(ProsperoPsp *s, uint64_t pa)
+{
+    if (s->reply_count == SBL_REPLY_DEPTH) {
+        qemu_log_mask(LOG_GUEST_ERROR, "prospero-psp: SBL reply queue full, "
+                      "reply 0x%" PRIx64 " dropped\n", pa);
+        return;
+    }
+    s->reply[(s->reply_head + s->reply_count) % SBL_REPLY_DEPTH] = pa;
+    if (!s->reply_count++) {
+        psp_reply_present(s);
+    }
+}
+
+static void psp_reply_ack(ProsperoPsp *s)
+{
+    /* The driver also writes 1 at attach, with nothing outstanding. */
+    if (!s->reply_count) {
+        return;
+    }
+    s->reply_head = (s->reply_head + 1) % SBL_REPLY_DEPTH;
+    if (--s->reply_count) {
+        psp_reply_present(s);
+    }
 }
 
 static uint64_t psp_read(void *opaque, hwaddr addr, unsigned size)
@@ -176,6 +228,10 @@ static void psp_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
     }
     psp_note(s, addr, true, value);
     s->regs[addr >> 2] = value;
+    if (addr == SBL_REPLY_ACK && (value & 1)) {
+        psp_reply_ack(s);
+        return;
+    }
     if ((addr == 0x564 || addr == 0x54c) && (value & 0xff00)) {
         bool b_chan = addr == 0x54c;
         hwaddr lo = b_chan ? 0x550 : 0x568;
@@ -185,13 +241,8 @@ static void psp_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
 
         s->regs[addr >> 2] |= r & ~PROSPERO_SBL_REPLY;
         if (r & PROSPERO_SBL_REPLY) {
-            /*
-             * PSP -> host reply (sbl ISR 80671240): reply address at
-             * +0x55c/+0x560, acknowledged by the host writing +0x558.
-             */
-            s->regs[0x55c >> 2] = pa;
-            s->regs[0x560 >> 2] = pa >> 32;
-            prospero_psp_pci_notify();
+            /* PSP -> host reply: see the file header. */
+            psp_reply_post(s, pa);
         }
     }
 }
@@ -211,6 +262,9 @@ static void psp_reset(DeviceState *dev)
     s->cmdresp = PSP_READY;
     s->buf_lo = s->buf_hi = 0;
     s->pending_cmd = 0;
+    memset(s->regs, 0, sizeof(s->regs));
+    s->reply_head = s->reply_count = 0;
+    prospero_sbl_reset();
 }
 
 static void psp_init(Object *obj)
@@ -223,8 +277,8 @@ static void psp_init(Object *obj)
 
 static const VMStateDescription vmstate_psp = {
     .name = TYPE_PROSPERO_PSP,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(cmdresp, ProsperoPsp),
         VMSTATE_UINT32(buf_lo, ProsperoPsp),
@@ -232,6 +286,9 @@ static const VMStateDescription vmstate_psp = {
         VMSTATE_UINT32(completed, ProsperoPsp),
         VMSTATE_UINT32(pending_cmd, ProsperoPsp),
         VMSTATE_UINT32_ARRAY(regs, ProsperoPsp, 0x1000 / 4),
+        VMSTATE_UINT64_ARRAY(reply, ProsperoPsp, SBL_REPLY_DEPTH),
+        VMSTATE_UINT32(reply_head, ProsperoPsp),
+        VMSTATE_UINT32(reply_count, ProsperoPsp),
         VMSTATE_END_OF_LIST()
     },
 };

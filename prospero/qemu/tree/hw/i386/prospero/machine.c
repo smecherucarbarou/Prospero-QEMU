@@ -16,6 +16,7 @@
  *   hv-unsupported=stop|ud action for unknown hypervisor calls
  */
 #include "qemu/osdep.h"
+#include "system/qtest.h"
 #include "qemu/error-report.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
@@ -77,6 +78,12 @@ static GlobalProperty prospero_cpu_defaults[] = {
      * vector per timer; the real timer count is not known (QEMU default 3).
      */
     { "hpet", "timers", "8" },
+    /*
+     * On this platform hpet_pci ignores the capability period and fixes it
+     * at 80,000,000 fs (80def5df): "HPET" frequency 12500000 Hz.  A 10 ns
+     * counter made guest uptime and HPET events run 8x fast.
+     */
+    { "hpet", "x-clk-period-ns", "80" },
     { TYPE_X86_CPU, "stepping", "0" },
     /* 82441 function to 00:07.0 (00:00.0 is the root complex, rc.c). */
     { "i440FX-pcihost", "x-pci-devfn", "0x38" },
@@ -97,6 +104,26 @@ static SysBusDevice *prospero_map(MachineState *ms, const char *type,
     return SYS_BUS_DEVICE(dev);
 }
 
+/*
+ * Salina RTC status (+0x00cc): bits 8 (Battery OK) and 9 (Clock OK) are
+ * read-only hardware status bits (0xffffffff806a5860); writes during attach
+ * must not clear them.
+ */
+static void salina_rtc_hook(void *opaque, int bar, uint64_t offset,
+                            uint64_t value, unsigned size, uint8_t *store)
+{
+    if (bar == 4 && offset == 0x00cc && size == 4) {
+        stl_le_p(store + 0x00cc, ((uint32_t)value & ~0x300u) | 0x300u);
+    }
+}
+
+static void salina_rtc_reset(void *opaque)
+{
+    PCIDevice *d = opaque;
+
+    prospero_regfn_preset(d, 4, 0x00cc, 0x300);
+}
+
 static void prospero_init(MachineState *ms)
 {
     ProsperoMachineState *pms = PROSPERO_MACHINE(ms);
@@ -106,7 +133,9 @@ static void prospero_init(MachineState *ms)
     PCIBus *gpu_bus, *soc_bus;
     Chardev *chr;
 
-    if (!tcg_enabled()) {
+    /* qtest executes no CPU instructions; it needs the device topology
+     * and a deterministic virtual clock for hardware regression tests. */
+    if (!tcg_enabled() && !qtest_enabled()) {
         error_report("prospero: the Sony CPU extensions require TCG");
         exit(1);
     }
@@ -199,6 +228,9 @@ static void prospero_init(MachineState *ms)
             if (f == 3) {
                 prospero_salina_ahci_attach(d, "salina-sata0");
             }
+            if (f == 4) {
+                prospero_salina_ahci_attach(d, "salina-sata1");
+            }
             if (f == 6) {
                 prospero_salina_usbphy_attach(d);
                 prospero_salina_xhci_attach(d, "salina-usb0");
@@ -218,21 +250,30 @@ static void prospero_init(MachineState *ms)
                 /*
                  * Salina Timer/WDT ("mtktimer", 8086a9b0): counters i = 0, 1
                  * at BAR4 +0x20018 + 16 * i, polled until they advance.
-                 * Rate not known: 13 MHz assumed.
+                 * 25 MHz: TSC calibration (806bc8a0) counts 25,000,000 ticks
+                 * and scales by 25,000,000 (806bca6d); at the former 13 MHz
+                 * it measured 3,078,550,550 Hz = 1.6 GHz x 25/13.
                  */
-                prospero_regfn_add_counter(d, 4, 0x20018, 13000000);
-                prospero_regfn_add_counter(d, 4, 0x20028, 13000000);
+                prospero_regfn_add_counter(d, 4, 0x20018, 25000000);
+                prospero_regfn_add_counter(d, 4, 0x20028, 25000000);
+                /*
+                 * Salina RTC (0xffffffff806a5860 / 0xffffffff806a5950):
+                 * BAR4 +0x00cc status (0x100 Battery OK | 0x200 Clock OK),
+                 * BAR4 +0x00d0 1 Hz Unix epoch seconds counter.
+                 */
+                prospero_regfn_preset(d, 4, 0x00cc, 0x300);
+                prospero_regfn_add_hook(d, salina_rtc_hook, d);
+                prospero_regfn_add_reset_hook(d, salina_rtc_reset, d);
+                prospero_regfn_add_counter_base(d, 4, 0x00d0, 1, 1700000000u);
             }
         }
     }
     /*
-     * 40:00.15: the bus-0x40 table lists 11f8:4028/4052/4100, class 0680
-     * (Microchip Switchtec PCIe switch management endpoints).  The glue
-     * attach (80539980) reads this function's PCIe capability to set its
-     * QoS (pci_find_bsf(0x40, 0, 0x15)); identity and PCIe capability only.
+     * 40:00.15 (devfn 0x15): Microchip Switchtec_x28 (11f8:4028, class 068000).
+     * The kernel's nvme driver attaches it as nvme1 with BAR0 = Switchtec GAS
+     * and BAR4 = NVMe registers.
      */
-    prospero_pcifn_create(OBJECT(ms), "prospero-titania-f15", soc_bus,
-                          0x15, 0x11f8, 0x4028, 0x068000, true);
+    prospero_switchtec_create(OBJECT(ms), soc_bus);
     gpu = pci_new_multifunction(PCI_DEVFN(0, 0), TYPE_PROSPERO_GPU);
     object_property_add_child(OBJECT(ms), "prospero-gpu", OBJECT(gpu));
     pci_realize_and_unref(gpu, gpu_bus, &error_fatal);
@@ -273,11 +314,27 @@ static void prospero_init(MachineState *ms)
     {
         static const uint32_t ajm_bars[6] = { 1 * MiB, 0, 0, 0, 0, 0 };
 
-        prospero_regfn_create(OBJECT(ms), "prospero-ajm-pci",
-                              gpu_bus, PCI_DEVFN(0, 4), PCI_VENDOR_ID_AMD,
-                              0x13eb, 0x048000, ajm_bars, 1, -1, 0, 0,
-                              false);
+        PCIDevice *ajm = prospero_regfn_create_pasid(
+            OBJECT(ms), "prospero-ajm-pci",
+            gpu_bus, PCI_DEVFN(0, 4),
+            PCI_VENDOR_ID_AMD, 0x13eb,
+            0x048000, ajm_bars, 1, -1, 0, 0,
+            true, true);
+        /*
+         * AJM / ACP bring-up handshakes (0xffffffff80636cf0..0xffffffff80636ea0):
+         * - BAR0 +0xe04 bit 0 (power/clock enable) -> +0xe08 bit 0 ready
+         * - BAR0 +0xe00 bit 8 (SoftResetAud) -> +0xe00 bit 24 (SoftResetAudDone)
+         */
+        prospero_regfn_add_ack(ajm, 0, 0xe04, 0x1, 0xe08, 0x1, 0x0);
+        prospero_regfn_add_ack(ajm, 0, 0xe00, 0x100, 0xe00, 0x01000100, 0x0);
+        prospero_regfn_add_ack(ajm, 0, 0xcbc, 0x1, 0xcbc, 0xffffffffu, 0x0);
     }
+    /*
+     * Salina2 GBE MDIO command/status register at fixed MMIO 0xc2800000
+     * (salina_gbe.c). Without it the kernel GBE driver's clause-45 PHY poll
+     * never completes and SceSysCore's eventMonitorInit soft-hangs.
+     */
+    prospero_salina_gbe_create(OBJECT(ms));
 }
 
 

@@ -16,11 +16,11 @@
  * i32 status at +0x10) followed by qlen bytes of query; the firmware
  * writes status (negative = error), rlen and the reply over it.
  *
- * No SBL firmware is available.  This file answers only requests whose
- * effect is fully known and that carry no cryptographic or authentication
- * meaning, and FAILS every other request (done + error), so that the
- * kernel takes its own error paths.  It never produces keys, signatures,
- * decrypted data or authentication results.
+ * No SBL firmware executes here. The model answers a narrow transport and
+ * configuration subset, keyless one-shot SHA and a wall-clock query, and
+ * fails every other request.  It implements no authentication service: it
+ * approves no executable, grants no identity or activation state, and
+ * produces no keys, signatures or decrypted data.
  *
  * Answered (experimental, not verified against hardware):
  *   channel A cmd 2 "connect SBL" (80671480): the host passes its shared
@@ -41,8 +41,9 @@
  *     sbl_sysmail).
  *   channel A cmd 5, service 1 command 0 "spawn" of a PSP-resident secure
  *     module: answered with a service handle (lifecycle only).  Requests
- *     to spawned modules (e.g. the authentication manager) are failed:
- *     no secure module is emulated, no authentication is reported.
+ *     to spawned modules fail unless listed here. No firmware runs.
+ *   channel A cmd 6 to issued service 80021001: bounded keyless one-shot
+ *     SHA using QCryptoHash; streaming/HMAC/SHA-3 remain unsupported.
  * Channel A requests are answered asynchronously on hardware: the reply
  * is written over the request in its 0x800-byte slot of the shared region
  * (u32 status at +0x10, tag at +8 kept, rlen at +6) and its address is
@@ -55,6 +56,7 @@
 #include "system/memory.h"
 #include "qemu/bswap.h"
 #include "hw/i386/prospero.h"
+#include "crypto/hash.h"
 
 #define SBL_DONE    1u
 #define SBL_ERROR   2u
@@ -62,6 +64,28 @@
 
 static unsigned sbl_logged;
 static unsigned sbl_spawned;
+
+/* Routing tokens are not process credentials. */
+typedef struct SblService {
+    uint64_t handle;
+    bool sha;
+    bool srtc;
+    bool exited;
+} SblService;
+
+static SblService sbl_services[256];
+
+static SblService *sbl_service_find(uint64_t handle)
+{
+    for (unsigned i = 0; i < G_N_ELEMENTS(sbl_services); i++) {
+        if (handle && sbl_services[i].handle == handle) {
+            return &sbl_services[i];
+        }
+    }
+    return NULL;
+}
+
+static bool sbl_ram_range(uint64_t pa, uint64_t length, bool write);
 
 #define SBL_SCANOUT_REGIONS 5
 static struct {
@@ -90,20 +114,47 @@ bool prospero_sbl_scanout_region(unsigned index, uint64_t *base,
  */
 static bool sbl_sysmail(uint64_t pa)
 {
-    uint8_t m[0x38];
+    uint8_t m[0x38] = { 0 };
     uint32_t idx;
     uint64_t base, size;
     uint16_t qlen, op;
     Object *hv = prospero_hv_get();
 
-    if (address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
-                           m, sizeof(m)) != MEMTX_OK) {
+    if (!sbl_ram_range(pa, 0x18, true) ||
+        address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                           m, 0x18) != MEMTX_OK) {
         return false;
     }
     qlen = lduw_le_p(m + 4);
+    uint16_t rlen = lduw_le_p(m + 6);
+    /* Native sceSblServiceSysMailSend bounds each payload to 0x200.
+     * Validate the complete transaction before publishing or reaping state. */
+    if (qlen < 2 || qlen > 0x200 || rlen > 0x200 ||
+        !sbl_ram_range(pa, 0x18 + MAX(qlen, rlen), true) ||
+        address_space_read(&address_space_memory, pa + 0x18,
+                           MEMTXATTRS_UNSPECIFIED, m + 0x18,
+                           MIN(qlen, sizeof(m) - 0x18)) != MEMTX_OK) {
+        return false;
+    }
     op = lduw_le_p(m + 0x18);
     if (ldl_le_p(m) != 5) {
         return false;
+    }
+    if (ldq_le_p(m + 0x10) == 1 && ldq_le_p(m + 0x18) == 1 &&
+        qlen == 0x10 && lduw_le_p(m + 6) == 0) {
+        /* 07.00 sceSblServiceWaitForExit (807b6150): service 1, two
+         * qwords {1, routing_handle}, no reply payload. The module unload
+         * path (80581b90) sends 0xffff first and waits here only on success.
+         * Reap only a service whose implemented backend actually exited;
+         * an issued token alone never proves exit or firmware readiness. */
+        SblService *service = sbl_service_find(ldq_le_p(m + 0x20));
+        if (!service || !service->exited) {
+            return false;
+        }
+        qemu_log_mask(LOG_UNIMP, "prospero-sbl: HLE reap exited service "
+                      "handle=0x%" PRIx64 "\n", service->handle);
+        memset(service, 0, sizeof(*service));
+        return true;
     }
     if (ldq_le_p(m + 0x10) == 1 && op == 0 && qlen == 0x28 &&
         lduw_le_p(m + 6) == 8 && !ldq_le_p(m + 0x18) &&
@@ -112,14 +163,26 @@ static bool sbl_sysmail(uint64_t pa)
          * Service 1 command 0: sceSblServiceSpawn (807b5e80) of a secure
          * module resident in the PSP, named by an 8-character id at +0x30
          * (no image is passed: the image fields are 0).  The reply is a
-         * u64 service handle.  This only starts the module's service; every
-         * request later sent to such a service fails here (no secure module
-         * exists), so nothing is ever authenticated or decrypted.
+         * u64 routing handle; this model does not execute the module. Every
+         * request to such a service requires its own implementation. This
+         * registration does not authenticate code or authorize a process.
          */
         char name[9] = { 0 };
-        uint64_t handle = 0x1000 + sbl_spawned++;
-        uint16_t rlen = 8;
+        unsigned slot;
+        for (slot = 0; slot < G_N_ELEMENTS(sbl_services); slot++) {
+            if (!sbl_services[slot].handle) {
+                break;
+            }
+        }
+        if (slot == G_N_ELEMENTS(sbl_services)) {
+            return false;
+        }
+        uint64_t handle = 0x1000ULL + sbl_spawned++;
+        uint16_t reply_len = 8;
 
+        sbl_services[slot].handle = handle;
+        sbl_services[slot].sha = !memcmp(m + 0x30, "80021001", 8);
+        sbl_services[slot].srtc = !memcmp(m + 0x30, "8002100D", 8);
         memcpy(name, m + 0x30, 8);
         for (int i = 0; i < 8; i++) {
             if (!g_ascii_isprint(name[i])) {
@@ -127,13 +190,13 @@ static bool sbl_sysmail(uint64_t pa)
             }
         }
         address_space_write(&address_space_memory, pa + 6,
-                            MEMTXATTRS_UNSPECIFIED, &rlen, 2);
+                            MEMTXATTRS_UNSPECIFIED, &reply_len, 2);
         stq_le_p(m, handle);
         address_space_write(&address_space_memory, pa + 0x18,
                             MEMTXATTRS_UNSPECIFIED, m, 8);
         qemu_log_mask(LOG_UNIMP, "prospero-sbl: HLE spawn secure module %s "
-                      "-> handle 0x%" PRIx64 " (its requests are not "
-                      "emulated)\n", name, handle);
+                      "-> handle 0x%" PRIx64 " (routing only, no firmware "
+                      "authentication)\n", name, handle);
         return true;
     }
     if (ldq_le_p(m + 0x10) != 2) {
@@ -258,6 +321,193 @@ bool prospero_sbl_sysmail_sync(uint64_t pa)
     return ok;
 }
 
+void prospero_sbl_reset(void)
+{
+    memset(sbl_services, 0, sizeof(sbl_services));
+    memset(sbl_scanout, 0, sizeof(sbl_scanout));
+    /* Keep the token counter monotonic so pre-reset tokens stay invalid. */
+}
+
+/* Service mailboxes must never read or write device MMIO as data. */
+static bool sbl_ram_range(uint64_t pa, uint64_t length, bool write)
+{
+    MemoryRegionSection section;
+    bool ok;
+
+    if (!pa || !length || length > UINT64_MAX - pa) {
+        return false;
+    }
+    section = memory_region_find(get_system_memory(), pa, length);
+    ok = section.mr && memory_region_is_ram(section.mr) &&
+         !memory_region_is_ram_device(section.mr) &&
+         (!write || !memory_region_is_rom(section.mr)) &&
+         int128_ge(section.size, int128_make64(length));
+    if (section.mr) {
+        memory_region_unref(section.mr);
+    }
+    return ok;
+}
+
+static uint32_t sbl_service_exit(uint64_t pa)
+{
+    uint8_t msg[0x98];
+    uint32_t status = 0;
+    SblService *service;
+    uint64_t handle;
+
+    if (!sbl_ram_range(pa, sizeof(msg), true) ||
+        address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                           msg, sizeof(msg)) != MEMTX_OK ||
+        ldl_le_p(msg) != 6 || lduw_le_p(msg + 4) != 0x80 ||
+        lduw_le_p(msg + 6) != 0x80 || ldq_le_p(msg + 0x18) != 0xffff) {
+        return 0;
+    }
+    handle = ldq_le_p(msg + 0x10);
+    service = sbl_service_find(handle);
+    if (!service || service->exited || !service->srtc) {
+        return 0;
+    }
+    for (unsigned i = 0x20; i < sizeof(msg); i++) {
+        if (msg[i]) {
+            return 0;
+        }
+    }
+    service->exited = true;
+    address_space_write(&address_space_memory, pa + 0x10,
+                        MEMTXATTRS_UNSPECIFIED, &status, 4);
+    address_space_write(&address_space_memory, pa + 0x1c,
+                        MEMTXATTRS_UNSPECIFIED, &status, 4);
+    qemu_log_mask(LOG_UNIMP, "prospero-sbl: HLE SRTC routing exit "
+                  "handle=0x%" PRIx64 "\n", handle);
+    return SBL_DONE | PROSPERO_SBL_REPLY;
+}
+
+/*
+ * Secure RTC service ("8002100D", kernel /dev/sbl_srtc ioctl 0x40105305 at
+ * 0xffffffff80718820):
+ *   cmd 1 (qlen=0x80, rlen=0x80): returns status=0 at payload+4 (pa+0x1c) and
+ *   Unix epoch seconds (>= 0x4effa200, 2012-01-01 UTC) at payload+8 (pa+0x20).
+ */
+static uint32_t srtc_hle_handle(uint64_t pa)
+{
+    uint8_t msg[0x98];
+    uint32_t status = 0;
+    uint64_t handle, now;
+    SblService *service;
+
+    if (!sbl_ram_range(pa, sizeof(msg), true) ||
+        address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                           msg, sizeof(msg)) != MEMTX_OK ||
+        ldl_le_p(msg) != 6 || lduw_le_p(msg + 4) != 0x80 ||
+        lduw_le_p(msg + 6) != 0x80 || ldq_le_p(msg + 0x18) != 1) {
+        return 0;
+    }
+    handle = ldq_le_p(msg + 0x10);
+    service = sbl_service_find(handle);
+    if (!service || service->exited || !service->srtc) {
+        return 0;
+    }
+    now = (uint64_t)time(NULL);
+    if (now < 0x4effa200ULL) {
+        now = 0x67000000ULL;
+    }
+    address_space_write(&address_space_memory, pa + 0x10,
+                        MEMTXATTRS_UNSPECIFIED, &status, 4);
+    address_space_write(&address_space_memory, pa + 0x1c,
+                        MEMTXATTRS_UNSPECIFIED, &status, 4);
+    stq_le_p(msg, now);
+    address_space_write(&address_space_memory, pa + 0x20,
+                        MEMTXATTRS_UNSPECIFIED, msg, 8);
+    return SBL_DONE | PROSPERO_SBL_REPLY;
+}
+
+static uint32_t sha_hle_handle(uint64_t pa)
+{
+    static const QCryptoHashAlgo algorithms[] = {
+        QCRYPTO_HASH_ALGO_SHA1, QCRYPTO_HASH_ALGO_SHA224,
+        QCRYPTO_HASH_ALGO_SHA256, QCRYPTO_HASH_ALGO_SHA384,
+        QCRYPTO_HASH_ALGO_SHA512,
+    };
+    uint8_t msg[0x98], chunk[4096], digest[64], reversed[64];
+    uint64_t handle, state, input;
+    uint32_t length;
+    unsigned algorithm;
+    bool service = false;
+    g_autoptr(QCryptoHash) hash = NULL;
+    size_t digest_len;
+    uint8_t *digest_ptr = digest;
+
+    if (!sbl_ram_range(pa, sizeof(msg), true) ||
+        address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                           msg, sizeof(msg)) != MEMTX_OK) {
+        return 0;
+    }
+    handle = ldq_le_p(msg + 0x10);
+    for (unsigned i = 0; i < G_N_ELEMENTS(sbl_services); i++) {
+        if (handle && sbl_services[i].handle == handle && sbl_services[i].sha) {
+            service = true;
+            break;
+        }
+    }
+    if (!service || ldl_le_p(msg) != 6 || lduw_le_p(msg + 4) != 0x80 ||
+        lduw_le_p(msg + 6) != 0x80 || ldq_le_p(msg + 0x18) != 3 ||
+        msg[0x20] != 3 || msg[0x22] || msg[0x23] ||
+        ldl_le_p(msg + 0x24) || ldq_le_p(msg + 0x48)) {
+        return 0;
+    }
+    algorithm = msg[0x21];
+    length = ldl_le_p(msg + 0x28);
+    state = ldq_le_p(msg + 0x38);
+    input = ldq_le_p(msg + 0x40);
+    if (algorithm >= G_N_ELEMENTS(algorithms) || length > 16 * 1024 * 1024 ||
+        ldq_le_p(msg + 0x30) != (uint64_t)length * 8 ||
+        !qcrypto_hash_supports(algorithms[algorithm])) {
+        return 0;
+    }
+    digest_len = qcrypto_hash_digest_len(algorithms[algorithm]);
+    if (!sbl_ram_range(state, digest_len, true) ||
+        (length && !sbl_ram_range(input, length, false))) {
+        return 0;
+    }
+    hash = qcrypto_hash_new(algorithms[algorithm], NULL);
+    if (!hash) {
+        return 0;
+    }
+    for (uint32_t offset = 0; offset < length; ) {
+        size_t n = MIN(sizeof(chunk), length - offset);
+        if (address_space_read(&address_space_memory, input + offset,
+                               MEMTXATTRS_UNSPECIFIED, chunk, n) != MEMTX_OK ||
+            qcrypto_hash_update(hash, chunk, n, NULL) < 0) {
+            return 0;
+        }
+        offset += n;
+    }
+    if (qcrypto_hash_finalize_bytes(hash, &digest_ptr, &digest_len, NULL) < 0) {
+        return 0;
+    }
+    /* Native 809eb762 reverses the returned byte sequence into canonical
+     * digest order. Do not confuse this scratch representation with a SELF
+     * signature, authentication result, or process authorization record. */
+    for (size_t i = 0; i < digest_len; i++) {
+        reversed[i] = digest[digest_len - 1 - i];
+    }
+    if (address_space_write(&address_space_memory, state, MEMTXATTRS_UNSPECIFIED,
+                            reversed, digest_len) != MEMTX_OK) {
+        return 0;
+    }
+    memset(msg + 0x10, 0, 4);
+    memset(msg + 0x1c, 0, 4);
+    address_space_write(&address_space_memory, pa + 0x10, MEMTXATTRS_UNSPECIFIED, msg + 0x10, 4);
+    address_space_write(&address_space_memory, pa + 0x1c, MEMTXATTRS_UNSPECIFIED, msg + 0x1c, 4);
+    static unsigned logged;
+    if (logged++ < 64) {
+        qemu_log_mask(LOG_UNIMP, "prospero-sbl: SHA one-shot algo=%u bytes=%u "
+                      "input=0x%" PRIx64 " output=0x%" PRIx64 " digest-bytes=%zu\n",
+                      algorithm, length, input, state, digest_len);
+    }
+    return SBL_DONE | PROSPERO_SBL_REPLY;
+}
+
 uint32_t prospero_sbl_doorbell(unsigned channel, uint32_t cmd, uint64_t pa)
 {
     Object *hv = prospero_hv_get();
@@ -274,6 +524,18 @@ uint32_t prospero_sbl_doorbell(unsigned channel, uint32_t cmd, uint64_t pa)
         address_space_write(&address_space_memory, pa + 0x10,
                             MEMTXATTRS_UNSPECIFIED, &status, 4);
         return SBL_DONE | PROSPERO_SBL_REPLY;
+    }
+    if (channel == 0 && cmd == 6) {
+        uint32_t r = sbl_service_exit(pa);
+        if (!r) {
+            r = srtc_hle_handle(pa);
+        }
+        if (!r) {
+            r = sha_hle_handle(pa);
+        }
+        if (r) {
+            return r;
+        }
     }
     if (channel == 1) {
         uint8_t hdr[0x18];

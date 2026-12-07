@@ -22,9 +22,10 @@
  * C0".  The default 0x13fc is the ID sharing the C0 path (inferred from
  * that fallback, not from a capture).
  *
- * Register semantics: a register file.  Writes are stored, reads return
- * the stored value (0 after reset).  This is NOT a GPU: no engine runs,
- * no status bit changes by itself, except the VM invalidation engines:
+ * Unimplemented registers retain written values (0 after reset). DCN has
+ * timed scanout and IH interrupt delivery; synthetic-engines=on enables the
+ * bounded public SDMA0/VMID0 subset in gpu_engine.c. No graphics CP or
+ * shader executes. Native applicability of that subset is unverified.
  *
  * VM invalidation engines (evidence: gbase_invalidate_tlb_internal,
  * 80bb4e00).  For hub 0 (GC) the driver writes dword 0x28c7/0x28c8
@@ -35,7 +36,7 @@
  * range blocks are 18 dwords apart, the layout of AMD's
  * xxVM_INVALIDATE_ENGn_{SEM,REQ,ACK,ADDR_RANGE_LO32,HI32} (18 engines;
  * request flags match Linux amdgpu gmc_v10 get_invalidate_req).  This
- * model holds no GPU translations, so an invalidation has nothing to
+ * model caches no GPU translations, so an invalidation has nothing to
  * flush: a request write completes at once and sets ENGn_ACK[15:0] to
  * the requested VMID mask.  Semaphores are not modelled.
  *
@@ -50,12 +51,13 @@
  * instruction cache, so an invalidate or prime request completes at once.  Every distinct register offset is
  * reported once (bounded) so the original driver's actual dependencies
  * can be modelled from evidence.  The "access-log" property returns the
- * most recent accesses.  A host rendering backend (Kyty-derived) will
- * attach behind ProsperoGpuBackend; none is connected in this build.
+ * most recent accesses. register-state records the final stored value and
+ * separate read/write observation flags for every touched dword.
  */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/units.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "hw/pci/pci_device.h"
@@ -70,6 +72,23 @@ OBJECT_DECLARE_SIMPLE_TYPE(ProsperoGpu, PROSPERO_GPU)
 #define GPU_DB_BYTES    (2 * MiB)
 #define GPU_RING        64
 #define GPU_REPORT_MAX  4096
+
+/* Legacy DENTIST divider interface retained by the original 7.00 ATOM tables:
+ * mmDENTIST_DISPCLK_CNTL=0x124, AMD dcn_2_0_0/dce_11_0 masks. The native
+ * interpreter first waits for idle CHG_DONE before issuing a divider write.
+ * Apply these digital divider transactions synchronously in the virtual clock
+ * domain. RDIVIDER and completion toggles reflect the actual requested fields,
+ * not guest-written status. This is not analog PLL lock/frequency emulation;
+ * DCN's existing fixed-60-Hz timing approximation remains explicit.
+ */
+#define DENTIST_CNTL       (0x124 * 4)
+#define DENTIST_RO         0x005c7f00u
+
+static uint32_t gpu_dentist_read(uint32_t v)
+{
+    return (v & ~DENTIST_RO) | ((v & 0x7f) << 8) |
+           ((v & (BIT(17) | BIT(21))) << 1) | BIT(19) | BIT(20);
+}
 
 typedef struct GpuAccess {
     uint32_t offset;
@@ -89,10 +108,16 @@ struct ProsperoGpu {
     uint64_t reads, writes, doorbells, invalidations;
     uint32_t reported;
     unsigned long seen[BITS_TO_LONGS(GPU_REG_BYTES / 4)];
+    unsigned long seen_writes[BITS_TO_LONGS(GPU_REG_BYTES / 4)];
     GpuAccess ring[GPU_RING];
     uint32_t ring_next;
     ProsperoDcn *dcn;
     int64_t dcn_otg_start[PROSPERO_DCN_N_OTG];
+    int64_t dcn_flip_due[4];
+    uint64_t dcn_flip_addr[4];
+    bool synthetic_engines;
+    ProsperoGpuEngine *engine;
+    QEMUTimer *dcn_irq_timers[4];
 };
 
 static void gpu_note(ProsperoGpu *s, uint8_t bar, hwaddr off, uint64_t v,
@@ -100,7 +125,8 @@ static void gpu_note(ProsperoGpu *s, uint8_t bar, hwaddr off, uint64_t v,
 {
     s->ring[s->ring_next++ % GPU_RING] =
         (GpuAccess) { .offset = off, .value = v, .write = write, .bar = bar };
-    if (bar == 5 && !test_and_set_bit(off >> 2, s->seen) &&
+    if (bar == 5 && !test_and_set_bit(off >> 2,
+                                     write ? s->seen_writes : s->seen) &&
         s->reported++ < GPU_REPORT_MAX) {
         qemu_log_mask(LOG_UNIMP, "prospero-gpu: first %s BAR5+0x%05" HWADDR_PRIx
                       " = 0x%08" PRIx64 "\n", write ? "write" : "read", off, v);
@@ -111,6 +137,15 @@ static uint64_t gpu_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     ProsperoGpu *s = opaque;
     uint64_t v = s->regs[off >> 2];
+
+    if (off == DENTIST_CNTL) {
+        v = gpu_dentist_read(v);
+    }
+
+    /* SDMA0_STATUS_REG (0x4a14) and SDMA1_STATUS_REG (0x6214): bit 0 = IDLE. */
+    if (off == 0x4a14 || off == 0x6214) {
+        v |= 1u;
+    }
 
     if (off >= PROSPERO_DCN_FIRST && off < PROSPERO_DCN_END) {
         v = prospero_dcn_read(s->dcn, off, v);
@@ -132,12 +167,15 @@ static void gpu_vm_invalidate(ProsperoGpu *s, uint32_t idx, uint32_t v)
 
             s->regs[ack] = (s->regs[ack] & ~0xffffu) | (v & 0xffff);
             s->invalidations++;
+            prospero_gpu_shader_invalidate();
         }
     }
 }
 
 /* Dword index of CP_{PFP,CE,ME}_IC_OP_CNTL. */
 static const uint32_t cp_ic_op_cntl[] = { 0xf843, 0xf847, 0xf84b, 0xf84f };
+/* Dword index of RLC_SAFE_MODE (BAR5 + 0x3b014): bit 0 = CMD, bit 1 = MESSAGE. */
+#define RLC_SAFE_MODE_IDX 0xec05u
 
 static void gpu_cp_icache(ProsperoGpu *s, uint32_t idx, uint32_t v)
 {
@@ -145,6 +183,7 @@ static void gpu_cp_icache(ProsperoGpu *s, uint32_t idx, uint32_t v)
         if (idx == cp_ic_op_cntl[i]) {
             if (v & BIT(0)) {
                 s->regs[idx] |= BIT(1);     /* INVALIDATE_CACHE_COMPLETE */
+                prospero_gpu_shader_invalidate();
             }
             if (v & BIT(4)) {
                 s->regs[idx] |= BIT(5);     /* ICACHE_PRIMED */
@@ -159,14 +198,29 @@ static void gpu_regs_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 
     uint32_t old = s->regs[off >> 2];
 
+    if (off >= PROSPERO_DCN_FIRST && off < PROSPERO_DCN_END) {
+        old = prospero_dcn_read(s->dcn, off, old);
+    }
+
     s->writes++;
     s->regs[off >> 2] = v;
+    if (off == DENTIST_CNTL) {
+        s->regs[off >> 2] = v & ~DENTIST_RO;
+    }
     if (off >= PROSPERO_DCN_FIRST && off < PROSPERO_DCN_END) {
         prospero_dcn_write(s->dcn, off, v, old);
     }
     gpu_note(s, 5, off, v, true);
     gpu_vm_invalidate(s, off >> 2, v);
     gpu_cp_icache(s, off >> 2, v);
+    if ((off >> 2) == RLC_SAFE_MODE_IDX) {
+        s->regs[RLC_SAFE_MODE_IDX] = (v & 1u) ? 2u : 0u;
+    }
+    if ((off >> 2) == 0x27e1u) {
+        /* GCR_PIO_CNTL (BAR5+0x9f84): bit 31 = READY, bit 30 = RSP_DONE. */
+        s->regs[0x27e1u] |= 0xc0000000u;
+    }
+    prospero_gpu_engine_write(s->engine, off, old);
 }
 
 static const MemoryRegionOps gpu_regs_ops = {
@@ -187,8 +241,9 @@ static void gpu_db_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 {
     ProsperoGpu *s = opaque;
 
-    s->doorbells++;                 /* no command processor attached */
+    s->doorbells++;
     gpu_note(s, 2, off, v, true);
+    prospero_gpu_engine_doorbell(s->engine, off, v, size);
 }
 
 static const MemoryRegionOps gpu_db_ops = {
@@ -219,12 +274,15 @@ static void gpu_realize(PCIDevice *pdev, Error **errp)
      * One MSI vector: gbase IH setup (80c98780) asks pci_msi_count /
      * pci_alloc_msi for one message and allocates SYS_RES_IRQ rid 1;
      * without an MSI capability it fails ("Can't allocate interrupt
-     * resource").  No interrupt source is connected yet.
+     * resource"). Supported DCN and opt-in SDMA sources use IH ring0.
      */
     if (msi_init(pdev, 0, 1, true, false, errp) < 0) {
         return;
     }
-    s->dcn = prospero_dcn_create(pdev, s->regs, s->dcn_otg_start);
+    s->engine = prospero_gpu_engine_create(pdev, s->regs, s->synthetic_engines);
+    s->dcn = prospero_dcn_create(pdev, s->regs, s->dcn_otg_start,
+                                s->dcn_flip_due, s->dcn_flip_addr,
+                                s->dcn_irq_timers, s->engine);
 }
 
 static void gpu_reset(DeviceState *dev)
@@ -232,6 +290,36 @@ static void gpu_reset(DeviceState *dev)
     ProsperoGpu *s = PROSPERO_GPU(dev);
 
     memset(s->regs, 0, sizeof(s->regs));
+    /* Oberon GB_ADDR_CONFIG (0x263e): 16 pipes (log2=4), 256B interleave (0),
+     * 2 compressed frags (log2=1) from 7.00 kernel.elf golden table. */
+    s->regs[0x263e] = 0x00000044u;
+    /* GCR_PIO_CNTL (0x27e1, BAR5+0x9f84): bit 31 = READY, bit 30 = RSP_DONE. */
+    s->regs[0x27e1] = 0xc0000000u;
+    prospero_dcn_reset(s->dcn);
+    prospero_gpu_engine_reset(s->engine);
+}
+
+static char *gpu_get_engine(Object *obj, Error **errp)
+{
+    return prospero_gpu_engine_state(PROSPERO_GPU(obj)->engine);
+}
+
+static char *gpu_get_register_state(Object *obj, Error **errp)
+{
+    ProsperoGpu *s = PROSPERO_GPU(obj);
+    GString *g = g_string_new("[");
+    bool first = true;
+
+    for (int i = 0; i < GPU_REG_BYTES / 4; i++) {
+        bool r = test_bit(i, s->seen), w = test_bit(i, s->seen_writes);
+        if (r || w) {
+            g_string_append_printf(g, "%s[%u,%u,%u,%u]", first ? "" : ",",
+                                   i * 4, s->regs[i], r, w);
+            first = false;
+        }
+    }
+    g_string_append(g, "]");
+    return g_string_free(g, false);
 }
 
 static char *gpu_get_scanout(Object *obj, Error **errp)
@@ -246,12 +334,17 @@ static char *gpu_get_log(Object *obj, Error **errp)
     ProsperoGpu *s = PROSPERO_GPU(obj);
     GString *g = g_string_new(NULL);
     uint32_t n = MIN(s->ring_next, GPU_RING);
+    uint32_t distinct = 0;
+
+    for (int i = 0; i < GPU_REG_BYTES / 4; i++) {
+        distinct += test_bit(i, s->seen) || test_bit(i, s->seen_writes);
+    }
 
     g_string_append_printf(g, "{\"reads\":%" PRIu64 ",\"writes\":%" PRIu64
                            ",\"doorbells\":%" PRIu64 ",\"vm_invalidations\":%" PRIu64
                            ",\"distinct_registers\":%u,\"recent\":[",
                            s->reads, s->writes, s->doorbells, s->invalidations,
-                           s->reported);
+                           distinct);
     for (uint32_t i = 0; i < n; i++) {
         GpuAccess *a = &s->ring[(s->ring_next - n + i) % GPU_RING];
         g_string_append_printf(g, "%s[\"%c\",%u,%u,%u]", i ? "," : "",
@@ -261,14 +354,26 @@ static char *gpu_get_log(Object *obj, Error **errp)
     return g_string_free(g, false);
 }
 
+static int gpu_post_load(void *opaque, int version_id)
+{
+    prospero_dcn_restore(((ProsperoGpu *)opaque)->dcn);
+    return 0;
+}
+
 static const VMStateDescription vmstate_gpu = {
     .name = TYPE_PROSPERO_GPU,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 4,
+    .minimum_version_id = 4,
+    .post_load = gpu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, ProsperoGpu),
         VMSTATE_UINT32_ARRAY(regs, ProsperoGpu, GPU_REG_BYTES / 4),
         VMSTATE_INT64_ARRAY(dcn_otg_start, ProsperoGpu, PROSPERO_DCN_N_OTG),
+        VMSTATE_INT64_ARRAY(dcn_flip_due, ProsperoGpu, 4),
+        VMSTATE_UINT64_ARRAY(dcn_flip_addr, ProsperoGpu, 4),
+        VMSTATE_TIMER_PTR_ARRAY(dcn_irq_timers, ProsperoGpu, 4),
+        VMSTATE_STRUCT_POINTER(engine, ProsperoGpu,
+                               vmstate_prospero_gpu_engine, ProsperoGpuEngine),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -277,6 +382,7 @@ static const Property gpu_props[] = {
     DEFINE_PROP_UINT16("device-id", ProsperoGpu, device_id, 0x13fc),
     DEFINE_PROP_UINT8("revision", ProsperoGpu, revision, 0),
     DEFINE_PROP_UINT32("class-code", ProsperoGpu, class_code, 0x038000),
+    DEFINE_PROP_BOOL("synthetic-engines", ProsperoGpu, synthetic_engines, false),
 };
 
 static void gpu_class_init(ObjectClass *klass, const void *data)
@@ -290,10 +396,12 @@ static void gpu_class_init(ObjectClass *klass, const void *data)
     k->class_id = PCI_CLASS_DISPLAY_OTHER;
     device_class_set_legacy_reset(dc, gpu_reset);
     dc->vmsd = &vmstate_gpu;
-    dc->desc = "Prospero GPU register model (no engines)";
+    dc->desc = "Prospero GPU/DCN/IH model (opt-in synthetic SDMA subset)";
     device_class_set_props(dc, gpu_props);
     object_class_property_add_str(klass, "access-log", gpu_get_log, NULL);
     object_class_property_add_str(klass, "scanout", gpu_get_scanout, NULL);
+    object_class_property_add_str(klass, "command-state", gpu_get_engine, NULL);
+    object_class_property_add_str(klass, "register-state", gpu_get_register_state, NULL);
 }
 
 static const TypeInfo gpu_info = {

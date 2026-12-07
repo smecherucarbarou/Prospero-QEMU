@@ -179,11 +179,24 @@ static void emc_hook(void *opaque, int bar, uint64_t offset, uint64_t value,
     emc_update_irq(e);
 }
 
+static void emc_reset(void *opaque)
+{
+    SalinaEmc *e = opaque;
+
+    stw_le_p(e->bar4 + W_SOW, 0);
+    stw_le_p(e->bar4 + W_SOR, 1);
+    stw_le_p(e->bar4 + W_EMW, 0);
+    stw_le_p(e->bar4 + W_EMR, 0);
+    ST_SET(e, 0);
+    stl_le_p(e->bar2 + EMC_STS, 0);
+}
+
 void prospero_salina_emc_attach(PCIDevice *glue)
 {
     the_emc.glue = glue;
     the_emc.bar2 = prospero_regfn_store(glue, 2);
     the_emc.bar4 = prospero_regfn_store(glue, 4);
     prospero_regfn_add_hook(glue, emc_hook, &the_emc);
+    prospero_regfn_add_reset_hook(glue, emc_reset, &the_emc);
     prospero_regfn_preset(glue, 4, W_SOR, 1);   /* EMC up and idle */
 }

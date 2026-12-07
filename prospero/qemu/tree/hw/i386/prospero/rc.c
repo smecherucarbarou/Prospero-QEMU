@@ -43,9 +43,19 @@
 #define PROSPERO_SMN_SLOTS  256
 #define SMN_INDEX           0x60
 #define SMN_DATA            0x64
-#define MP1_MSG             0x03b10a08
-#define MP1_ARG             0x03b10a48
-#define MP1_RESP            0x03b10a68
+#define MP1_MSG             0x03b10a08  /* MP1_C2PMSG_66 (PPSMC) */
+#define MP1_ARG             0x03b10a48  /* MP1_C2PMSG_82 */
+#define MP1_RESP            0x03b10a68  /* MP1_C2PMSG_90 */
+#define MP1_TEST_MSG        0x03b10a20  /* MP1_C2PMSG_72 (TESTSMC) */
+#define MP1_TEST_ARG        0x03b10a88  /* MP1_C2PMSG_98 */
+#define MP1_TEST_RESP       0x03b10a80  /* MP1_C2PMSG_96 */
+#define MP1_CH1_MSG         0x03b10a0c  /* MP1_C2PMSG_67 */
+#define MP1_CH1_RESP        0x03b10a6c  /* MP1_C2PMSG_91 */
+#define MP1_CH2_MSG         0x03b10a10  /* MP1_C2PMSG_68 */
+#define MP1_CH2_ARG         0x03b10a50  /* MP1_C2PMSG_84 */
+#define MP1_CH2_RESP        0x03b10a70  /* MP1_C2PMSG_92 */
+/* Model-private slot (not a hardware register): last requested DF P-state. */
+#define MP1_DF_PSTATE       0xfffffff0
 /*
  * mp3 "TEE" coprocessor C2P command block (SMN 0x5210xxx), used by the
  * 07.00 kernel's mp3 sysinit (80bd4120).  The version/alive handshake
@@ -106,16 +116,39 @@ static void smn_set(ProsperoRc *s, uint32_t addr, uint32_t v)
     }
 }
 
-static void mp1_message(ProsperoRc *s, uint32_t msg)
+static void mp1_message(ProsperoRc *s, uint32_t msg_reg, uint32_t msg)
 {
     if (s->mp1_logged++ < 64) {
-        qemu_log_mask(LOG_UNIMP, "prospero-rc: MP1 message 0x%02x (stub ack)\n",
-                      msg);
+        qemu_log_mask(LOG_UNIMP, "prospero-rc: MP1 message reg=0x%08x msg=0x%02x (stub ack)\n",
+                      msg_reg, msg);
     }
-    if (msg == 0x0f) {                  /* PPSMC_MSG_QueryGfxclk */
-        smn_set(s, MP1_ARG, 2230);
+    if (msg_reg == MP1_MSG) {
+        if (msg == 0x0f) {                  /* PPSMC_MSG_QueryGfxclk */
+            smn_set(s, MP1_ARG, 2230);
+        } else if (msg == 0x12) {           /* request DF (memory) P-state */
+            int i = smn_slot(s, MP1_ARG, true, false, 0);
+
+            smn_set(s, MP1_DF_PSTATE, i < 0 ? 0 : s->val[i]);
+        } else if (msg == 0x13) {
+            /*
+             * mp1_request_df_pstate (808561e0) polls this until it returns
+             * the requested state, and raises a fatal exception if not.
+             */
+            int i = smn_slot(s, MP1_DF_PSTATE, true, false, 0);
+
+            smn_set(s, MP1_ARG, i < 0 ? 0 : s->val[i]);
+        }
+        smn_set(s, MP1_RESP, 1);
+    } else if (msg_reg == MP1_TEST_MSG) {
+        if (msg == 0x38 || msg == 0x39) {   /* TESTSMC QueryFclk/QueryUclk */
+            smn_set(s, MP1_TEST_ARG, 1600);
+        }
+        smn_set(s, MP1_TEST_RESP, 1);
+    } else if (msg_reg == MP1_CH1_MSG) {
+        smn_set(s, MP1_CH1_RESP, 1);
+    } else if (msg_reg == MP1_CH2_MSG) {
+        smn_set(s, MP1_CH2_RESP, 1);
     }
-    smn_set(s, MP1_RESP, 1);
 }
 
 static uint32_t rc_config_read(PCIDevice *d, uint32_t a, int len)
@@ -142,8 +175,9 @@ static void rc_config_write(PCIDevice *d, uint32_t a, uint32_t v, int len)
     }
     if (a == SMN_DATA && len == 4) {
         smn_set(s, s->index, v);
-        if (s->index == MP1_MSG) {
-            mp1_message(s, v);
+        if (s->index == MP1_MSG || s->index == MP1_TEST_MSG ||
+            s->index == MP1_CH1_MSG || s->index == MP1_CH2_MSG) {
+            mp1_message(s, s->index, v);
         } else if (s->index == MP3_CMD) {
             /* acknowledge the mp3 command: set the "done" bit for the poll */
             smn_set(s, MP3_CMD, v | MP3_CMD_DONE);
@@ -175,6 +209,9 @@ static void rc_reset(DeviceState *dev)
     s->used = 0;
     s->dropped = 0;
     smn_set(s, MP1_RESP, 1);            /* SMU idle: previous message done */
+    smn_set(s, MP1_TEST_RESP, 1);       /* TESTSMC idle (MP1_C2PMSG_96) */
+    smn_set(s, MP1_CH1_RESP, 1);        /* channel 1 idle (MP1_C2PMSG_91) */
+    smn_set(s, MP1_CH2_RESP, 1);        /* channel 2 idle (MP1_C2PMSG_92) */
     smn_set(s, MP3_STATUS, MP3_FW_VERSION); /* mp3 fw version 7, ready */
 }
 

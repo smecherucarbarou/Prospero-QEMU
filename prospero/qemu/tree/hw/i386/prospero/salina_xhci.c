@@ -83,4 +83,13 @@ void prospero_salina_xhci_attach(PCIDevice *fn, const char *drive_id)
                      drive_id);
         }
     }
+    /* Optional secondary USB mass-storage drive (e.g. /system_ex as /dev/da2). */
+    BlockBackend *usb1 = blk_by_name("salina-usb1");
+    if (usb1 && (!drive_id || strcmp(drive_id, "salina-usb1") != 0)) {
+        USBDevice *udev = USB_DEVICE(qdev_new("usb-storage"));
+        qdev_prop_set_drive_err(DEVICE(udev), "drive", usb1, &error_fatal);
+        qdev_realize_and_unref(DEVICE(udev), BUS(&sx->xhci.bus),
+                               &error_fatal);
+        qemu_log("prospero-salina-xhci: attached usb-storage 'salina-usb1'\n");
+    }
 }

@@ -37,6 +37,8 @@
 #include "hw/pci/pci_device.h"
 #include "system/block-backend.h"
 #include "hw/i386/prospero.h"
+#include "dma.h"
+#include "titania_ftl.h"
 
 #define MP4_STATUS      0x10500
 #define MP4_POST        0xf6000
@@ -59,9 +61,16 @@
 #define A53IO_ORING_ESIZE   32
 #define A53IO_BLOCK_SIZE    0x10000U    /* 64 KiB (128 x 512-byte sectors) */
 #define A53IO_ERR_GENERIC   0x3f
+#define A53IO_PTR_ACTIVE    (1U << 30)
+#define A53IO_PTR_FAULT     (1U << 31)
+#define A53IO_PTR_INDEX     0x3fffffffU
+#define A53IO_DMA_LIMIT     UINT64_MAX
 
 typedef struct A53IoIRing {
     bool valid;
+    bool initialized;
+    bool fault;
+    bool stopped;
     uint32_t ring_id;
     uint32_t num_words;
     uint64_t ring_iova;
@@ -89,6 +98,13 @@ typedef struct Mp4FwState {
     bool a53io_cfg_lo_valid;
     uint32_t a53io_cfg_lo;
     bool a53io_ready;
+    bool media_attached;
+    /* SceSysCore eventMonitor "scf ebuf" registration (ring-0 opcode 0x70). */
+    bool scf_ebuf_registered;
+    uint64_t scf_ebuf_iova;
+    uint32_t scf_ebuf_count;
+    uint64_t scf_ebuf_filter;
+    uint32_t scf_polls;
     A53IoIRing irings[A53IO_MAX_IRINGS];
     A53IoORing oring;
 } Mp4FwState;
@@ -140,15 +156,17 @@ static bool a53io_post_completion(Mp4FwState *s, uint64_t qw0,
         return false;
     }
 
-    uint64_t ptr_val = 0;
-    if (pci_dma_read(s->dev, o->ptr_iova, &ptr_val, sizeof(ptr_val)) != MEMTX_OK) {
+    uint8_t pointer[4];
+    if (pci_dma_read(s->dev, o->ptr_iova, pointer, sizeof(pointer)) != MEMTX_OK) {
         qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io oring ptr read failed "
                       "at 0x%" PRIx64 "\n", o->ptr_iova);
         return false;
     }
-    uint32_t wp = (uint32_t)(ptr_val & 0x3fffffffULL);
-    if (wp >= o->num_entries) {
-        wp = 0;
+    uint32_t ptr_val = ldl_le_p(pointer);
+    uint32_t wp = o->wp;
+    uint32_t next_wp = (wp + 1 < o->num_entries) ? (wp + 1) : 0;
+    if (next_wp == o->rp) {
+        return false;
     }
 
     uint8_t entry[A53IO_ORING_ESIZE] = { 0 };
@@ -163,9 +181,8 @@ static bool a53io_post_completion(Mp4FwState *s, uint64_t qw0,
         return false;
     }
 
-    uint32_t next_wp = (wp + 1 < o->num_entries) ? (wp + 1) : 0;
-    uint64_t new_ptr = (ptr_val & ~0x3fffffffULL) | (uint64_t)next_wp;
-    if (pci_dma_write(s->dev, o->ptr_iova, &new_ptr, sizeof(new_ptr)) != MEMTX_OK) {
+    stl_le_p(pointer, (ptr_val & ~A53IO_PTR_INDEX) | next_wp);
+    if (pci_dma_write(s->dev, o->ptr_iova, pointer, sizeof(pointer)) != MEMTX_OK) {
         qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io oring ptr write failed "
                       "at 0x%" PRIx64 "\n", o->ptr_iova);
         return false;
@@ -174,6 +191,8 @@ static bool a53io_post_completion(Mp4FwState *s, uint64_t qw0,
     prospero_regfn_msi(s->dev, 1);
     return true;
 }
+
+static bool a53io_publish_rp(Mp4FwState *s, A53IoIRing *r);
 
 static void a53io_post_cmd_completion(Mp4FwState *s, uint32_t ring_id,
                                       uint16_t seq, uint32_t tag,
@@ -186,6 +205,18 @@ static void a53io_post_cmd_completion(Mp4FwState *s, uint32_t ring_id,
               ((uint64_t)seq << 16) |
               ((uint64_t)tag << 32);
     } else {
+        /* 807d6f9f..708f inspects the error ring's DMA stop state before
+         * scheduling recovery. Reporting an error with a running cursor
+         * strands the native deferred credits (807bf4ee -> 807bd023).
+         * Complete this consumed command, stop this queue, then notify. */
+        if (ring_id < A53IO_MAX_IRINGS && s->irings[ring_id].initialized) {
+            A53IoIRing *r = &s->irings[ring_id];
+            r->fault = true;
+            r->stopped = true;
+            if (!a53io_publish_rp(s, r)) {
+                return;
+            }
+        }
         qw0 = 1ULL |
               ((uint64_t)(ring_id & 0x1f) << 3) |
               ((uint64_t)(0x80U | (err_code & 0x7f)) << 8) |
@@ -195,85 +226,182 @@ static void a53io_post_cmd_completion(Mp4FwState *s, uint32_t ring_id,
     a53io_post_completion(s, qw0, opcode & 0x7f, result);
 }
 
+/* 07.00 80b79230 supplies device IOVAs, not host virtual addresses.
+ * IRing +0x20 in the host descriptor points at a controller-owned LE32:
+ *   low bits = consumed word index (807d599a..59a8 masks by num_words-1)
+ *   bit 30 = initialized/quiescent handshake (807be072, 807bcb65)
+ *   bit 31 = stopped on error, cleared by host acknowledgment (807bcd8d).
+ * Host producer indexes arrive through the mailbox; do not read our own DMA
+ * cursor back as host input. The following dword is not ours to overwrite.
+ */
+static bool a53io_publish_rp(Mp4FwState *s, A53IoIRing *r)
+{
+    uint8_t word[4];
+    stl_le_p(word, r->rp | (r->initialized ? A53IO_PTR_ACTIVE : 0) |
+             (r->fault ? A53IO_PTR_FAULT : 0));
+    return pci_dma_write(s->dev, r->ptr_iova, word, sizeof(word)) == MEMTX_OK;
+}
+
+static bool a53io_ring_memory(Mp4FwState *s, uint64_t ring, uint64_t count,
+                              unsigned entry_size, uint64_t pointer, bool output)
+{
+    return !(pointer & 3) && !(ring & 3) &&
+           prospero_dma_ram_ok(s->dev, pointer, 4, true, A53IO_DMA_LIMIT) &&
+           (!count || prospero_dma_ram_ok(s->dev, ring, count * entry_size,
+                                          output, A53IO_DMA_LIMIT));
+}
+
 static void a53io_handle_boot_config(Mp4FwState *s, uint64_t cfg_iova)
 {
-    uint8_t hdr[0x40] = { 0 };
-    if (pci_dma_read(s->dev, cfg_iova, hdr, sizeof(hdr)) != MEMTX_OK) {
-        qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io cfg header DMA-read "
-                      "failed at 0x%" PRIx64 "\n", cfg_iova);
-        return;
+    uint8_t hdr[0x40];
+    A53IoIRing rings[A53IO_MAX_IRINGS] = { 0 };
+    A53IoORing oring = { 0 };
+    uint64_t mailboxes = 0;
+    uint64_t pos = sizeof(hdr);
+    unsigned iring_cnt = 0;
+
+    /* A new config revokes the previous DMA queue ownership immediately. */
+    s->a53io_ready = false;
+    s->media_attached = false;
+    s->scf_ebuf_registered = false;
+    s->scf_ebuf_iova = 0;
+    s->scf_ebuf_count = 0;
+    s->scf_ebuf_filter = 0;
+    s->scf_polls = 0;
+    for (unsigned i = 0; i < A53IO_MAX_IRINGS; i++) {
+        A53IoIRing *r = &s->irings[i];
+        if (r->valid && r->initialized) {
+            r->initialized = false;
+            if (prospero_dma_ram_ok(s->dev, r->ptr_iova, 4, true,
+                                    A53IO_DMA_LIMIT)) {
+                a53io_publish_rp(s, r);
+            }
+        }
+    }
+    memset(s->irings, 0, sizeof(s->irings));
+    memset(&s->oring, 0, sizeof(s->oring));
+    if (!prospero_dma_ram_ok(s->dev, cfg_iova, sizeof(hdr), false,
+                             A53IO_DMA_LIMIT) ||
+        pci_dma_read(s->dev, cfg_iova, hdr, sizeof(hdr)) != MEMTX_OK) {
+        goto invalid;
     }
     uint16_t num_tlvs = lduw_le_p(hdr + 2);
     uint64_t total_size = ldq_le_p(hdr + 8);
-    if (total_size < 0x40 || total_size > 0x10000) {
-        total_size = 0x8c0;
+    if (lduw_le_p(hdr) != 1 || ldl_le_p(hdr + 4) != 0x0abe4001 ||
+        total_size < sizeof(hdr) || total_size > 0x10000 || !num_tlvs ||
+        !prospero_dma_ram_ok(s->dev, cfg_iova, total_size, false,
+                             A53IO_DMA_LIMIT)) {
+        goto invalid;
     }
 
+    for (unsigned t = 0; t < num_tlvs; t++) {
+        uint8_t thdr[16];
+        if (pos > total_size || total_size - pos < sizeof(thdr) ||
+            pci_dma_read(s->dev, cfg_iova + pos, thdr, sizeof(thdr)) != MEMTX_OK) {
+            goto invalid;
+        }
+        uint32_t type = ldl_le_p(thdr);
+        uint32_t size = ldl_le_p(thdr + 4);
+        uint32_t count = ldl_le_p(thdr + 8);
+        if (size < sizeof(thdr) || size > total_size - pos) {
+            goto invalid;
+        }
+        if (type == A53IO_TLV_IRING || type == A53IO_TLV_ORING) {
+            if (count > (size - sizeof(thdr)) / 0x20 ||
+                (type == A53IO_TLV_ORING && (count != 1 || oring.valid))) {
+                goto invalid;
+            }
+            for (unsigned i = 0; i < count; i++) {
+                uint8_t desc[0x20];
+                if (pci_dma_read(s->dev, cfg_iova + pos + 16 + (uint64_t)i * 32,
+                                 desc, sizeof(desc)) != MEMTX_OK) {
+                    goto invalid;
+                }
+                uint32_t rid = ldl_le_p(desc);
+                uint32_t n = ldl_le_p(desc + 4);
+                uint64_t ring = ldq_le_p(desc + 8);
+                uint64_t ptr = ldq_le_p(desc + 16);
+                uint16_t mbx = lduw_le_p(desc + 24);
+                /* A zero-sized native input-ring descriptor is disabled. */
+                if ((n && (n < 2 || n > 65536 || !is_power_of_2(n))) ||
+                    mbx > 0x2d || (mailboxes & (1ULL << mbx)) ||
+                    !a53io_ring_memory(s, ring, n,
+                                      type == A53IO_TLV_IRING ? 4 : 32, ptr,
+                                      type == A53IO_TLV_ORING)) {
+                    goto invalid;
+                }
+                mailboxes |= 1ULL << mbx;
+                if (type == A53IO_TLV_IRING) {
+                    if (rid >= A53IO_MAX_IRINGS || rings[rid].valid) {
+                        goto invalid;
+                    }
+                    rings[rid] = (A53IoIRing) {
+                        .valid = true, .ring_id = rid, .num_words = n,
+                        .ring_iova = ring, .ptr_iova = ptr, .mbx_reg = mbx,
+                    };
+                    iring_cnt++;
+                } else {
+                    if (!n) {
+                        goto invalid;
+                    }
+                    oring = (A53IoORing) {
+                        .valid = true, .num_entries = n, .ring_iova = ring,
+                        .ptr_iova = ptr, .mbx_reg = mbx,
+                    };
+                }
+            }
+        }
+        pos += size;
+    }
+    if (!rings[0].valid || !rings[0].num_words || !oring.valid) {
+        goto invalid;
+    }
+
+    /* All descriptors and complete RAM ranges have been validated first.
+     * Install empty consumer queues and publish their initial DMA cursors.
+     * Only active queues advertise acceptance; disabled rings stay inactive.
+     * Payload RAM belongs to the host producer and is not cleared here. */
+    memcpy(s->irings, rings, sizeof(rings));
+    s->oring = oring;
+    uint8_t zero[4] = { 0 };
+    if (pci_dma_write(s->dev, oring.ptr_iova, zero, sizeof(zero)) != MEMTX_OK) {
+        goto invalid;
+    }
+    for (unsigned i = 0; i < A53IO_MAX_IRINGS; i++) {
+        A53IoIRing *r = &s->irings[i];
+        if (!r->valid) {
+            continue;
+        }
+        r->initialized = r->num_words != 0;
+        if (!a53io_publish_rp(s, r)) {
+            goto invalid;
+        }
+        qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io ring-init id=%u words=%u "
+                      "ring=0x%"PRIx64" ptr=0x%"PRIx64" mbx=%u active=%u\n",
+                      i, r->num_words, r->ring_iova, r->ptr_iova, r->mbx_reg,
+                      r->initialized);
+    }
+    s->a53io_ready = true;
+    qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io boot config @ 0x%"PRIx64
+                  " initialized (tlvs=%u irings=%u oring=%u)\n",
+                  cfg_iova, num_tlvs, iring_cnt, oring.num_entries);
+    /* DMA cursors precede payload, output producer advance, and MSI vec 1. */
+    if (a53io_post_completion(s, 4, 0, 0)) {
+        return;
+    }
+invalid:
+    s->a53io_ready = false;
+    for (unsigned i = 0; i < A53IO_MAX_IRINGS; i++) {
+        A53IoIRing *r = &s->irings[i];
+        if (r->valid && r->initialized) {
+            r->initialized = false;
+            a53io_publish_rp(s, r);
+        }
+    }
     memset(s->irings, 0, sizeof(s->irings));
     memset(&s->oring, 0, sizeof(s->oring));
-
-    uint64_t pos = 0x40;
-    unsigned iring_cnt = 0;
-    for (unsigned t = 0; t < num_tlvs && pos + 16 <= total_size; t++) {
-        uint8_t thdr[16] = { 0 };
-        if (pci_dma_read(s->dev, cfg_iova + pos, thdr, sizeof(thdr)) != MEMTX_OK) {
-            break;
-        }
-        uint32_t tlv_type = ldl_le_p(thdr + 0);
-        uint32_t tlv_size = ldl_le_p(thdr + 4);
-        uint32_t tlv_count = ldl_le_p(thdr + 8);
-        if (tlv_size < 16 || pos + tlv_size > total_size) {
-            break;
-        }
-        if (tlv_type == A53IO_TLV_IRING) {
-            for (unsigned i = 0; i < tlv_count && 16 + (i + 1) * 0x20 <= tlv_size; i++) {
-                uint8_t desc[0x20] = { 0 };
-                if (pci_dma_read(s->dev, cfg_iova + pos + 16 + (uint64_t)i * 0x20,
-                                 desc, sizeof(desc)) != MEMTX_OK) {
-                    break;
-                }
-                uint32_t rid = ldl_le_p(desc + 0);
-                if (rid >= A53IO_MAX_IRINGS) {
-                    continue;
-                }
-                A53IoIRing *r = &s->irings[rid];
-                r->valid = true;
-                r->ring_id = rid;
-                r->num_words = ldl_le_p(desc + 4);
-                r->ring_iova = ldq_le_p(desc + 8);
-                r->ptr_iova = ldq_le_p(desc + 16);
-                r->mbx_reg = lduw_le_p(desc + 24);
-                r->rp = 0;
-                r->wp = 0;
-                r->seq = 0;
-                iring_cnt++;
-            }
-        } else if (tlv_type == A53IO_TLV_ORING && tlv_size >= 16 + 0x20) {
-            uint8_t desc[0x20] = { 0 };
-            if (pci_dma_read(s->dev, cfg_iova + pos + 16, desc, sizeof(desc)) == MEMTX_OK) {
-                s->oring.valid = true;
-                s->oring.num_entries = ldl_le_p(desc + 4);
-                s->oring.ring_iova = ldq_le_p(desc + 8);
-                s->oring.ptr_iova = ldq_le_p(desc + 16);
-                s->oring.mbx_reg = lduw_le_p(desc + 24);
-                s->oring.wp = 0;
-                s->oring.rp = 0;
-            }
-        }
-        pos += tlv_size;
-    }
-
-    s->a53io_ready = s->oring.valid;
-    qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io boot config @ 0x%" PRIx64
-                  " parsed (tlvs=%u irings=%u oring=%s entries=%u mbx=0x%x)\n",
-                  cfg_iova, num_tlvs, iring_cnt,
-                  s->oring.valid ? "ok" : "none",
-                  s->oring.num_entries, s->oring.mbx_reg);
-
-    if (s->oring.valid) {
-        /* Boot-complete event: type=4 (bits 2:0), subtype=0 (byte 1) -> 0x4 */
-        a53io_post_completion(s, 0x00000004ULL, 0, 0);
-    }
+    qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io boot config rejected @ 0x%"
+                  PRIx64"; no boot completion\n", cfg_iova);
 }
 
 static void a53io_exec_block_io(Mp4FwState *s, A53IoIRing *r, uint16_t seq,
@@ -345,19 +473,210 @@ static void a53io_exec_block_io(Mp4FwState *s, A53IoIRing *r, uint16_t seq,
                               A53IO_BLOCK_SIZE, 0);
 }
 
+static void a53io_geometry(Mp4FwState *s, A53IoIRing *r, uint16_t seq,
+                           const uint32_t *cmd, unsigned nwords)
+{
+    uint32_t geometry;
+    uint64_t capacity[3];
+    uint8_t result[16];
+    /* Builder 807d23a7..23ca: high IOVA bits in header[31:16], low
+     * IOVA in w1; w2 is the requesting PID, not a transfer length. */
+    uint64_t iova = ((uint64_t)(cmd[0] & 0xffff0000U) << 16) | (cmd[1] & ~7U);
+    if (nwords != 3 || !s->media_attached ||
+        prospero_titania_ftl_geometry(&geometry, capacity) ||
+        !prospero_dma_ram_ok(s->dev, iova, sizeof(result), false, A53IO_DMA_LIMIT) ||
+        !prospero_dma_ram_ok(s->dev, iova, sizeof(result), true, A53IO_DMA_LIMIT) ||
+        pci_dma_read(s->dev, iova, result, sizeof(result)) != MEMTX_OK) {
+        goto failed;
+    }
+    /* Native reference producer 8061a197..a1db, a4f5..a56d. Only the
+     * defined fields are changed; preserve the caller's reserved bits. */
+    unsigned unit = (geometry >> 16) & 0xff;
+    unsigned lanes = geometry >> 24;
+    uint64_t slc_sb = (uint64_t)(geometry & 0xffff) * lanes * 16384;
+    uint64_t blocks = capacity[0] >> 16;
+    if (!unit || !slc_sb || blocks > 0x0fffffff ||
+        capacity[2] % slc_sb || capacity[0] % (3 * slc_sb) ||
+        capacity[2] / slc_sb > 0xffff || capacity[0] / (3 * slc_sb) > 0xffff) {
+        goto failed;
+    }
+    unsigned kind = unit == 1 ? 0 : unit == 2 ? 1 : unit == 4 ? 2 : 3;
+    uint64_t q0 = (ldq_le_p(result) & 0xf0000000ULL) | blocks |
+                 (capacity[0] / (3 * slc_sb) << 32) |
+                 (capacity[2] / slc_sb << 48);
+    uint64_t q1 = (ldq_le_p(result + 8) & ~0xffffffULL) |
+                 (((geometry & 0xffff) * unit / 4) & 0xffff) |
+                 ((uint64_t)((lanes / unit) & 0x3f) << 16) |
+                 ((uint64_t)kind << 22);
+    stq_le_p(result, q0);
+    stq_le_p(result + 8, q1);
+    if (pci_dma_write(s->dev, iova, result, sizeof(result)) != MEMTX_OK) {
+        goto failed;
+    }
+    qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io geometry iova=0x%"PRIx64
+                  " q0=%016"PRIx64" q1=%016"PRIx64"\n", iova, q0, q1);
+    a53io_post_cmd_completion(s, r->ring_id, seq, 0, 0x60, 0, 0);
+    return;
+failed:
+    a53io_post_cmd_completion(s, r->ring_id, seq, 0, 0x60, 0, A53IO_ERR_GENERIC);
+}
+
+/* Original 7.00 named builders: 807ce300/create, e530/delete,
+ * e950/activate, ebb0/deactivate; 807d2170/query. Ring 1 carries LP
+ * mutations and ring 3 queries. Activation and deactivation share 23/33;
+ * bit 28 distinguishes them. Opcode 21/31 is expand, not activate.
+ * Complete only after actual metadata/data work; query DMA precedes CQ/MSI. */
+static void a53io_exec_lp(Mp4FwState *s, A53IoIRing *r, uint16_t seq,
+                          const uint32_t *cmd, unsigned nwords)
+{
+    uint8_t opcode = cmd[0] & 0x7f;
+    bool query = opcode == 0x1e || opcode == 0x1f;
+    unsigned ns = query ? (opcode == 0x1e ? 2 : 3) :
+                         (opcode < 0x30 ? 2 : 3);
+    unsigned id = (cmd[0] >> 12) & (ns == 2 ? 0x3fff : 0x1ff);
+    unsigned blocks = 0;
+    TitaniaLpOp op = TITANIA_LP_QUERY;
+    uint32_t tag = nwords > 1 ? cmd[nwords - 1] : 0;
+    uint64_t descriptor = 0;
+    int status = -EINVAL;
+    if (!s->media_attached) {
+        goto done;
+    }
+    if (query) {
+        if (nwords != 4 || (cmd[2] & 0xffff0000)) {
+            goto done;
+        }
+        uint64_t iova = cmd[1] | ((uint64_t)cmd[2] << 32);
+        if (!prospero_dma_ram_ok(s->dev, iova, 4096, true, A53IO_DMA_LIMIT)) {
+            goto done;
+        }
+        status = prospero_titania_ftl_lp(ns, id, op, 0, &descriptor);
+        if (!status) {
+            uint8_t response[4096] = { 0 };
+            stq_le_p(response, descriptor);
+            if (pci_dma_write(s->dev, iova, response, sizeof(response)) != MEMTX_OK) {
+                status = -EIO;
+            }
+        }
+    } else {
+        switch (opcode & 0xf) {
+        case 0: op = TITANIA_LP_CREATE; break;
+        case 2: op = TITANIA_LP_DELETE; break;
+        case 3:
+            op = cmd[0] & (1U << 28) ? TITANIA_LP_ACTIVATE : TITANIA_LP_DEACTIVATE;
+            break;
+        default: goto done;
+        }
+        bool sized = op == TITANIA_LP_CREATE;
+        if (nwords != (sized && ns == 2 ? 3 : 2)) {
+            goto done;
+        }
+        if (sized) {
+            unsigned mask = ns == 2 ? 0xffff : 0x1ff;
+            unsigned value = ns == 2 ? cmd[1] : (cmd[0] >> 21);
+            if (value & ~mask) {
+                goto done;
+            }
+            blocks = (value & mask) + 1;
+        } else if (op == TITANIA_LP_ACTIVATE || op == TITANIA_LP_DEACTIVATE) {
+            /* Mode 0. Activation also carries a synchronous/async hint at
+             * bit 27; synchronous durability satisfies either request.
+             * NS2 adds bit 30 for activation and bit 31 for deactivation. */
+            uint32_t mask = op == TITANIA_LP_ACTIVATE ? 0xf0000000 : 0xf8000000;
+            uint32_t flags = op == TITANIA_LP_ACTIVATE ? 0x10000000 : 0;
+            if (ns == 2) {
+                flags |= op == TITANIA_LP_ACTIVATE ? 0x40000000 : 0x80000000;
+            }
+            if ((cmd[0] & mask) != flags) {
+                goto done;
+            }
+        }
+        status = prospero_titania_ftl_lp(ns, id, op, blocks, &descriptor);
+    }
+done:
+    qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io lp opc=%02x ns=%u id=%u "
+                  "blocks=%u descriptor=%016"PRIx64" status=%d\n",
+                  opcode, ns, id, blocks, descriptor, status);
+    /* Native converter 816f87fc: 30->EINVAL, 3a->ENOENT, 3b->EEXIST.
+     * Other failures retain the established generic-I/O recovery path;
+     * do not invent the additional firmware context needed by code 7a. */
+    uint8_t error = status ? A53IO_ERR_GENERIC : 0;
+    if (status == -EINVAL) error = 0x30;
+    if (status == -ENOENT) error = 0x3a;
+    if (status == -EEXIST) error = 0x3b;
+    a53io_post_cmd_completion(s, r->ring_id, seq, tag, opcode, 0,
+                              error);
+}
+
+/*
+ * SceSysCore eventMonitorInit "scf ebuf" interface (ring-0 opcode 0x70).
+ * Three sub-commands, distinguished by
+ * word0[15:12] (the kernel sub-code 0x43/0x44 the dispatcher encodes there):
+ *     3 = buffer-register : event-buffer IOVA (w1 | w3<<32), count w4  (seq 1)
+ *     4 = filter-set      : event filter mask (w1 | w2<<32)            (seq 6)
+ *   else (0xe) = event-poll : request pending events (token in w2)     (repeats)
+ *
+ * The kernel registration path (807c2070 -> submit 8087ba30 -> wait 8087e520
+ * with a NULL result pointer) reads only the 16-bit completion status and
+ * requires it to be 0; no data is DMA'd back. Every other opcode-0x70 completion
+ * the model emitted so far was the generic error (0x3f -> guest 0x5), and the
+ * guest correlated those to the right requests ("set_scf_ebuf_buffer/filter:
+ * failed: 0x5"). Keeping the same seq/tag and only clearing the error therefore
+ * yields a completion the guest reads as success.
+ *
+ * The emulated platform generates no real storage hotplug/error events, so the
+ * honest reply to a poll is "no event pending" (result 0). This accepts a
+ * registration the device genuinely honours and reports the true empty-event
+ * state. No event, link, device identity or credential is fabricated, and the
+ * recorded buffer is never written (there is nothing real to deposit).
+ */
+static void a53io_scf_event(Mp4FwState *s, A53IoIRing *r, uint16_t seq,
+                            const uint32_t *cmd, unsigned nwords)
+{
+    unsigned sub = (cmd[0] >> 12) & 0xf;
+    uint32_t tag = nwords >= 4 ? cmd[3] : 0;
+
+    if (sub == 3 && nwords >= 5) {              /* buffer-register */
+        s->scf_ebuf_iova = (uint64_t)cmd[1] | ((uint64_t)cmd[3] << 32);
+        s->scf_ebuf_count = cmd[4];
+        s->scf_ebuf_registered = true;
+        qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io scf ebuf buffer "
+                      "iova=0x%" PRIx64 " count=%u -> ok\n",
+                      s->scf_ebuf_iova, s->scf_ebuf_count);
+    } else if (sub == 4 && nwords >= 3) {       /* filter-set */
+        s->scf_ebuf_filter = (uint64_t)cmd[1] | ((uint64_t)cmd[2] << 32);
+        qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io scf ebuf filter "
+                      "mask=0x%" PRIx64 " -> ok\n", s->scf_ebuf_filter);
+    } else if (sub == 0xe || s->scf_ebuf_registered) { /* event-poll */
+        if (s->scf_polls < 4) {
+            qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io scf ebuf poll sub=%u "
+                          "w0=0x%08x token=0x%x -> no event\n", sub, cmd[0],
+                          nwords >= 3 ? cmd[2] : 0);
+        }
+        s->scf_polls++;
+    } else {
+        qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io scf ebuf unknown sub=%u "
+                      "w0=0x%08x -> err\n", sub, cmd[0]);
+        a53io_post_cmd_completion(s, r->ring_id, seq, tag, 0x70, 0,
+                                  A53IO_ERR_GENERIC);
+        return;
+    }
+    /* Success, empty result: registration checks only status 0; a poll with no
+     * pending event returns result 0. Success (unlike the error path) does not
+     * stop the ring, so real storage traffic on ring 0 is unaffected. */
+    a53io_post_cmd_completion(s, r->ring_id, seq, tag, 0x70, 0, 0);
+}
+
 static void a53io_drain_iring(Mp4FwState *s, A53IoIRing *r)
 {
     if (!r->valid || r->num_words == 0) {
         return;
     }
 
-    uint16_t rp = r->rp;
-    if (r->ptr_iova) {
-        uint16_t mem_rp = 0;
-        if (pci_dma_read(s->dev, r->ptr_iova, &mem_rp, sizeof(mem_rp)) == MEMTX_OK) {
-            rp = mem_rp;
-        }
+    if (!r->initialized || r->stopped || r->wp >= r->num_words) {
+        return;
     }
+    uint16_t rp = r->rp;
 
     unsigned budget = r->num_words;
     while (rp != r->wp && budget-- > 0) {
@@ -388,18 +707,45 @@ static void a53io_drain_iring(Mp4FwState *s, A53IoIRing *r)
 
         rp = cur;
         r->rp = rp;
-        if (r->ptr_iova) {
-            uint16_t rp_le = cpu_to_le16(rp);
-            pci_dma_write(s->dev, r->ptr_iova, &rp_le, sizeof(rp_le));
+        if (!a53io_publish_rp(s, r)) {
+            r->initialized = false;
+            return;
         }
 
         uint16_t seq = (uint16_t)r->seq;
         r->seq += total_words;
+        qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io consume ring=%u seq=%u "
+                      "rp=%u wp=%u words=%u cmd=%08x %08x %08x %08x "
+                      "%08x %08x %08x %08x\n", r->ring_id, seq, r->rp,
+                      r->wp, total_words, cmd[0], cmd[1], cmd[2], cmd[3],
+                      cmd[4], cmd[5], cmd[6], cmd[7]);
 
         if (r->ring_id == 0 && (opcode == 0x51 || opcode == 0x52)) {
+            uint32_t geometry;
+            uint64_t capacity[3];
+            int media = prospero_titania_ftl_geometry(&geometry, capacity);
+            bool writable;
+            BlockBackend *legacy = media == -ENODEV ? a53io_get_blk(s, &writable) : NULL;
+            bool available = !media || (legacy && blk_getlength(legacy) > 0);
+            if (opcode == 0x51 && !available) {
+                qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io attach medium "
+                              "unavailable status=%d\n", media);
+                a53io_post_cmd_completion(s, 0, seq, 0, opcode, 0, A53IO_ERR_GENERIC);
+                return;
+            }
+            s->media_attached = opcode == 0x51;
             qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io admin opc=0x%02x "
                           "ring=0 completed\n", opcode);
             a53io_post_cmd_completion(s, 0, seq, 0, opcode, 0, 0);
+        } else if (r->ring_id == 0 && opcode == 0x60) {
+            a53io_geometry(s, r, seq, cmd, total_words);
+        } else if (r->ring_id == 0 && opcode == 0x70) {
+            a53io_scf_event(s, r, seq, cmd, total_words);
+        } else if ((r->ring_id == 1 &&
+                    ((opcode >= 0x20 && opcode <= 0x23) ||
+                     (opcode >= 0x30 && opcode <= 0x33))) ||
+                   (r->ring_id == 3 && (opcode == 0x1e || opcode == 0x1f))) {
+            a53io_exec_lp(s, r, seq, cmd, total_words);
         } else if (r->ring_id >= 2 && r->ring_id <= 7 && opcode == 0x10) {
             a53io_exec_block_io(s, r, seq, cmd, total_words, false);
         } else if (r->ring_id >= 2 && r->ring_id <= 7 && opcode == 0x50) {
@@ -410,6 +756,9 @@ static void a53io_drain_iring(Mp4FwState *s, A53IoIRing *r)
             a53io_post_cmd_completion(s, r->ring_id, seq,
                                       total_words >= 4 ? cmd[3] : 0,
                                       opcode, 0, A53IO_ERR_GENERIC);
+        }
+        if (r->stopped) {
+            return;
         }
     }
 }
@@ -485,8 +834,43 @@ static void mp4_hook(void *opaque, int bar, uint64_t offset, uint64_t value,
             }
             for (unsigned i = 0; i < A53IO_MAX_IRINGS; i++) {
                 if (s->irings[i].valid && s->irings[i].mbx_reg == reg) {
-                    s->irings[i].wp = (uint16_t)(value & 0xffffU);
-                    a53io_drain_iring(s, &s->irings[i]);
+                    A53IoIRing *r = &s->irings[i];
+                    unsigned control = ((uint32_t)value >> 30);
+                    uint16_t wp = value & 0xffffU;
+                    if (!r->initialized || wp >= r->num_words) {
+                        return;
+                    }
+                    /* Original recovery 807bcc88 advances past discarded
+                     * queued words with control=3; 807bce24 acknowledges
+                     * the fault with control=0; 807bcfd7 resumes with 1.
+                     * These are cursor/ownership operations, not successful
+                     * completions for the discarded commands. */
+                    if (r->fault && control == 3) {
+                        r->rp = wp;
+                        /* Recovery copies pending commands to the discarded
+                         * producer position and reassigns their RIDs to that
+                         * ring index (807bcf66..99); 807bcfbd..fc5 likewise
+                         * rebases the host sequence. Reset our sequence too.
+                         * Keeping its previous epoch loses native completions. */
+                        r->seq = wp;
+                        a53io_publish_rp(s, r);
+                    } else if (r->fault && control == 0) {
+                        r->fault = false;
+                        a53io_publish_rp(s, r);
+                    } else if (control == 2) {
+                        r->stopped = true;
+                        a53io_publish_rp(s, r);
+                    } else if (!r->fault) {
+                        if (control == 1) {
+                            r->stopped = false;
+                        }
+                        r->wp = wp;
+                        a53io_drain_iring(s, r);
+                        return;
+                    }
+                    qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53io ring-control "
+                                  "id=%u control=%u rp=%u wp=%u fault=%u stopped=%u\n",
+                                  i, control, r->rp, wp, r->fault, r->stopped);
                     return;
                 }
             }
@@ -516,10 +900,33 @@ static void mp4_hook(void *opaque, int bar, uint64_t offset, uint64_t value,
     }
 }
 
+static void mp4_fw_reset(void *opaque)
+{
+    Mp4FwState *s = opaque;
+
+    /* A machine/device reset revokes the old guest DMA configuration.
+     * Keep the backing medium and its permissions; reset never erases it.
+     * Other register-store devices retain their existing reset behavior. */
+    s->a53io_cfg_lo_valid = false;
+    s->a53io_cfg_lo = 0;
+    s->a53io_ready = false;
+    s->media_attached = false;
+    memset(s->irings, 0, sizeof(s->irings));
+    memset(&s->oring, 0, sizeof(s->oring));
+    for (unsigned mbx = 0; mbx <= 0x2f; mbx++) {
+        prospero_regfn_preset(s->dev, 2, MP4_MBX_BASE +
+                             mbx * MP4_MBX_STRIDE, 0);
+    }
+    prospero_regfn_preset(s->dev, 2, MP4_POST, 0);
+    prospero_regfn_preset(s->dev, 2, MP4_PARAM_IOVA, 0);
+    prospero_regfn_preset(s->dev, 2, MP4_STATUS, MP4_SIG_BOOT);
+}
+
 void prospero_mp4_fw_attach(PCIDevice *mp4)
 {
     Mp4FwState *s = g_new0(Mp4FwState, 1);
     s->dev = mp4;
-    prospero_regfn_preset(mp4, 2, MP4_STATUS, MP4_SIG_BOOT);
+    mp4_fw_reset(s);
     prospero_regfn_add_hook(mp4, mp4_hook, s);
+    prospero_regfn_add_reset_hook(mp4, mp4_fw_reset, s);
 }

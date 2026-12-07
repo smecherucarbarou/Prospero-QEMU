@@ -49,8 +49,11 @@ flowchart TB
             PCI["Root Complex & Fabric\n(rc.c, ecam.c, fabric.c, regfn.c)"]
             PSP["PSP & SBL Front End\n(psp.c, psp_pci.c, sbl_hle.c)"]
             Titania["Titania UART & Glue\n(titania*.c)"]
-            Salina["Salina AHCI / EMC / SFlash / xHCI\n(salina_*.c)"]
-            MP4["MP4 & GPU / DCN Stubs\n(mp4*.c, gpu.c, dcn.c)"]
+            Salina["Salina AHCI / EMC / SFlash / xHCI / GbE\n(salina_*.c)"]
+            GPU["GPU command processor, shaders, Vulkan\n(gpu*.c, rdna_*.c)"]
+            DCN["Display & interrupt ring\n(dcn.c, gpu_engine.c)"]
+            Storage["Titania NVMe, FTL, NAND\n(titania_ftl.c, openfw_nand.c)"]
+            MP4["MP4 coprocessor interface\n(mp4*.c)"]
         end
     end
 
@@ -63,6 +66,8 @@ flowchart TB
     VulkanLab -.->|"Host Vulkan Headers"| Host
 ```
 
+Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ---
 
 ## Hardware Emulation Status
@@ -73,75 +78,46 @@ flowchart TB
 | **CPU & x86-64 TCG** | `prospero/qemu/patches/0007`–`0014`, `qemu-overlay/patches/` | **Functional (Experimental)** | Family 17h P-state/IBS/SoC timestamp MSRs, fixed TSC/APIC timer, AMD legacy LBR |
 | **Hypervisor & IOMMU** | `hv.c`, `hv_iommu.c` | **Partial / Experimental** | `VMMCALL` dispatch (`0x01`–`0x08` class probes), IOMMU attach/page-table handling; unsupported calls stop cleanly |
 | **PCIe Root Complex & Fabric** | `rc.c`, `ecam.c`, `fabric.c`, `regfn.c` | **Partial** | ECAM config space, SoC/GPU bus separation, register-file presets & counters |
-| **PSP & SBL Front End** | `psp.c`, `psp_pci.c`, `sbl_hle.c` | **Minimal / Non-Crypto** | Answers non-cryptographic SysMail (scanout region, MP1 error toggle, MP4 TLB load); fails all other SBL/AuthMgr requests cleanly |
+| **PSP & SBL Front End** | `psp.c`, `psp_pci.c`, `sbl_hle.c` | **Minimal / Non-Crypto** | Queued replies, module spawn/exit tokens, scanout and TLB configuration, keyless SHA, clock query. No authentication service; other requests fail |
 | **Titania Southbridge** | `titania.c`, `titania_glue.c`, `titania_pcie.c`, `ps5-titania-uart.c` | **Partial** | MMIO UART TX/RX console output and PCIe glue; verified via qtest |
 | **Salina Peripherals** | `salina_ahci.c`, `salina_emc.c`, `salina_sflash.c`, `salina_xhci.c`, `0016-xhci-split-control-td.patch` | **Partial** | AHCI, EMC, SFlash, and xHCI split control TD support; NVMe queue migration (`0015`) |
-| **MP4** | `mp4.c`, `mp4_fw.c`, `ps5-mp4-assist.c` | **Stub / Partial** | A53 I/O mailbox and register interface; verified via `test_mp4_a53io.py` |
-| **GPU & Display (DCN)** | `gpu.c`, `dcn.c`, `gpu/` | **Stub / Host Lab** | PCIe device & DCN stubs only; `gpu/` tests host Vulkan transfers with synthetic buffers |
+| **MP4** | `mp4.c`, `mp4_fw.c` | **Partial** | A53 I/O mailbox command subset |
+| **GPU command processor & shaders** | `gpu_cp.c`, `gpu_shader.c`, `rdna_ir.c`, `gpu_tess.c`, `gpu_surface.c`, `gpu_sdma.c` | **Experimental, unvalidated** | PM4 and SDMA subsets, software RDNA interpreter and rasterizer |
+| **Vulkan backend** | `rdna_spirv.c`, `gpu_vulkan.c`, `gpu_vk_draw.c` | **Experimental, unvalidated** | Translates a shader subset to SPIR-V; falls back to the interpreter |
+| **Display & interrupt ring** | `dcn.c`, `gpu_engine.c` | **Partial** | Scanout, HUBP latching, vertical interrupts and IH vectors. No completed native flip |
+| **Storage** | `titania_pcie.c`, `titania_ftl.c`, `openfw_nand.c` | **Partial** | NVMe vendor commands, virtual FTL, open NAND interface |
+| **Guest programs** | `prospero/native/` | **Experimental** | Authored PID 1, AV control and GPU command-builder replacements |
 | **Observability Plugin** | `contrib/plugins/prospero-mon.c` | **Functional** | Bounded instruction counter, milestone address hit log, and exception summary |
 
 ---
 
-## Native Execution Milestones
+## Milestones
 
-It is important to distinguish **publicly reproducible capabilities** from **historical research observations** that depend on locally supplied, authorized system artifacts not distributed in this repository:
+| Scope | Milestone |
+| :--- | :--- |
+| **Reproducible from this repository** | Emulator and plugin build; device qtests and authored-guest tests; synthetic CPU, ELF, paging and boot-contract tests |
+| **Private environment only** (needs a local 07.00 kernel and a secure-processor compatibility layer that is not published) | Kernel reaches userland processes; authored AV provider's display mode-set calls succeed; a diagnostic flip is submitted but never completes and the captured frame is black |
+| **Not achieved** | VSH / shell UI, completed native flip, graphical PS5 output, audio, game execution |
 
-| Scope | Capability / Milestone | Reproducible from Public Repo? |
-| :--- | :--- | :--- |
-| **Publicly Reproducible** | Clean-room QEMU `v11.0.0` patch application, `prospero` machine build, and `prospero-mon` plugin build | Yes |
-| **Publicly Reproducible** | Synthetic Multiboot/x86-64 guest execution (`guest/`, `prospero/tests/guest/hvtest.S`), Titania UART, MP4 A53 I/O, xHCI split control TD, and IRQ timer `qtest` suites | Yes (requires built `PROSPERO_QEMU`) |
-| **Publicly Reproducible** | `tests/` synthetic CPU semantics, ELF/paging/boot-contract, and GPU/Vulkan unit suites | Yes (`python scripts/run-tests.py`) |
-| **Local Authorized Artifacts Only** | Native Prospero OS kernel boot progression through `pmap_bootstrap`, `native-cr3-switch`, `sysinit`, `gc-pci-attach`, and `mp3-sysinit` (`prospero/boot/milestones-0700.txt`) | Requires user-supplied kernel image (`--kernel` / `PROSPERO_KERNEL`) |
-| **Not Achieved** | VSH / Shell UI, graphical PS5 OS boot, audio, full RDNA2 GPU command-processor emulation, commercial game execution | No |
+Full list: [docs/STATUS.md](docs/STATUS.md).
 
 ---
 
 ## Build and Installation
 
-### Prerequisites
-
-**Essential (Prospero-QEMU & Synthetic Tests):**
-- **QEMU v11.0.0** source (`98b060da3a4f92b2a994ead5b16a87e783baf77c`, pinned in `tools.lock.json`)
-- **Python 3.10+**
-- **Linux:** `gcc` or `clang`, `meson`, `ninja`, `patch`, `pkg-config`, GLib & pixman dev packages, `nasm` (for guest assembly probes)
-- **Windows (MSYS2 UCRT64):** `mingw-w64-ucrt-x86_64-gcc`, `mingw-w64-ucrt-x86_64-meson`, `mingw-w64-ucrt-x86_64-ninja`, `mingw-w64-ucrt-x86_64-glib2`, `mingw-w64-ucrt-x86_64-pixman`, `mingw-w64-ucrt-x86_64-nasm`, `patch` (set `MSYS2_ROOT` if not `C:/msys64`)
-
-**Optional:**
-- **Khronos `Vulkan-Headers` `v1.4.357`:** Required only to compile the host Vulkan probe tests under `gpu/`
-- **Python `capstone` (`pip install capstone`):** Required for x86 instruction-decoding unit tests in `tests/`
-
-### 1. Fetch Pinned Build Dependencies
-
-On Windows (PowerShell):
-
-```powershell
-.\scripts\bootstrap.ps1
-```
-
-On Linux (or if you already have an upstream QEMU clone):
+Needs Git, Python 3.10+, a C toolchain with Ninja, GLib and pixman, and Vulkan headers. Windows builds use MSYS2 UCRT64. Full prerequisites: [docs/BUILDING.md](docs/BUILDING.md).
 
 ```bash
 git clone --depth 1 --branch v11.0.0 https://github.com/qemu/qemu.git third_party/qemu
-```
-
-### 2. Build `qemu-system-x86_64` and `prospero-mon`
-
-From Linux or an **MSYS2 UCRT64** shell on Windows:
-
-```bash
 bash scripts/build-prospero-qemu.sh
 ```
 
-Build outputs are written to `build/prospero-qemu/out/` (`qemu-system-x86_64` and `contrib/plugins/prospero-mon.*`).
+Outputs are `build/prospero-qemu/out/qemu-system-x86_64` and `contrib/plugins/prospero-mon.*` next to it.
 
-### 3. Launch with a Locally Supplied Kernel (Optional)
-
-Prospero-QEMU does **not** include any kernel or firmware images. With your own lawfully obtained plaintext kernel:
+To launch with your own lawfully obtained plaintext kernel (none is distributed):
 
 ```bash
-python -m prospero.run \
-  --qemu build/prospero-qemu/out/qemu-system-x86_64 \
-  --kernel /path/to/kernel.elf
+python -m prospero.run --qemu build/prospero-qemu/out/qemu-system-x86_64 --kernel /path/to/kernel.elf
 ```
 
 ---
@@ -158,30 +134,30 @@ python scripts/run-tests.py
 PROSPERO_QEMU=build/prospero-qemu/out/qemu-system-x86_64 python scripts/run-tests.py --suite prospero -v
 ```
 
-### Verified Results (Public Clean Checkout, Python 3.12 + `capstone 5.0.7`)
+### Verified Results (Windows 11, MSYS2 UCRT64 build, Python 3.12 + `capstone 5.0.7`)
 
 | Suite | Total Run | Passed | Skipped (No QEMU / Other) | Skipped (Needs Local Artifacts) | Failed |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | `tests` | 623 | **490** | 22 | 111 | **0** |
-| `prospero/tests` | 22 | **0** | 22 *(awaiting `PROSPERO_QEMU`)* | 0 | **0** |
+| `prospero/tests` with the built emulator | 161 | **158** | 3 *(need a local kernel)* | 0 | **0** |
 
 ---
 
 ## Roadmap
 
-1. **System Services & Userland Bring-up:** Expand clean-room OS/runtime service modeling needed beyond `mp3-sysinit` toward userland process initialization.
-2. **Graphics & Display (DCN / RDNA2):** Move from `gpu.c`/`dcn.c` stubs and the host Vulkan bridge (`gpu/`) to functional display scanout and command submission handling.
-3. **VSH & System UI:** Achieve enough kernel, IPC, and display integration to reach system shell (`VSH`) bring-up.
-4. **Plaintext ELF Compatibility:** Support execution of authorized homebrew and plaintext ELF workloads on top of emulated system services.
+1. **Display:** complete a native flip, from the vertical interrupt through the guest's flip queue to a latched surface.
+2. **Graphics:** validate the command processor and shader translation against real workloads; register the GPU unit tests; batch Vulkan submissions.
+3. **System bring-up:** model more of the services userland needs.
+4. **Portability:** verify Linux builds of the current sources.
 
 ---
 
 ## Current Limitations & Unsupported Features
 
-- **No VSH, no graphical PS5 boot, and no commercial game support.**
-- **No PSP secure-processor firmware emulation:** Cryptographic operations, key derivation, and encrypted SELF/PUP decryption are not implemented and will not be added.
-- **Incomplete GPU/Audio/Network:** Display (`dcn.c`), GPU (`gpu.c`), and peripheral models outside early boot are stubs or partial implementations.
-- **Artifact-dependent historical tests:** 111 tests in `tests/` validate historical capture/evidence contracts and automatically skip when local `evidence/`, `research/`, or `third_party/qemu` directories are absent.
+- **No VSH, no completed native flip, no graphical PS5 output and no game support.**
+- **No secure processor:** no PSP firmware, authentication, decryption or keys. Unmodified guest software that depends on them does not run.
+- **GPU work is unvalidated** against native workloads and hardware, and unoptimized.
+- **Artifact-dependent tests** in `tests/` skip when local `evidence/`, `research/` or `third_party/qemu` directories are absent.
 
 ---
 
@@ -191,16 +167,17 @@ PROSPERO_QEMU=build/prospero-qemu/out/qemu-system-x86_64 python scripts/run-test
 Prospero-QEMU/
 ├── .github/                  # CI workflow, issue forms, PR template, branding
 ├── configs/                  # Lab profiles (mpbs-lab, pmap-lab, boot, synthetic)
-├── docs/                     # Architecture notes & historical research reports
+├── docs/                     # Architecture, build, status & historical research reports
 ├── gpu/                      # Standalone host Vulkan probe & command-queue tests (MIT)
 ├── guest/                    # Independently authored x86-64/C synthetic probes (MIT)
 ├── LICENSES/                 # Full GPL-2.0-or-later license text
 ├── prospero/
 │   ├── boot/                 # Multiboot handoff builder (handoff.py, loader.S)
+│   ├── native/               # Authored guest programs (MIT)
 │   ├── qemu/
 │   │   ├── patches/          # Prospero QEMU v11.0.0 patch stack
 │   │   ├── series            # Ordered patch application list
-│   │   └── tree/             # Prospero machine, SoC devices, & prospero-mon plugin
+│   │   └── tree/             # Prospero machine, SoC devices, GPU, & prospero-mon plugin
 │   ├── tests/                # QEMU qtest device & regression suites
 │   ├── tools/                # Standalone disk image utilities (mkfat32_disk.py)
 │   └── run.py                # QMP + prospero-mon launcher
@@ -227,7 +204,7 @@ Contributions that respect our clean-room and licensing boundaries are welcome! 
 
 ## Licensing & Third-Party Acknowledgments
 
-- **Root License:** [MIT License](LICENSE) for tooling, harnesses, `gpu/`, `guest/`, `ps5lab/`, `scripts/`, `tests/`, and `docs/`.
+- **Root License:** [MIT License](LICENSE) for tooling, harnesses, `gpu/`, `guest/`, `ps5lab/`, `prospero/native/`, `scripts/`, `tests/`, and `docs/`.
 - **QEMU Components:** `GPL-2.0-or-later` ([LICENSES/GPL-2.0-or-later.txt](LICENSES/GPL-2.0-or-later.txt)) for `prospero/qemu/tree/**` and `qemu-overlay/**`. Patches under `prospero/qemu/patches/` and `qemu-overlay/patches/` retain the licenses of the upstream QEMU `v11.0.0` files they modify.
 - **Third-Party Dependencies:** See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for QEMU, Khronos `Vulkan-Headers`, Capstone, and optional historical research references.
 

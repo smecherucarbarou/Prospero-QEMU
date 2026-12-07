@@ -1,0 +1,82 @@
+# Building
+
+All commands run from the repository root. No firmware or kernel is needed to
+build or to run the synthetic tests.
+
+## Prerequisites
+
+| Requirement | Needed for |
+| --- | --- |
+| `git` on the build shell's `PATH` | Build script |
+| QEMU v11.0.0 source with commit `98b060d` | Emulator |
+| Python 3.10 or newer | Everything |
+| GCC, Ninja, `patch`, pkg-config, GLib and pixman development files | Emulator |
+| Vulkan headers (distribution package or Vulkan SDK) | GPU Vulkan backend |
+| `clang`, `ld.lld`, `llvm-objcopy`, `llvm-ar` | Guest programs and guest-based tests |
+| `pip install capstone` | Some tests under `tests/` |
+
+QEMU's `configure` may also ask for Python packages such as `tomli` on older
+Python versions.
+
+### Windows (MSYS2 UCRT64)
+
+Install the toolchain from an MSYS2 UCRT64 shell:
+
+```bash
+pacman -S --needed git patch mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-ninja \
+  mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-glib2 mingw-w64-ucrt-x86_64-pixman \
+  mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-nasm
+```
+
+For the Vulkan backend, install the Vulkan SDK so that `VULKAN_SDK` is set, or
+install `mingw-w64-ucrt-x86_64-vulkan-headers`. The Windows build disables SDL.
+
+## Fetch QEMU
+
+```bash
+git clone --depth 1 --branch v11.0.0 https://github.com/qemu/qemu.git third_party/qemu
+```
+
+An existing clone elsewhere can be used by setting `QEMU_UPSTREAM`.
+
+## Build the emulator
+
+```bash
+bash scripts/build-prospero-qemu.sh
+```
+
+Set `JOBS` to change parallelism (default 2). The outputs are
+`build/prospero-qemu/out/qemu-system-x86_64` and
+`build/prospero-qemu/out/contrib/plugins/prospero-mon.*`.
+
+## Run the tests
+
+```bash
+python scripts/run-tests.py
+```
+
+With the emulator built, add the device tests:
+
+```bash
+PROSPERO_QEMU="$PWD/build/prospero-qemu/out/qemu-system-x86_64" python scripts/run-tests.py --suite prospero
+```
+
+On Windows, keep the UCRT64 `bin` directory on `PATH` so the executable finds
+its DLLs.
+
+## Guest programs
+
+```bash
+python prospero/native/openminisyscore/build.py build/openminisyscore.elf
+python -m prospero.native.openavcontrol.build build/openavcontrol.elf --dynlib-dir build/openavcontrol-dynlib
+python prospero/native/opengnmdriversys/build.py --out build/opengnmdriversys
+```
+
+## Boot your own kernel (optional)
+
+```bash
+python -m prospero.run --qemu build/prospero-qemu/out/qemu-system-x86_64 --kernel /path/to/kernel.elf
+```
+
+You must supply a lawfully obtained plaintext kernel. None is distributed, and
+the diagnostic milestone list is specific to the 07.00 kernel layout.

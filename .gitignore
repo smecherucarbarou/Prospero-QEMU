@@ -67,3 +67,22 @@ Thumbs.db
 .DS_Store
 .vscode/
 .idea/
+
+# Run output, framebuffer and traffic captures
+*.stdout
+*.stderr
+*.ppm
+*.core
+*.pcap
+*.pcapng
+*.so
+
+# Disk and flash media
+*.raw
+*.nand
+*.sflash
+
+# Private research notes and local tool state
+ObsidianVault/
+.obsidian/
+.claude/

@@ -40,8 +40,9 @@ entry:
         loop 2b
         jmp fail
 3:      mov $'C', %al ; call putc
-        /* unknown PSP command must stay pending */
-        movl $(0x79 << 16), PSP
+        /* 0x79 is implemented synchronous SysMail now; use an actually
+         * unsupported command to check the pending/error boundary. */
+        movl $(0x7f << 16), PSP
         mov $100000, %ecx
 4:      mov PSP, %eax ; test $0xff0000, %eax ; jz fail
         loop 4b

@@ -24,14 +24,18 @@ QEMU = os.environ.get('PROSPERO_QEMU')
 KERNEL = os.environ.get('PROSPERO_KERNEL')
 
 
-def build_guest(tmp):
-    src = Path(__file__).with_name('guest') / 'hvtest.S'
+def build_guest(tmp, source='hvtest.S'):
+    src = Path(__file__).with_name('guest') / source
     obj, out, elf = tmp / 'hvtest.o', tmp / 'hvtest.bin', tmp / 'hvtest.elf'
-    subprocess.run(['gcc', '-c', '-x', 'assembler-with-cpp', str(src), '-o', str(obj)], check=True)
+    # MinGW's GNU ld only supports PE. Use the existing LLVM ELF tools on
+    # Windows; these guests must be ELF/a.out Multiboot, never PE images.
+    cc = [shutil.which('clang') or 'clang', '--target=x86_64-elf'] if os.name == 'nt' else ['gcc']
+    linker = (shutil.which('ld.lld') or 'ld.lld.exe') if os.name == 'nt' else 'ld'
+    subprocess.run([*cc, '-c', '-x', 'assembler-with-cpp', str(src), '-o', str(obj)], check=True)
     for extra, target in ((['--oformat=binary'], out), ([], elf)):
-        subprocess.run(['ld', '-m', 'elf_x86_64', '-nostdlib', '-Ttext=0x100000', '-e', '_start', *extra,
+        subprocess.run([linker, *(['--image-base=0'] if os.name == 'nt' else []),
+                        '-m', 'elf_x86_64', '-nostdlib', '-Ttext=0x100000', '-e', '_start', *extra,
                         str(obj), '-o', str(target)], check=True)
-    nm = subprocess.run(['nm', str(elf)], check=True, capture_output=True, text=True).stdout
     return out
 
 
@@ -89,7 +93,7 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(status, 'paused')
         self.assertTrue(state['identity_requested'])
         self.assertEqual(state['tmr'], [dict(id=1, base=0x01000000, length=0x10000, committed=True)])
-        self.assertIn('PSP mailbox command 0x79 left pending', blocker)
+        self.assertIn('PSP mailbox command 0x7f left pending', blocker)
         self.assertIn('unimplemented hypercall selector', blocker)
         self.assertRegex(regs, r'EAX=00000077')   # registers untouched at the stop
 
@@ -134,6 +138,67 @@ class PlatformTests(unittest.TestCase):
         for name in ('prospero-hv', 'prospero-psp', 'prospero-titania', 'prospero-mp4'):
             self.assertIn(name, children)
 
+    def test_monitor_image_signature_reports_translated_address(self):
+        plugin = next(p for p in (Path(QEMU).parent / 'contrib/plugins').glob('*prospero-mon.*')
+                      if p.suffix in ('.dll', '.so'))
+        # Authored Multiboot guest: the 32-byte header precedes entry's
+        # CLI, MOV ESP, MOV AL, CALL. Signature ends at that CALL's TB end.
+        signature = self.guest_bin.read_bytes()[32:45]
+        points, log = self.tmp / 'points.txt', self.tmp / 'monitor.log'
+        points.write_text('100020 fixed-entry\n'
+                          'sig:%s relocated-entry offset=20 log=2\n'
+                          'sig:%s wrong-signature offset=20\n' %
+                          (signature.hex(), (signature[:-1] + bytes([signature[-1] ^ 1])).hex()))
+        g = Guest(['-M', 'prospero,titania=uart', '-m', '256M', '-kernel', str(self.guest_bin),
+                   '-plugin', '%s,out=%s,milestones=%s' % (plugin, log, points),
+                   '-chardev', 'file,id=uart,path=%s' % (self.tmp / 'console.log')], self.tmp)
+        try:
+            self.assertEqual(g.run_until_stopped(), 'paused')
+        finally:
+            g.close()
+        text = log.read_text()
+        self.assertIn('addr=0x0000000000100020 base=0x0000000000100000 offset=0x20', text)
+        self.assertRegex(text, r'summary-milestone name=relocated-entry .*hits=1 ')
+        self.assertRegex(text, r'summary-milestone name=fixed-entry .*hits=1 ')
+        self.assertRegex(text, r'summary-milestone name=wrong-signature .*hits=0 ')
+        self.assertEqual((self.tmp / 'console.log').read_bytes(), b'TABCD')
+
+    def test_monitor_memory_values_are_bounded_and_do_not_change_execution(self):
+        binary = build_guest(self.tmp, 'monitor_memory.S')
+        nm = shutil.which('llvm-nm') or shutil.which('nm')
+        result = subprocess.run([nm, '-n', str(binary.with_suffix('.elf'))],
+                                check=True, capture_output=True, text=True)
+        symbols = {parts[2]: int(parts[0], 16) for line in result.stdout.splitlines()
+                   if len(parts := line.split()) == 3}
+        points, log = self.tmp / 'points.txt', self.tmp / 'monitor.log'
+        points.write_text(''.join(f'{symbols[s]:x} {s} log=2 mem={mode} reg=rax,rcx\n'
+                                  for s, mode in (('watch_store', 'write'), ('watch_read', 'read'),
+                                                  ('watch_byte', 'rw'), ('no_access', 'rw'))))
+        plugin = next(p for p in (Path(QEMU).parent / 'contrib/plugins').glob('*prospero-mon.*')
+                      if p.suffix in ('.dll', '.so'))
+        g = Guest(['-M', 'prospero,titania=uart', '-m', '256M', '-kernel', str(binary),
+                   '-plugin', f'{plugin},out={log},milestones={points}',
+                   '-chardev', f'file,id=uart,path={self.tmp / "console.log"}'], self.tmp)
+        try:
+            self.assertEqual(g.run_until_stopped(), 'paused')
+            memory = g.q.hmp('xp/2wx 0x200000')
+            self.assertIn('0x11223346', memory)
+            self.assertIn('0x000000a5', memory)
+            self.assertIn('EAX=00000077', g.q.hmp('info registers'))
+        finally:
+            g.close()
+        text = log.read_text()
+        stores = [line for line in text.splitlines() if line.startswith('memory name=watch_store ')]
+        self.assertRegex(text, r'hit name=watch_store n=1 .*rax=0x0000000011223344 rcx=0x0000000000000003')
+        self.assertEqual(len(stores), 2)
+        self.assertIn('vaddr=0x0000000000200000 size=4 low=0x0000000011223344', stores[0])
+        self.assertIn('low=0x0000000011223345', stores[1])
+        self.assertRegex(text, r'memory name=watch_read .*kind=read .*low=0x0000000011223346')
+        self.assertRegex(text, r'memory name=watch_byte .*size=1 low=0x00000000000000a5')
+        self.assertIn('summary-memory name=watch_store reads=0 writes=3', text)
+        self.assertIn('summary-memory name=no_access reads=0 writes=0', text)
+        self.assertEqual((self.tmp / 'console.log').read_bytes(), b'M')
+
 
 @unittest.skipUnless(KERNEL and Path(KERNEL).is_file(), 'set PROSPERO_KERNEL')
 class HandoffTests(unittest.TestCase):
@@ -175,9 +240,13 @@ class KernelBootTests(unittest.TestCase):
         self.assertGreater(hits.get('sysinit-callback-return', 0), 48)
         self.assertTrue(summary['dmap_slot_consistent'])
         state = json.loads(summary['hv_state'])
-        self.assertEqual(sorted(t['id'] for t in state['tmr'] if t['committed']), [1, 6])
+        # This checks passage of the previous frontier. Later native boot
+        # legitimately commits additional TMRs (currently also id 10).
+        self.assertTrue({1, 6}.issubset({t['id'] for t in state['tmr'] if t['committed']}))
 
 
+    @unittest.skipIf(os.name == 'nt',
+                     'QIOChannelFile nonblocking migration is unsupported on Windows; TCP v4 tested separately')
     def test_checkpoint_at_sysinit_entry_resumes_to_same_frontier(self):
         def run(tmp, name, *extra):
             out = Path(tmp) / name

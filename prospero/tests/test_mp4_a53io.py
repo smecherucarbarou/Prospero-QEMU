@@ -27,6 +27,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from prospero.run import Qmp
 
 ROOT = Path(__file__).resolve().parents[2]
 QEMU = os.environ.get('PROSPERO_QEMU')
@@ -155,6 +156,7 @@ class TestMp4A53Io(unittest.TestCase):
         self.disk_initial = bytes(buf)
 
         port = free_port()
+        qmp_port = free_port()
         pc_bios = Path(qemu).parent / 'pc-bios'
         argv = [
             qemu,
@@ -170,14 +172,17 @@ class TestMp4A53Io(unittest.TestCase):
             '-drive', f'if=none,id=a53io-ssd,format=raw,file={self.disk}',
             '-qtest', f'tcp:127.0.0.1:{port},server=on',
             '-qtest-log', 'none',
+            '-qmp', f'tcp:127.0.0.1:{qmp_port},server=on,wait=off',
         ]
         self.proc = subprocess.Popen(
             argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         self.qt = QTest(port)
+        self.qmp = Qmp(qmp_port)
         self._init_mp4_pci()
 
     def tearDown(self):
+        self.qmp.sock.close()
         self.qt.close()
         self.proc.terminate()
         try:
@@ -248,6 +253,8 @@ class TestMp4A53Io(unittest.TestCase):
         return bool((self.qt.readl(reg) >> (vec % 32)) & 1)
 
     def _setup_a53io_rings(self):
+        self.iring0_wp = 0
+        self.iring2_wp = 0
         # Clear rings and pointers
         self.qt.memwrite(IRING0_PA, bytes(256 * 4))
         self.qt.memwrite(IRING0_PTR_PA, bytes(8))
@@ -308,6 +315,10 @@ class TestMp4A53Io(unittest.TestCase):
 
     def test_2_a53io_boot_config_and_msi_vec1(self):
         self._setup_a53io_rings()
+        for pointer in (IRING0_PTR_PA, IRING2_PTR_PA):
+            self.assertEqual(self.qt.memread(pointer, 8),
+                             struct.pack('<II', 0x40000000, 0),
+                             'Consumer queues must exist before boot completion')
         self.assertEqual(self._read_oring_wp(), 1)
         qw0, dw2, dw3 = self._read_oring_entry(0)
         self.assertEqual(qw0, 0x4, 'Boot Complete event must have type=4, subtype=0')
@@ -318,10 +329,13 @@ class TestMp4A53Io(unittest.TestCase):
 
     def test_3_a53io_setup_flash_device_and_shutdown(self):
         self._setup_a53io_rings()
+        self.qt.memwrite(IRING0_PTR_PA + 4, struct.pack('<I', 0x12345678))
         # Ring 0: SetupFlashDevice (0xd1 -> opc=0x51, payload_words=0)
         wp = self._submit_iring(IRING0_PA, 0x01, 'iring0_wp', [0x000000d1])
         rp = struct.unpack('<H', self.qt.memread(IRING0_PTR_PA, 2))[0]
         self.assertEqual(rp, wp)
+        self.assertEqual(self.qt.memread(IRING0_PTR_PA, 8),
+                         struct.pack('<II', 0x40000001, 0x12345678))
         self.assertEqual(self._read_oring_wp(), 2)
         qw0, dw2, dw3 = self._read_oring_entry(1)
         self.assertEqual(qw0 & 0x7, 0)           # type 0 = success
@@ -336,6 +350,20 @@ class TestMp4A53Io(unittest.TestCase):
         qw0, dw2, _ = self._read_oring_entry(2)
         self.assertEqual(qw0 & 0x7, 0)
         self.assertEqual(dw2 & 0x7f, 0x52)
+
+    def test_invalid_ring_config_has_no_boot_completion(self):
+        self._setup_a53io_rings()
+        before = self.qt.memread(ORING_PA, 64)
+        # A complete descriptor list is required. A truncated final descriptor
+        # must revoke old consumer queues without posting another boot event.
+        self.qt.memwrite(CFG_PA + 0x98, struct.pack('<I', 2))
+        self.qt.writel(MP4_BAR2 + MP4_A53IO_CFG_LO, CFG_PA)
+        self.qt.writel(MP4_BAR2 + MP4_A53IO_CFG_HI, 0)
+        self.assertEqual(self._read_oring_wp(), 1)
+        self.assertEqual(self.qt.memread(ORING_PA, 64), before)
+        self.assertEqual(self.qt.readl(IRING0_PTR_PA), 0)
+        self._submit_iring(IRING0_PA, 1, 'iring0_wp', [0xd1])
+        self.assertEqual(self._read_oring_wp(), 1)
 
     def test_4_a53io_block_read_64k(self):
         self._setup_a53io_rings()
@@ -398,7 +426,12 @@ class TestMp4A53Io(unittest.TestCase):
         self.assertEqual((qw0 >> 32) & 0xffffffff, 0xee000001)
         self.assertEqual(dw2 & 0x7f, 0x10)
         self.assertEqual(dw3, 0)
-
+        self.assertEqual(self.qt.readl(IRING2_PTR_PA), 0xc0000004)
+        # A faulted consumer stops before fetching another command. The host
+        # acknowledges the error and explicitly resumes the queue.
+        self.qt.writel(MP4_BAR2 + MP4_MBX_BASE + (2 << 12), 4)
+        self.assertEqual(self.qt.readl(IRING2_PTR_PA), 0x40000004)
+        self.qt.writel(MP4_BAR2 + MP4_MBX_BASE + (2 << 12), 0x40000004)
         # Unknown opcode 0x7e on ring 2
         w0_unk = 0x7e | (3 << 8)
         self._submit_iring(IRING2_PA, 0x02, 'iring2_wp', [w0_unk, 0, 0, 0xee000002])
@@ -408,6 +441,39 @@ class TestMp4A53Io(unittest.TestCase):
         self.assertEqual((qw0 >> 32) & 0xffffffff, 0xee000002)
         self.assertEqual(dw2 & 0x7f, 0x7e)
         self.assertEqual(dw3, 0)
+
+    def test_7_reset_revokes_old_rings_and_preserves_backing(self):
+        self._setup_a53io_rings()
+        payload = bytes((i * 13 + 19) & 255 for i in range(A53IO_BLOCK_SIZE))
+        self.qt.memwrite(DMA_WRITE_PA, payload)
+        self._submit_iring(IRING2_PA, 2, 'iring2_wp',
+                           [0x350, DMA_WRITE_PA, DISK_BLOCKS - 1, 0xabcdef01])
+        self.assertEqual(self._read_oring_entry(1)[0] & 7, 0)
+        self.qt.writel(MP4_BAR2 + MP4_POST, 0x20113001)
+
+        self.qmp.cmd('system_reset')
+        self._init_mp4_pci()
+        self.assertEqual(self.qt.readl(MP4_BAR2 + MP4_STATUS), 0x10110000)
+        self.assertEqual(self.qt.readl(MP4_BAR2 + MP4_A53IO_CFG_LO), 0)
+        self.assertEqual(self.qt.readl(MP4_BAR2 + MP4_A53IO_CFG_HI), 0)
+        # RAM survives system_reset, but stale firmware ring descriptors must
+        # not execute DMA or publish a completion before a new boot config.
+        before_wp = self._read_oring_wp()
+        self.qt.memwrite(DMA_READ_PA, bytes([0xa5]) * A53IO_BLOCK_SIZE)
+        self._submit_iring(IRING2_PA, 2, 'iring2_wp',
+                           [0x310, DMA_READ_PA, DISK_BLOCKS - 1, 0xabcdef02])
+        self.assertEqual(self._read_oring_wp(), before_wp)
+        self.assertEqual(self.qt.memread(DMA_READ_PA, A53IO_BLOCK_SIZE),
+                         bytes([0xa5]) * A53IO_BLOCK_SIZE)
+
+        self._setup_a53io_rings()
+        self._submit_iring(IRING2_PA, 2, 'iring2_wp',
+                           [0x310, DMA_READ_PA, DISK_BLOCKS - 1, 0xabcdef03])
+        self.assertEqual(self._read_oring_entry(1)[0] & 7, 0)
+        self.assertEqual(self.qt.memread(DMA_READ_PA, A53IO_BLOCK_SIZE), payload)
+        with self.disk.open('rb') as f:
+            f.seek((DISK_BLOCKS - 1) * A53IO_BLOCK_SIZE)
+            self.assertEqual(f.read(A53IO_BLOCK_SIZE), payload)
 
 
 if __name__ == '__main__':

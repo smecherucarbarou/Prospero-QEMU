@@ -71,6 +71,7 @@
 #include "cpu.h"
 #include "hw/i386/apic.h"
 #include "hw/core/cpu.h"
+#include "system/hw_accel.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(ProsperoHv, PROSPERO_HV)
 
@@ -162,6 +163,12 @@ static X86HypercallResult hv_unknown(ProsperoHv *s, CPUX86State *env,
 {
     s->unsupported_calls++;
     if (!s->stopped) {
+        qemu_log_mask(LOG_UNIMP,
+            "prospero-hv: unknown hypervisor contract: %s (rip=0x%016" PRIx64
+            " rax=0x%" PRIx64 " rbx=0x%" PRIx64 " rcx=0x%" PRIx64
+            " rdx=0x%" PRIx64 ")\n", why, (uint64_t)env->eip,
+            (uint64_t)env->regs[R_EAX], (uint64_t)env->regs[R_EBX],
+            (uint64_t)env->regs[R_ECX], (uint64_t)env->regs[R_EDX]);
         prospero_hv_note_blocker(OBJECT(s),
             "unknown hypervisor contract: %s (rip=0x%016" PRIx64
             " rax=0x%" PRIx64 " rbx=0x%" PRIx64 " rcx=0x%" PRIx64
@@ -194,6 +201,9 @@ static void hv_ap_start_work(CPUState *cs, run_on_cpu_data data)
     const uint32_t dat = DESC_P_MASK | DESC_S_MASK | DESC_W_MASK |
                          DESC_A_MASK | DESC_G_MASK | DESC_B_MASK;
 
+    /* Hardware accelerators: fetch the AP's registers and mark them dirty
+     * so the state set below is loaded on its next entry (no-op on TCG). */
+    cpu_synchronize_state(cs);
     if (cpu->apic_state) {
         apic_sipi(cpu->apic_state);         /* leave wait-for-SIPI */
     }
@@ -232,8 +242,9 @@ static X86HypercallResult hv_dispatch(X86CPU *cpu)
         if (!t) {
             return hv_unknown(s, env, "TMR id outside observed range");
         }
-        if (!len || (base | len) & 0xffff || base + len < base ||
-            base + len > (1ULL << 32)) {
+        /* 13.20 bigapp DMEM TMRs (ids 0x1d..0x20) live above 4 GiB in 16 GiB
+         * guest RAM; hv_range_is_ram() below bounds the range to real RAM. */
+        if (!len || ((base | len) & 0xffff) || base + len < base) {
             return hv_unknown(s, env, "TMR range outside observed contract");
         }
         if (!hv_range_is_ram(base, len)) {
@@ -253,6 +264,14 @@ static X86HypercallResult hv_dispatch(X86CPU *cpu)
             memset(t, 0, sizeof(*t));
         }
         s->restores++;
+        break;
+    case 0x20:
+        /*
+         * 13.20 tmrMap (0xca8f0b -> smp_rendezvous_cpus -> 0x263618 ->
+         * 0xc0a380): argumentless VMMCALL 0x20 on every other CPU to flush
+         * nested/TMR TLBs after TMR map/unmap. This model enforces no TMR in
+         * nested paging, so it is a no-op returning 0.
+         */
         break;
     case 0x1f:
         s->identity_requested = true;
@@ -367,6 +386,19 @@ static X86HypercallResult hv_dispatch(X86CPU *cpu)
     return X86_HYPERCALL_HANDLED;
 }
 
+/* Exit statistics of a hardware accelerator ("{}" under TCG). */
+static char *hv_get_accel_stats(Object *obj, Error **errp)
+{
+    GString *g = g_string_new(NULL);
+
+    if (x86_accel_stats) {
+        x86_accel_stats(g);
+    } else {
+        g_string_append(g, "{}");
+    }
+    return g_string_free(g, false);
+}
+
 static char *hv_get_blocker(Object *obj, Error **errp)
 {
     return g_strdup(PROSPERO_HV(obj)->blocker ?: "");
@@ -442,8 +474,8 @@ static const VMStateDescription vmstate_tmr = {
 
 static const VMStateDescription vmstate_hv = {
     .name = TYPE_PROSPERO_HV,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(identity_requested, ProsperoHv),
         VMSTATE_UINT64(calls, ProsperoHv),
@@ -474,6 +506,7 @@ static void hv_class_init(ObjectClass *klass, const void *data)
     device_class_set_props(dc, hv_props);
     object_class_property_add_str(klass, "blocker", hv_get_blocker, NULL);
     object_class_property_add_str(klass, "state", hv_get_state, NULL);
+    object_class_property_add_str(klass, "accel-stats", hv_get_accel_stats, NULL);
 }
 
 static const TypeInfo hv_info = {

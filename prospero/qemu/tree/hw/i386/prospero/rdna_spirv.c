@@ -12,7 +12,7 @@
 
 #define SPV_MAGIC          0x07230203u
 #define SPV_VERSION_1_3    0x00010300u
-#define MAX_INSNS          8192u
+#define MAX_INSNS          PROSPERO_MAX_SHADER_DWORDS
 #define SPV_LOOP_BUDGET    65536u
 #define ORIGIN_NONE        (-1)
 #define ORIGIN_USER        (-2)
@@ -48,8 +48,10 @@ enum {
     OpBranchConditional = 250, OpKill = 252, OpReturn = 253,
     OpTypeImage = 25, OpTypeSampledImage = 27, OpImageSampleImplicitLod = 87,
     OpImageSampleExplicitLod = 88, OpImageFetch = 95, OpImage = 100,
-    OpImageQuerySizeLod = 103, OpEmitVertex = 218, OpEndPrimitive = 219,
+    OpImageQuerySizeLod = 103, OpImageQueryLod = 105,
+    OpEmitVertex = 218, OpEndPrimitive = 219,
     OpLoopMerge = 246,
+    OpGroupNonUniformQuadBroadcast = 365, OpGroupNonUniformQuadSwap = 366,
 };
 
 /* GLSL.std.450 */
@@ -70,7 +72,8 @@ enum {
 
 enum {
     DecBlock = 2, DecArrayStride = 6, DecBuiltIn = 11, DecNoPerspective = 13,
-    DecFlat = 14, DecNonWritable = 24, DecLocation = 30, DecBinding = 33,
+    DecFlat = 14, DecCoherent = 23, DecNonWritable = 24, DecLocation = 30,
+    DecBinding = 33,
     DecSet = 34, DecOffset = 35,
 };
 
@@ -80,8 +83,30 @@ typedef struct SpvBuf {
     uint32_t cap;
 } SpvBuf;
 
+/*
+ * The registers a block has read or written, by slot: s0-s127, v0-v255, SCC,
+ * EXEC. Values stay SSA ids within a block; memory is brought up to date where
+ * control flow splits or joins and before a register is indexed. Without this
+ * the host compiler took 8 s for a program of 6000 instructions.
+ */
+enum { REG_VGPR = 128, REG_SCC = 384, REG_EXEC = 385, REG_SLOTS = 386 };
+
+typedef struct SpvRegs {
+    uint32_t val[REG_SLOTS];            /* id of the value, or 0: in memory */
+    bool touched[REG_SLOTS];            /* written since the last begin_if() */
+    uint32_t exec_nz;                   /* EXEC != 0, or 0 */
+} SpvRegs;
+
 typedef struct SpvCtx {
     SpvBuf hdr, dec, types, body;
+    SpvBuf ptrs;                        /* register pointers, in the entry block */
+    uint32_t ptrs_at;                   /* where in body they go */
+    uint32_t reg_ids;                   /* REG_SLOTS ids; 0: no registers */
+    bool reg_made[REG_SLOTS], reg_dirty[REG_SLOTS];
+    SpvRegs reg, reg_saved[4];
+    uint32_t reg_depth;
+    bool *blk_exec;                     /* EXEC is 1 on entry to the block */
+    GHashTable *k_u32, *k_f32;          /* constant -> id */
     uint32_t next_id;
     uint32_t glsl;
     uint32_t t_void, t_bool, t_u32, t_f32, t_vec2, t_vec4;
@@ -98,26 +123,29 @@ typedef struct SpvCtx {
     uint32_t v_wgid, v_lid, v_vid, v_iid, v_pos;
     uint32_t v_fragcoord, v_frontface, v_fragdepth;
     uint32_t v_param[32], v_mrt[8];
-    uint32_t v_sgpr, v_vgpr, v_scc, v_vcc, v_exec, v_pc, v_alive, v_iter;
+    uint32_t v_sgpr, v_vgpr, v_scc, v_exec, v_pc, v_alive, v_iter;
     uint32_t io[80], nio;               /* entry point interface */
     const RdnaSpirvOptions *opt;
     RdnaSpirvModule *mod;
     ProsperoShaderStage stage;
     uint32_t user_base, user_sgprs;
     int16_t origin[128];                /* node, or ORIGIN_* */
-    uint32_t poison_end[128];           /* pc where a conditional write joins */
-    uint32_t cur_pc, cond_end;
     bool bary_live[256];                /* VGPR still holds a barycentric */
     bool bary_linear[256];
     uint32_t smooth_mask, linear_mask, persp_mask;
     bool image_query;
+    bool subgroup_quad;
+    bool straight;                      /* one basic block */
     bool has_done_export;
+    uint32_t cur_pc;
     int16_t last_add_node;
     uint32_t last_add_cv;
+    int16_t scc_node;                   /* CMP node in SCC, or ORIGIN_NONE */
     const char *why;                    /* first rejection reason */
 } SpvCtx;
 
 static int origin_of(SpvCtx *c, uint32_t sgpr);
+static void track_salu(SpvCtx *c, const RdnaInsn *in, bool wide, int out[2]);
 static int node_add(SpvCtx *c, uint8_t kind, uint16_t lo, uint16_t hi,
                     uint32_t value);
 
@@ -167,18 +195,32 @@ static uint32_t new_id(SpvCtx *c)
     return c->next_id++;
 }
 
+static uint32_t const_of(SpvCtx *c, GHashTable **known, uint32_t type,
+                         uint32_t bits)
+{
+    uint32_t id;
+
+    if (!*known) {
+        *known = g_hash_table_new(NULL, NULL);
+    }
+    id = GPOINTER_TO_UINT(g_hash_table_lookup(*known, GUINT_TO_POINTER(bits)));
+    if (!id) {
+        id = new_id(c);
+        EMIT(&c->types, OpConstant, type, id, bits);
+        g_hash_table_insert(*known, GUINT_TO_POINTER(bits),
+                            GUINT_TO_POINTER(id));
+    }
+    return id;
+}
+
 static uint32_t const_u32(SpvCtx *c, uint32_t val)
 {
-    uint32_t id = new_id(c);
-    EMIT(&c->types, OpConstant, c->t_u32, id, val);
-    return id;
+    return const_of(c, &c->k_u32, c->t_u32, val);
 }
 
 static uint32_t const_f32(SpvCtx *c, uint32_t bits)
 {
-    uint32_t id = new_id(c);
-    EMIT(&c->types, OpConstant, c->t_f32, id, bits);
-    return id;
+    return const_of(c, &c->k_f32, c->t_f32, bits);
 }
 
 static uint32_t op1(SpvCtx *c, uint32_t op, uint32_t type, uint32_t a)
@@ -219,14 +261,67 @@ static uint32_t ext2(SpvCtx *c, uint32_t inst, uint32_t type, uint32_t a,
     return id;
 }
 
+static bool is_reg(const SpvCtx *c, uint32_t ptr)
+{
+    return c->reg_ids && ptr - c->reg_ids < REG_SLOTS;
+}
+
 static uint32_t load(SpvCtx *c, uint32_t type, uint32_t ptr)
 {
-    return op1(c, OpLoad, type, ptr);
+    uint32_t *val;
+
+    if (!is_reg(c, ptr)) {
+        return op1(c, OpLoad, type, ptr);
+    }
+    val = &c->reg.val[ptr - c->reg_ids];
+    if (!*val) {
+        *val = op1(c, OpLoad, type, ptr);
+    }
+    return *val;
 }
 
 static void store(SpvCtx *c, uint32_t ptr, uint32_t val)
 {
-    EMIT(&c->body, OpStore, ptr, val);
+    uint32_t slot = ptr - c->reg_ids;
+
+    if (!is_reg(c, ptr)) {
+        EMIT(&c->body, OpStore, ptr, val);
+        return;
+    }
+    c->reg.val[slot] = val;
+    c->reg.touched[slot] = true;
+    c->reg_dirty[slot] = true;
+    if (slot == REG_EXEC) {
+        c->reg.exec_nz = 0;
+    }
+}
+
+/* Bring the registers in memory up to date. */
+static void regs_flush(SpvCtx *c)
+{
+    uint32_t i;
+
+    for (i = 0; c->reg_ids && i < REG_SLOTS; i++) {
+        if (c->reg_dirty[i]) {
+            EMIT(&c->body, OpStore, c->reg_ids + i, c->reg.val[i]);
+            c->reg_dirty[i] = false;
+        }
+    }
+}
+
+/* Slots [first, end) changed in memory, or their values do not reach here. */
+static void regs_forget(SpvCtx *c, uint32_t first, uint32_t end)
+{
+    uint32_t i;
+
+    for (i = first; i < end; i++) {
+        g_assert(!c->reg_dirty[i]);
+        c->reg.val[i] = 0;
+        c->reg.touched[i] = true;
+    }
+    if (end > REG_EXEC) {
+        c->reg.exec_nz = 0;
+    }
 }
 
 static uint32_t extract(SpvCtx *c, uint32_t type, uint32_t composite,
@@ -270,6 +365,10 @@ static uint32_t begin_if(SpvCtx *c, uint32_t cond)
 {
     uint32_t then_lbl = new_id(c), merge = new_id(c);
 
+    regs_flush(c);
+    g_assert(c->reg_depth < ARRAY_SIZE(c->reg_saved));
+    c->reg_saved[c->reg_depth++] = c->reg;
+    memset(c->reg.touched, 0, sizeof(c->reg.touched));
     EMIT(&c->body, OpSelectionMerge, merge, 0);
     EMIT(&c->body, OpBranchConditional, cond, then_lbl, merge);
     EMIT(&c->body, OpLabel, then_lbl);
@@ -278,8 +377,18 @@ static uint32_t begin_if(SpvCtx *c, uint32_t cond)
 
 static void end_if(SpvCtx *c, uint32_t merge)
 {
+    const SpvRegs *old = &c->reg_saved[--c->reg_depth];
+    uint32_t i;
+
+    regs_flush(c);
     EMIT(&c->body, OpBranch, merge);
     EMIT(&c->body, OpLabel, merge);
+    /* What was known before still holds, except what the branch wrote. */
+    c->reg.exec_nz = c->reg.touched[REG_EXEC] ? 0 : old->exec_nz;
+    for (i = 0; i < REG_SLOTS; i++) {
+        c->reg.val[i] = c->reg.touched[i] ? 0 : old->val[i];
+        c->reg.touched[i] |= old->touched[i];
+    }
 }
 
 static bool reject(SpvCtx *c, const char *why)
@@ -310,29 +419,52 @@ static void decorate(SpvCtx *c, uint32_t id, uint32_t dec, uint32_t val)
 
 /* ---------------------------------------------------------------- registers */
 
+static uint32_t reg_ptr(SpvCtx *c, uint32_t slot, uint32_t array, uint32_t n)
+{
+    if (!c->reg_made[slot]) {
+        c->reg_made[slot] = true;
+        EMIT(&c->ptrs, OpAccessChain, c->t_ptr_fn_u32, c->reg_ids + slot,
+             array, K(n));
+    }
+    return c->reg_ids + slot;
+}
+
 static uint32_t sgpr_ptr(SpvCtx *c, uint32_t n)
 {
-    return op2(c, OpAccessChain, c->t_ptr_fn_u32, c->v_sgpr, K(n));
+    g_assert(n < REG_VGPR);
+    return reg_ptr(c, n, c->v_sgpr, n);
 }
 
 static uint32_t vgpr_ptr(SpvCtx *c, uint32_t n)
 {
-    return op2(c, OpAccessChain, c->t_ptr_fn_u32, c->v_vgpr, K(n & 255u));
+    return reg_ptr(c, REG_VGPR + (n & 255u), c->v_vgpr, n & 255u);
+}
+
+/* EXEC is known to be 1 here. */
+static bool exec_full(SpvCtx *c)
+{
+    return c->reg.val[REG_EXEC] == K(1);
 }
 
 static uint32_t exec_bool(SpvCtx *c)
 {
-    return nz(c, load(c, c->t_u32, c->v_exec));
+    if (exec_full(c)) {
+        return c->c_true;
+    }
+    if (!c->reg.exec_nz) {
+        c->reg.exec_nz = nz(c, load(c, c->t_u32, c->v_exec));
+    }
+    return c->reg.exec_nz;
 }
 
 static bool is_sgpr_code(uint32_t code)
 {
-    return code < 106u || (code >= 108u && code <= 124u);
+    return code <= 124u;
 }
 
 static bool is_mask_code(uint32_t code)
 {
-    return code == 106u || code == 126u;
+    return code == 126u;
 }
 
 static uint32_t rd(SpvCtx *c, uint32_t code, uint32_t lit)
@@ -349,11 +481,13 @@ static uint32_t rd(SpvCtx *c, uint32_t code, uint32_t lit)
         return load(c, c->t_u32, sgpr_ptr(c, code));
     }
     switch (code) {
-    case 106: return load(c, c->t_u32, c->v_vcc);
-    case 107: case 125: case 127: return K(0);
+    case 125: case 127: return K(0);
     case 126: return load(c, c->t_u32, c->v_exec);
     case 251:
-        return from_bool(c, B2(OpIEqual, load(c, c->t_u32, c->v_vcc), K(0)));
+        return from_bool(c, B2(OpIEqual,
+                               U2(OpBitwiseAnd,
+                                  load(c, c->t_u32, sgpr_ptr(c, 106u)), K(1)),
+                               K(0)));
     case 252:
         return from_bool(c, B2(OpIEqual, load(c, c->t_u32, c->v_exec), K(0)));
     case 253: return load(c, c->t_u32, c->v_scc);
@@ -382,14 +516,10 @@ static void wr_s(SpvCtx *c, uint32_t code, uint32_t val)
 {
     if (is_sgpr_code(code)) {
         c->origin[code] = ORIGIN_NONE;
-        if (c->cond_end > c->cur_pc) {
-            c->poison_end[code] = MAX(c->poison_end[code], c->cond_end);
-        }
         store(c, sgpr_ptr(c, code), val);
-    } else if (code == 106u) {
-        store(c, c->v_vcc, U2(OpBitwiseAnd, val, K(1)));
     } else if (code == 126u) {
-        store(c, c->v_exec, U2(OpBitwiseAnd, val, K(1)));
+        store(c, c->v_exec, val == K(1) || val == K(~0u)
+                            ? K(1) : U2(OpBitwiseAnd, val, K(1)));
     }
 }
 
@@ -399,7 +529,10 @@ static void wr_v(SpvCtx *c, uint32_t reg, uint32_t val)
     uint32_t ptr = vgpr_ptr(c, reg);
 
     c->bary_live[reg & 255u] = false;
-    store(c, ptr, sel(c, exec_bool(c), val, load(c, c->t_u32, ptr)));
+    if (!exec_full(c)) {
+        val = sel(c, exec_bool(c), val, load(c, c->t_u32, ptr));
+    }
+    store(c, ptr, val);
 }
 
 static uint32_t ubo_load(SpvCtx *c, uint32_t dword)
@@ -783,10 +916,10 @@ static uint32_t lower_alu(SpvCtx *c, uint32_t alu, uint32_t a, uint32_t b,
 static uint32_t apply_fmod(SpvCtx *c, uint32_t v, const RdnaInsn *in,
                            uint32_t i)
 {
-    if (in->abs & (1u << i)) {
+    if ((in->abs & (1u << i)) || rdna_dpp_mods(in, i, true)) {
         v = U2(OpBitwiseAnd, v, K(0x7fffffffu));
     }
-    if (in->neg & (1u << i)) {
+    if ((in->neg & (1u << i)) || rdna_dpp_mods(in, i, false)) {
         v = U2(OpBitwiseXor, v, K(0x80000000u));
     }
     return v;
@@ -852,6 +985,53 @@ static bool is_bitwise(uint32_t alu)
            (alu >= RDNA_A_AND && alu <= RDNA_A_XNOR);
 }
 
+/*
+ * S_BFE_U64 / S_BFE_I64: offset = ctl[5:0], width = ctl[22:16] clamped to the
+ * bits that are left, as rdna_eval_alu does.
+ */
+static void bfe64(SpvCtx *c, uint32_t lo, uint32_t hi, uint32_t ctl, bool sign,
+                  uint32_t *out_lo, uint32_t *out_hi)
+{
+    uint32_t off = U2(OpBitwiseAnd, ctl, K(63));
+    uint32_t w = ext2(c, GlslUMin, c->t_u32,
+                      U2(OpBitwiseAnd, U2(OpShiftRightLogical, ctl, K(16)),
+                         K(0x7f)),
+                      U2(OpISub, K(64), off));
+    uint32_t n = U2(OpBitwiseAnd, off, K(31));
+    uint32_t big = B2(OpUGreaterThanEqual, off, K(32));
+    uint32_t hi_n = U2(OpShiftRightLogical, hi, n);
+    /* hi << (32 - n), without the undefined shift by 32 when n is 0 */
+    uint32_t carry = U2(OpShiftLeftLogical, U2(OpShiftLeftLogical, hi, K(1)),
+                        U2(OpISub, K(31), n));
+    uint32_t v_lo = sel(c, big, hi_n,
+                        U2(OpBitwiseOr, U2(OpShiftRightLogical, lo, n), carry));
+    uint32_t v_hi = sel(c, big, K(0), hi_n);
+    uint32_t part = U2(OpISub, U2(OpShiftLeftLogical, K(1),
+                                  U2(OpBitwiseAnd, w, K(31))), K(1));
+    uint32_t w_ge32 = B2(OpUGreaterThanEqual, w, K(32));
+    uint32_t m_lo = sel(c, w_ge32, K(~0u), part);
+    uint32_t m_hi = sel(c, w_ge32,
+                        sel(c, B2(OpIEqual, w, K(64)), K(~0u), part), K(0));
+
+    v_lo = U2(OpBitwiseAnd, v_lo, m_lo);
+    v_hi = U2(OpBitwiseAnd, v_hi, m_hi);
+    if (sign) {
+        uint32_t top = U2(OpISub, w, K(1));     /* unused when w is 0 */
+        uint32_t word = sel(c, B2(OpUGreaterThan, w, K(32)), v_hi, v_lo);
+        uint32_t bit = U2(OpBitwiseAnd,
+                          U2(OpShiftRightLogical, word,
+                             U2(OpBitwiseAnd, top, K(31))), K(1));
+        uint32_t fill = sel(c, nz(c, w), U2(OpISub, K(0), bit), K(0));
+
+        v_lo = U2(OpBitwiseOr, v_lo,
+                  U2(OpBitwiseAnd, fill, U2(OpBitwiseXor, m_lo, K(~0u))));
+        v_hi = U2(OpBitwiseOr, v_hi,
+                  U2(OpBitwiseAnd, fill, U2(OpBitwiseXor, m_hi, K(~0u))));
+    }
+    *out_lo = v_lo;
+    *out_hi = v_hi;
+}
+
 static bool lower_salu(SpvCtx *c, const RdnaInsn *in)
 {
     bool wide = in->dst_wide || (in->src_wide & 1u);
@@ -870,11 +1050,31 @@ static bool lower_salu(SpvCtx *c, const RdnaInsn *in)
         }
     }
     if (wide && !is_bitwise(in->alu) &&
-        in->alu != RDNA_A_LSHL && in->alu != RDNA_A_LSHR) {
+        in->alu != RDNA_A_LSHL && in->alu != RDNA_A_LSHR &&
+        in->alu != RDNA_A_SBFE_U && in->alu != RDNA_A_SBFE_I) {
         static char msg[96];
         snprintf(msg, sizeof(msg), "64-bit scalar arithmetic (alu=%u enc=%u)",
                  in->alu, in->enc);
         return reject(c, msg);
+    }
+    if (wide && (in->alu == RDNA_A_SBFE_U || in->alu == RDNA_A_SBFE_I)) {
+        bfe64(c, src[0], hi[0], src[1], in->alu == RDNA_A_SBFE_I, &res, &res_hi);
+        track_salu(c, in, true, from);
+        wr_s(c, in->dst, res);
+        if (in->dst_wide) {
+            wr_s(c, in->dst + 1u, res_hi);
+        }
+        if (from[0] >= 0) {
+            c->origin[in->dst] = (int16_t)from[0];
+        }
+        if (from[1] >= 0 && in->dst_wide && is_sgpr_code(in->dst + 1u)) {
+            c->origin[in->dst + 1u] = (int16_t)from[1];
+        }
+        if (in->writes_scc) {
+            store(c, c->v_scc,
+                  from_bool(c, nz(c, U2(OpBitwiseOr, res, res_hi))));
+        }
+        return true;
     }
     if (wide && (in->alu == RDNA_A_LSHL || in->alu == RDNA_A_LSHR)) {
         uint32_t sh = U2(OpBitwiseAnd, src[1], K(63));
@@ -946,6 +1146,11 @@ static bool lower_salu(SpvCtx *c, const RdnaInsn *in)
             }
         } else if (rdna_const_operand(in->src[0], in->lit, &cv)) {
             from[0] = node_add(c, RDNA_NODE_CONST, 0, 0, cv);
+            if (in->dst_wide) {
+                uint32_t cv_hi = (in->src[0] >= 193u && in->src[0] <= 208u)
+                                 ? 0xffffffffu : 0u;
+                from[1] = node_add(c, RDNA_NODE_CONST, 0, 0, cv_hi);
+            }
         }
     } else if (in->alu == RDNA_A_ADD && in->nsrc >= 2u && !wide &&
                is_sgpr_code(in->dst)) {
@@ -979,6 +1184,36 @@ static bool lower_salu(SpvCtx *c, const RdnaInsn *in)
     } else if (in->writes_scc) {
         c->last_add_node = ORIGIN_NONE;
     }
+    if (from[0] < 0 && !wide && !in->reads_cin && !in->src2_is_dst &&
+        in->nsrc > 0 && is_sgpr_code(in->dst)) {
+        uint32_t cv[3] = { 0, 0, 0 };
+        bool all_const = true;
+        for (i = 0; i < in->nsrc; i++) {
+            if (rdna_const_operand(in->src[i], in->lit, &cv[i])) {
+                continue;
+            }
+            if (in->src[i] < 128u && is_sgpr_code(in->src[i])) {
+                int o = origin_of(c, in->src[i]);
+                if (o >= 0 && c->mod->nodes[o].kind == RDNA_NODE_CONST) {
+                    cv[i] = c->mod->nodes[o].value;
+                    continue;
+                }
+            }
+            all_const = false;
+            break;
+        }
+        if (all_const) {
+            uint64_t val = 0;
+            int eflag = 0;
+            if (rdna_eval_alu(in->alu, false, cv[0], cv[1], cv[2], 0,
+                              &val, &eflag)) {
+                from[0] = node_add(c, RDNA_NODE_CONST, 0, 0, (uint32_t)val);
+            }
+        }
+    }
+    if (from[0] < 0 && !wide) {
+        track_salu(c, in, false, from);
+    }
     wr_s(c, in->dst, res);
     if (in->dst_wide) {
         wr_s(c, in->dst + 1u, res_hi);
@@ -1004,13 +1239,129 @@ static bool lower_salu(SpvCtx *c, const RdnaInsn *in)
     return true;
 }
 
+static uint32_t spv_sdwa_select(SpvCtx *c, uint32_t v, uint8_t sel, bool sext)
+{
+    if (sel <= 3u) {
+        uint32_t shift = sel * 8u;
+        if (sext) {
+            return op3(c, OpBitFieldSExtract, c->t_u32, v, K(shift), K(8));
+        }
+        if (shift) {
+            v = U2(OpShiftRightLogical, v, K(shift));
+        }
+        return U2(OpBitwiseAnd, v, K(0xffu));
+    }
+    if (sel <= 5u) {
+        uint32_t shift = (sel - 4u) * 16u;
+        if (sext) {
+            return op3(c, OpBitFieldSExtract, c->t_u32, v, K(shift), K(16));
+        }
+        if (shift) {
+            v = U2(OpShiftRightLogical, v, K(shift));
+        }
+        return U2(OpBitwiseAnd, v, K(0xffffu));
+    }
+    return v;
+}
+
+static uint32_t spv_sdwa_merge(SpvCtx *c, uint32_t old, uint32_t v,
+                               uint8_t sel, uint8_t unused)
+{
+    unsigned width = (sel <= 3u) ? 8u : 16u;
+    unsigned shift = (sel <= 3u) ? sel * 8u : (sel - 4u) * 16u;
+    uint32_t mask, field;
+
+    if (sel >= 6u) {
+        return v;
+    }
+    mask = ((1u << width) - 1u) << shift;
+    field = shift ? U2(OpShiftLeftLogical, v, K(shift)) : v;
+    field = U2(OpBitwiseAnd, field, K(mask));
+    if (unused == 2u) {                         /* preserve */
+        return U2(OpBitwiseOr, U2(OpBitwiseAnd, old, K(~mask)), field);
+    }
+    if (unused == 1u && shift + width < 32u) {  /* sign extend upwards */
+        uint32_t sign = op3(c, OpBitFieldSExtract, c->t_u32, v,
+                            K(width - 1u), K(1));
+        uint32_t ext = U2(OpBitwiseAnd, sign, K(~0u << (shift + width)));
+        return U2(OpBitwiseOr, field, ext);
+    }
+    return field;
+}
+
+static uint32_t spv_dpp_src0(SpvCtx *c, const RdnaInsn *in, uint32_t v)
+{
+    uint32_t enc = in->w[0] & 0x1ffu, x = in->w[1];
+    uint32_t ctrl = (x >> 8) & 0x1ffu;
+    uint32_t rm = (x >> 28) & 0xfu, bm = (x >> 24) & 0xfu;
+    uint32_t s0, s1, s2, s3;
+
+    /*
+     * A compute quad is four consecutive lanes. All of them must be at the
+     * same instruction, so only programs without branches qualify.
+     */
+    if ((c->stage != PROSPERO_STAGE_PS &&
+         !(c->stage == PROSPERO_STAGE_CS && c->straight)) || enc != 250u ||
+        rm != 0xfu || bm != 0xfu || ctrl >= 0x100u) {
+        reject(c, "DPP");
+        return 0;
+    }
+    s0 = ctrl & 3u;
+    s1 = (ctrl >> 2) & 3u;
+    s2 = (ctrl >> 4) & 3u;
+    s3 = (ctrl >> 6) & 3u;
+    if (s0 == 0u && s1 == 1u && s2 == 2u && s3 == 3u) {
+        return v;
+    }
+    c->subgroup_quad = true;
+    if (s0 == s1 && s1 == s2 && s2 == s3) {
+        uint32_t id = new_id(c);
+        EMIT(&c->body, OpGroupNonUniformQuadBroadcast, c->t_u32, id,
+             K(3), v, K(s0));
+        return id;
+    }
+    if (ctrl == 0xb1u || ctrl == 0x4eu || ctrl == 0x1bu) {
+        uint32_t dir = ctrl == 0xb1u ? 0u : (ctrl == 0x4eu ? 1u : 2u);
+        uint32_t id = new_id(c);
+        EMIT(&c->body, OpGroupNonUniformQuadSwap, c->t_u32, id,
+             K(3), v, K(dir));
+        return id;
+    }
+    reject(c, "DPP");
+    return 0;
+}
+
 static bool lower_valu(SpvCtx *c, const RdnaInsn *in)
 {
     bool fin = rdna_alu_float_in(in->alu);
     uint32_t src[3], res, flag = 0, cin, i;
 
-    if (in->dst_wide || in->src_wide || in->sdwa) {
-        return reject(c, "64-bit or SDWA vector ALU");
+    if (in->alu == RDNA_A_MAD_U64 && !in->dpp && !in->sdwa && !in->clamp) {
+        uint32_t a = rd(c, in->src[0], in->lit);
+        uint32_t b = rd(c, in->src[1], in->lit);
+        uint32_t c_lo = rd(c, in->src[2], in->lit);
+        uint32_t c_hi = rd_hi(c, in->src[2]);
+        uint32_t pair = op2(c, OpUMulExtended, c->t_pair, a, b);
+        uint32_t p_lo = extract(c, c->t_u32, pair, 0);
+        uint32_t p_hi = extract(c, c->t_u32, pair, 1);
+        uint32_t s_lo = U2(OpIAdd, p_lo, c_lo);
+        uint32_t c0 = from_bool(c, B2(OpULessThan, s_lo, p_lo));
+        uint32_t s_hi1 = U2(OpIAdd, p_hi, c_hi);
+        uint32_t c1 = from_bool(c, B2(OpULessThan, s_hi1, p_hi));
+        uint32_t s_hi = U2(OpIAdd, s_hi1, c0);
+        uint32_t c2 = from_bool(c, B2(OpULessThan, s_hi, s_hi1));
+        uint32_t carry = U2(OpBitwiseOr, c1, c2);
+
+        wr_v(c, in->dst, s_lo);
+        wr_v(c, in->dst + 1u, s_hi);
+        if (in->writes_carry) {
+            wr_s(c, in->sdst,
+                 U2(OpBitwiseAnd, carry, load(c, c->t_u32, c->v_exec)));
+        }
+        return true;
+    }
+    if (in->dst_wide || in->src_wide) {
+        return reject(c, "64-bit vector ALU");
     }
     cin = in->reads_cin
           ? U2(OpBitwiseAnd, rd(c, in->src[2], in->lit), K(1)) : K(0);
@@ -1018,6 +1369,16 @@ static bool lower_valu(SpvCtx *c, const RdnaInsn *in)
         src[i] = K(0);
         if (i < in->nsrc) {
             src[i] = rd(c, in->src[i], in->lit);
+            if (in->dpp && i == 0u) {
+                src[0] = spv_dpp_src0(c, in, src[0]);
+                if (!src[0]) {
+                    return false;
+                }
+            }
+            if (in->sdwa && i < 2u) {
+                src[i] = spv_sdwa_select(c, src[i], in->src_sel[i],
+                                         in->sext[i]);
+            }
             if (fin || in->alu == RDNA_A_CNDMASK || in->alu == RDNA_A_MOV) {
                 src[i] = apply_fmod(c, src[i], in, i);
             }
@@ -1046,6 +1407,10 @@ static bool lower_valu(SpvCtx *c, const RdnaInsn *in)
     } else if (in->clamp && !rdna_alu_float_out(in->alu)) {
         return reject(c, "integer clamp");
     }
+    if (in->sdwa) {
+        uint32_t old = load(c, c->t_u32, vgpr_ptr(c, in->dst));
+        res = spv_sdwa_merge(c, old, res, in->dst_sel, in->dst_unused);
+    }
     wr_v(c, in->dst, res);
     if (in->writes_carry) {
         if (!flag) {
@@ -1061,12 +1426,22 @@ static bool lower_vcmp(SpvCtx *c, const RdnaInsn *in)
 {
     uint32_t src[2], res, bit, i;
 
-    if (in->sdwa || in->cmp_type == RDNA_T_U64) {
-        return reject(c, "SDWA or 64-bit vector compare");
+    if (in->cmp_type == RDNA_T_U64) {
+        return reject(c, "64-bit vector compare");
     }
     for (i = 0; i < 2u; i++) {
         src[i] = rd(c, in->src[i], in->lit);
-        if (in->cmp_type == RDNA_T_F32) {
+        if (in->dpp && i == 0u) {
+            src[0] = spv_dpp_src0(c, in, src[0]);
+            if (!src[0]) {
+                return false;
+            }
+        }
+        if (in->sdwa) {
+            src[i] = spv_sdwa_select(c, src[i], in->src_sel[i], in->sext[i]);
+        }
+        if (in->cmp_type == RDNA_T_F32 &&
+            !(in->alu == RDNA_C_CLASS && i == 1u)) {
             src[i] = apply_fmod(c, src[i], in, i);
         }
     }
@@ -1086,27 +1461,42 @@ static bool lower_vcmp(SpvCtx *c, const RdnaInsn *in)
 
 /* ------------------------------------------------------------- descriptors */
 
-static int node_add(SpvCtx *c, uint8_t kind, uint16_t lo, uint16_t hi,
-                    uint32_t value)
+static int node_add_x(SpvCtx *c, uint8_t kind, uint16_t lo, uint16_t hi,
+                      uint16_t x, uint32_t value, bool fail_on_full)
 {
     RdnaSpirvModule *m = c->mod;
     uint32_t i;
 
     for (i = 0; i < m->nnodes; i++) {
         const RdnaSpirvNode *n = &m->nodes[i];
-        if (n->kind == kind && n->lo == lo && n->hi == hi &&
+        if (n->kind == kind && n->lo == lo && n->hi == hi && n->x == x &&
             n->value == value) {
             return (int)i;
         }
     }
     if (m->nnodes == RDNA_SPIRV_MAX_NODES) {
-        reject(c, "too many descriptor dwords");
+        if (fail_on_full) {
+            reject(c, "too many descriptor dwords");
+        }
         return -1;
     }
     m->nodes[m->nnodes] = (RdnaSpirvNode){
-        .kind = kind, .lo = lo, .hi = hi, .value = value,
+        .kind = kind, .lo = lo, .hi = hi, .x = x, .value = value,
     };
     return (int)m->nnodes++;
+}
+
+static int node_add_opt(SpvCtx *c, uint8_t kind, uint16_t lo, uint16_t hi,
+                        uint32_t value, bool fail_on_full)
+{
+    return node_add_x(c, kind, lo, hi, RDNA_SPIRV_NO_NODE, value,
+                      fail_on_full);
+}
+
+static int node_add(SpvCtx *c, uint8_t kind, uint16_t lo, uint16_t hi,
+                    uint32_t value)
+{
+    return node_add_opt(c, kind, lo, hi, value, true);
 }
 
 /* Node holding an SGPR's current value, or -1 if it is not known statically. */
@@ -1122,6 +1512,154 @@ static int origin_of(SpvCtx *c, uint32_t sgpr)
     return c->origin[sgpr];
 }
 
+/*
+ * perf-max: nodes for values computed with scalar code. Most of them turn out
+ * not to be needed, so they leave room for the nodes a shader cannot do
+ * without.
+ */
+#define NODE_SPARE 64u
+
+static int computed_node(SpvCtx *c, uint8_t kind, int lo, int hi, int x,
+                         uint32_t value)
+{
+    if (c->mod->nnodes + NODE_SPARE > RDNA_SPIRV_MAX_NODES) {
+        return ORIGIN_NONE;
+    }
+    return node_add_x(c, kind, (uint16_t)lo, (uint16_t)hi, (uint16_t)x, value,
+                      false);
+}
+
+/* Node of a 32-bit scalar operand, or ORIGIN_NONE. */
+static int operand_node(SpvCtx *c, uint32_t code, uint32_t lit)
+{
+    uint32_t cv;
+
+    if (c->mod->nnodes + NODE_SPARE > RDNA_SPIRV_MAX_NODES) {
+        return ORIGIN_NONE;
+    }
+    if (rdna_const_operand(code, lit, &cv)) {
+        return node_add_opt(c, RDNA_NODE_CONST, 0, 0, cv, false);
+    }
+    return is_sgpr_code(code) ? origin_of(c, code) : ORIGIN_NONE;
+}
+
+/* Call before the destination is written: it may be a source as well. */
+static void track_salu(SpvCtx *c, const RdnaInsn *in, bool wide, int out[2])
+{
+    int src[3] = { RDNA_SPIRV_NO_NODE, RDNA_SPIRV_NO_NODE, RDNA_SPIRV_NO_NODE };
+    uint32_t i;
+
+    if (!in->nsrc || in->nsrc > 3u || in->src2_is_dst || in->saveexec ||
+        !is_sgpr_code(in->dst)) {
+        return;
+    }
+    if (in->alu == RDNA_A_CSELECT) {
+        if (wide || c->scc_node < 0) {
+            return;
+        }
+    } else if (in->reads_cin) {
+        return;
+    }
+    for (i = 0; i < in->nsrc; i++) {
+        src[i] = operand_node(c, in->src[i], in->lit);
+        if (src[i] < 0) {
+            return;
+        }
+    }
+    if (in->alu == RDNA_A_CSELECT) {
+        out[0] = computed_node(c, RDNA_NODE_SELECT, src[0], src[1],
+                               c->scc_node, 0);
+        return;
+    }
+    if (wide) {
+        /* Only the bit field extracts, whose second operand is 32 bits. */
+        if ((in->alu != RDNA_A_SBFE_U && in->alu != RDNA_A_SBFE_I) ||
+            !is_sgpr_code(in->src[0]) || !is_sgpr_code(in->src[0] + 1u)) {
+            return;
+        }
+        src[2] = origin_of(c, in->src[0] + 1u);
+        if (src[2] >= 0) {
+            out[0] = computed_node(c, RDNA_NODE_ALU64, src[0], src[1], src[2],
+                                   in->alu);
+            out[1] = computed_node(c, RDNA_NODE_ALU64_HI, src[0], src[1],
+                                   src[2], in->alu);
+        }
+        return;
+    }
+    {
+        uint64_t val;
+        int flag;
+
+        if (rdna_eval_alu(in->alu, false, 0, 0, 0, 0, &val, &flag)) {
+            out[0] = computed_node(c, RDNA_NODE_ALU, src[0], src[1], src[2],
+                                   in->alu);
+        }
+    }
+}
+
+/* Does a descriptor or a bind-time load depend on a buffer the shader writes? */
+static bool bufload_from_written(const RdnaSpirvModule *m)
+{
+    bool live[RDNA_SPIRV_MAX_NODES] = { false };
+    uint32_t i, k;
+
+#define LIVE(n) do {                                                    \
+        uint32_t n_ = (n);                                              \
+        if (n_ < m->nnodes) {                                           \
+            live[n_] = true;                                            \
+        }                                                               \
+    } while (0)
+    for (i = 0; i < m->nbuffers; i++) {
+        for (k = 0; k < (m->buffers[i].raw_ptr ? 2u : 4u); k++) {
+            LIVE(m->buffers[i].node[k]);
+        }
+        LIVE(m->buffers[i].soffset);
+    }
+    for (i = 0; i < m->nimages; i++) {
+        for (k = 0; k < 8u; k++) {
+            LIVE(m->images[i].tnode[k]);
+        }
+        for (k = 0; m->images[i].has_sampler && k < 4u; k++) {
+            LIVE(m->images[i].snode[k]);
+        }
+    }
+    /* A node only refers to nodes before it. */
+    for (i = m->nnodes; i-- > 0;) {
+        const RdnaSpirvNode *n = &m->nodes[i];
+
+        switch (n->kind) {
+        case RDNA_NODE_USER:
+        case RDNA_NODE_CONST:
+            break;
+        case RDNA_NODE_BUFLOAD:
+            if (live[i] && m->buffers[n->lo].written) {
+                return true;
+            }
+            break;
+        case RDNA_NODE_ADD:
+            LIVE(n->lo);
+            break;
+        case RDNA_NODE_LOAD:
+        case RDNA_NODE_ADDC:
+            LIVE(n->lo);
+            LIVE(n->hi);
+            break;
+        case RDNA_NODE_LOADX:           /* the shader uses its value */
+            live[i] = true;
+            /* fall through */
+        default:
+            if (live[i]) {
+                LIVE(n->lo);
+                LIVE(n->hi);
+                LIVE(n->x);
+            }
+            break;
+        }
+    }
+#undef LIVE
+    return false;
+}
+
 static bool descriptor_nodes(SpvCtx *c, uint32_t sgpr, uint32_t n,
                              uint16_t *out)
 {
@@ -1130,15 +1668,22 @@ static bool descriptor_nodes(SpvCtx *c, uint32_t sgpr, uint32_t n,
     for (i = 0; i < n; i++) {
         int node = origin_of(c, sgpr + i);
         if (node < 0) {
-            return reject(c, "descriptor is not resolvable before the draw");
+            static char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "descriptor is not resolvable before the draw "
+                     "(stg=%u pc=%u s%u u=%u+%u rsrc2=0x%x)",
+                     (unsigned)c->stage, c->cur_pc, sgpr + i,
+                     c->user_base, c->user_sgprs, c->opt->rsrc2);
+            return reject(c, msg);
         }
         out[i] = (uint16_t)node;
     }
     return true;
 }
 
-static int claim_buffer(SpvCtx *c, uint32_t sgpr, bool typed, uint32_t offset,
-                        uint32_t format, bool write)
+static int claim_buffer_kind(SpvCtx *c, uint32_t sgpr, bool typed,
+                             bool typed_store, uint32_t offset,
+                             uint16_t soffset, uint32_t format, bool write)
 {
     RdnaSpirvModule *m = c->mod;
     RdnaSpirvBuffer *b;
@@ -1150,8 +1695,10 @@ static int claim_buffer(SpvCtx *c, uint32_t sgpr, bool typed, uint32_t offset,
     }
     for (i = 0; i < m->nbuffers; i++) {
         b = &m->buffers[i];
-        if (b->typed == typed && b->offset == offset && b->format == format &&
-            !memcmp(b->node, node, sizeof(node))) {
+        if (!b->raw_ptr && !b->image && b->typed == typed &&
+            b->typed_store == typed_store &&
+            b->offset == offset && b->soffset == soffset &&
+            b->format == format && !memcmp(b->node, node, sizeof(node))) {
             b->written |= write;
             return (int)i;
         }
@@ -1162,14 +1709,59 @@ static int claim_buffer(SpvCtx *c, uint32_t sgpr, bool typed, uint32_t offset,
     }
     b = &m->buffers[m->nbuffers];
     memcpy(b->node, node, sizeof(node));
+    b->raw_ptr = false;
     b->typed = typed;
+    b->typed_store = typed_store;
     b->offset = offset;
+    b->soffset = soffset;
     b->format = format;
     b->written = write;
+    b->image = false;
+    b->loaded = false;
     c->v_buffer[m->nbuffers] = new_id(c);
     decorate(c, c->v_buffer[m->nbuffers], DecSet, c->opt->set);
     decorate(c, c->v_buffer[m->nbuffers], DecBinding,
              RDNA_SPIRV_BIND_BUFFER + m->nbuffers);
+    EMIT(&c->dec, OpDecorate, c->v_buffer[m->nbuffers], DecCoherent);
+    declare_var(&c->types, c->t_ptr_ssbo, c->v_buffer[m->nbuffers],
+                ScStorageBuffer);
+    return (int)m->nbuffers++;
+}
+
+static int claim_buffer(SpvCtx *c, uint32_t sgpr, bool typed, uint32_t offset,
+                        uint32_t format, bool write)
+{
+    return claim_buffer_kind(c, sgpr, typed, false, offset, RDNA_SPIRV_NO_NODE,
+                             format, write);
+}
+
+static int claim_ptr_buffer(SpvCtx *c, uint16_t lo, uint16_t hi)
+{
+    RdnaSpirvModule *m = c->mod;
+    RdnaSpirvBuffer *b;
+    uint32_t i;
+
+    for (i = 0; i < m->nbuffers; i++) {
+        b = &m->buffers[i];
+        if (b->raw_ptr && b->node[0] == lo && b->node[1] == hi) {
+            return (int)i;
+        }
+    }
+    if (m->nbuffers == RDNA_SPIRV_MAX_BUFFERS) {
+        reject(c, "too many buffer resources");
+        return -1;
+    }
+    b = &m->buffers[m->nbuffers];
+    memset(b, 0, sizeof(*b));
+    b->node[0] = lo;
+    b->node[1] = hi;
+    b->raw_ptr = true;
+    b->soffset = RDNA_SPIRV_NO_NODE;
+    c->v_buffer[m->nbuffers] = new_id(c);
+    decorate(c, c->v_buffer[m->nbuffers], DecSet, c->opt->set);
+    decorate(c, c->v_buffer[m->nbuffers], DecBinding,
+             RDNA_SPIRV_BIND_BUFFER + m->nbuffers);
+    EMIT(&c->dec, OpDecorate, c->v_buffer[m->nbuffers], DecCoherent);
     declare_var(&c->types, c->t_ptr_ssbo, c->v_buffer[m->nbuffers],
                 ScStorageBuffer);
     return (int)m->nbuffers++;
@@ -1246,6 +1838,7 @@ static bool lower_smem(SpvCtx *c, const RdnaInsn *in)
     uint32_t off, i;
 
     if (in->mem_op == RDNA_M_TIME) {
+        c->mod->uses_time = true;
         wr_s(c, in->dst, ubo_load(c, RDNA_SPIRV_UBO_TIME));
         wr_s(c, in->dst + 1u, ubo_load(c, RDNA_SPIRV_UBO_TIME + 1u));
         return true;
@@ -1254,12 +1847,49 @@ static bool lower_smem(SpvCtx *c, const RdnaInsn *in)
         uint32_t soff = 0;
         int lo = origin_of(c, in->sbase), hi = origin_of(c, in->sbase + 1u);
 
+        if (lo < 0 || hi < 0) {
+            static char pmsg[96];
+            snprintf(pmsg, sizeof(pmsg),
+                     "pointer is not resolvable before the draw "
+                     "(stg=%u pc=%u s%u lo=%d hi=%d)",
+                     c->opt->stage, c->cur_pc, in->sbase, lo, hi);
+            return reject(c, pmsg);
+        }
         if (in->soffset != 125u &&
             !rdna_const_operand(in->soffset, 0, &soff)) {
-            return reject(c, "pointer load with a register offset");
-        }
-        if (lo < 0 || hi < 0) {
-            return reject(c, "pointer is not resolvable before the draw");
+            int x = operand_node(c, in->soffset, 0);
+            int slot;
+
+            /* perf-max: a descriptor picked from a table by the user data */
+            if (x >= 0 && in->dst + in->count <= 125u &&
+                c->mod->nnodes + NODE_SPARE + in->count <=
+                RDNA_SPIRV_MAX_NODES) {
+                int nodes[16];
+
+                assert(in->count <= ARRAY_SIZE(nodes));
+                for (i = 0; i < in->count; i++) {
+                    nodes[i] = computed_node(c, RDNA_NODE_LOADX, lo, hi, x,
+                                             (uint32_t)in->offset + i * 4u);
+                }
+                for (i = 0; i < in->count; i++) {
+                    wr_s(c, in->dst + i,
+                         ubo_load(c, RDNA_SPIRV_UBO_NODES + (uint32_t)nodes[i]));
+                    c->origin[in->dst + i] = (int16_t)nodes[i];
+                }
+                return true;
+            }
+            slot = claim_ptr_buffer(c, (uint16_t)lo, (uint16_t)hi);
+            if (slot < 0) {
+                return false;
+            }
+            off = U2(OpIAdd, K((uint32_t)in->offset), rd(c, in->soffset, 0));
+            off = U2(OpBitwiseAnd, off, K(~3u));
+            for (i = 0; i < in->count; i++) {
+                uint32_t ok, ptr;
+                ptr = buffer_ptr(c, slot, U2(OpIAdd, off, K(i * 4u)), &ok);
+                wr_s(c, in->dst + i, sel(c, ok, load(c, c->t_u32, ptr), K(0)));
+            }
+            return true;
         }
         for (i = 0; i < in->count; i++) {
             int n = node_add(c, RDNA_NODE_LOAD, (uint16_t)lo, (uint16_t)hi,
@@ -1275,6 +1905,9 @@ static bool lower_smem(SpvCtx *c, const RdnaInsn *in)
     }
     {
         int slot = claim_buffer(c, in->sbase, false, 0, 0, false);
+        uint32_t soff = 0;
+        bool const_off = (in->soffset == 125u ||
+                          rdna_const_operand(in->soffset, 0, &soff));
 
         if (slot < 0) {
             return false;
@@ -1285,26 +1918,133 @@ static bool lower_smem(SpvCtx *c, const RdnaInsn *in)
             uint32_t ok, ptr;
             ptr = buffer_ptr(c, slot, U2(OpIAdd, off, K(i * 4u)), &ok);
             wr_s(c, in->dst + i, sel(c, ok, load(c, c->t_u32, ptr), K(0)));
+            if (const_off && !c->mod->buffers[slot].written &&
+                is_sgpr_code(in->dst + i)) {
+                int n = node_add_opt(c, RDNA_NODE_BUFLOAD, (uint16_t)slot, 0,
+                                     (uint32_t)in->offset + soff + i * 4u,
+                                     false);
+                if (n >= 0) {
+                    c->origin[in->dst + i] = (int16_t)n;
+                }
+            }
         }
     }
     return true;
 }
 
+/*
+ * Compute shaders see typed buffers through one read/write slot per V#, so
+ * an in-place buffer_load_format/buffer_store_format pair (the compositor's
+ * CS 0x28ff0600) stays coherent within the dispatch. Each record holds the
+ * element's unpacked components in format order (dwords 0..3), a written
+ * marker (dword 4) and the format's "one" (dword 5). DST_SEL is applied here
+ * from the live V# exactly as the interpreter applies it: a load returns
+ * component DST_SEL[i] - 4, one or zero; a store zeroes the element and
+ * writes vdata[i] to component DST_SEL[i] - 4. The host packs marked records.
+ */
+static uint32_t typed_rw_record(SpvCtx *c, const RdnaInsn *in, int *slot,
+                                uint32_t *ok)
+{
+    uint32_t index;
+
+    *slot = claim_buffer_kind(c, in->srsrc, true, true, (uint32_t)in->offset,
+                              RDNA_SPIRV_NO_NODE,
+                              in->enc == RDNA_ENC_MTBUF ? in->format : 0,
+                              in->mem_op == RDNA_M_STORE);
+    if (*slot < 0) {
+        return 0;
+    }
+    if (in->mem_op != RDNA_M_STORE) {
+        c->mod->buffers[*slot].loaded = true;
+    }
+    index = in->idxen ? rd(c, 256u + in->vaddr, 0) : K(0);
+    *ok = B2(OpULessThan, index,
+             ubo_load(c, RDNA_SPIRV_UBO_BUFSIZE + (uint32_t)*slot));
+    return U2(OpIMul, sel(c, *ok, index, K(0)),
+              K(RDNA_SPIRV_STORE_RECORD_DWORDS));
+}
+
+static bool lower_typed_rw(SpvCtx *c, const RdnaInsn *in)
+{
+    uint32_t base, ok = 0, word3, i;
+    int slot;
+
+    if (!in->count || in->count > 4u) {
+        return reject(c, "formatted access component count");
+    }
+    base = typed_rw_record(c, in, &slot, &ok);
+    if (slot < 0) {
+        return false;
+    }
+    word3 = load(c, c->t_u32, sgpr_ptr(c, in->srsrc + 3u));
+    if (in->mem_op == RDNA_M_LOAD) {
+        for (i = 0; i < in->count; i++) {
+            uint32_t s = U2(OpBitwiseAnd,
+                            U2(OpShiftRightLogical, word3, K(i * 3u)), K(7));
+            uint32_t comp = B2(OpUGreaterThanEqual, s, K(4));
+            uint32_t one = B2(OpIEqual, s, K(1));
+            uint32_t at = sel(c, comp, U2(OpISub, s, K(4)), K(5));
+            uint32_t v = load(c, c->t_u32,
+                              buffer_word(c, slot, U2(OpIAdd, base, at)));
+            uint32_t have = op2(c, OpLogicalAnd, c->t_bool, ok,
+                                op2(c, OpLogicalOr, c->t_bool, comp, one));
+            wr_v(c, in->vdata + i, sel(c, have, v, K(0)));
+        }
+        return true;
+    } else {
+        uint32_t merge = begin_if(c, op2(c, OpLogicalAnd, c->t_bool, ok,
+                                         exec_bool(c)));
+        uint32_t data[4];
+
+        /* read every source before the record changes */
+        for (i = 0; i < in->count; i++) {
+            data[i] = rd(c, 256u + ((in->vdata + i) & 255u), 0);
+        }
+        for (i = 0; i < 4u; i++) {
+            store(c, buffer_word(c, slot, U2(OpIAdd, base, K(i))), K(0));
+        }
+        for (i = 0; i < in->count; i++) {
+            uint32_t s = U2(OpBitwiseAnd,
+                            U2(OpShiftRightLogical, word3, K(i * 3u)), K(7));
+            uint32_t inner = begin_if(c, B2(OpUGreaterThanEqual, s, K(4)));
+            store(c, buffer_word(c, slot,
+                                 U2(OpIAdd, base, U2(OpISub, s, K(4)))),
+                  data[i]);
+            end_if(c, inner);
+        }
+        store(c, buffer_word(c, slot, U2(OpIAdd, base, K(4))), K(1));
+        end_if(c, merge);
+        return true;
+    }
+}
+
 static bool lower_typed(SpvCtx *c, const RdnaInsn *in)
 {
     uint32_t index, ok, base, i;
+    uint16_t soffset = RDNA_SPIRV_NO_NODE;
     int slot;
 
-    if (in->mem_op != RDNA_M_LOAD || in->offen ||
-        (in->soffset != 125u && in->soffset != 128u)) {
+    if (in->offen ||
+        (in->soffset != 125u && in->soffset != 128u &&
+         (in->soffset >= 128u || c->stage == PROSPERO_STAGE_CS)) ||
+        (in->mem_op != RDNA_M_LOAD &&
+         (in->mem_op != RDNA_M_STORE || c->stage != PROSPERO_STAGE_CS))) {
         static char msg[112];
         snprintf(msg, sizeof(msg),
                  "formatted buffer (op=%u offen=%u idxen=%u soff=%u fmt=%u cnt=%u)",
                  in->mem_op, in->offen, in->idxen, in->soffset, in->format, in->count);
         return reject(c, msg);
     }
-    slot = claim_buffer(c, in->srsrc, true, (uint32_t)in->offset,
-                        in->enc == RDNA_ENC_MTBUF ? in->format : 0, false);
+    if (c->stage == PROSPERO_STAGE_CS) {
+        return lower_typed_rw(c, in);
+    }
+    if (in->soffset < 125u &&
+        !descriptor_nodes(c, in->soffset, 1, &soffset)) {
+        return false;
+    }
+    slot = claim_buffer_kind(c, in->srsrc, true, false, (uint32_t)in->offset,
+                             soffset,
+                             in->enc == RDNA_ENC_MTBUF ? in->format : 0, false);
     if (slot < 0) {
         return false;
     }
@@ -1331,7 +2071,8 @@ static bool lower_buffer(SpvCtx *c, const RdnaInsn *in)
         (in->mem_op != RDNA_M_LOAD && in->mem_op != RDNA_M_STORE)) {
         return reject(c, "sub-dword or atomic buffer access");
     }
-    if (in->mem_op == RDNA_M_STORE && c->stage != PROSPERO_STAGE_CS) {
+    if (in->mem_op == RDNA_M_STORE &&
+        c->stage != PROSPERO_STAGE_CS && c->stage != PROSPERO_STAGE_VS) {
         return reject(c, "memory write from a graphics shader");
     }
     slot = claim_buffer(c, in->srsrc, false, 0, 0,
@@ -1369,15 +2110,160 @@ static bool lower_buffer(SpvCtx *c, const RdnaInsn *in)
 
 /* ------------------------------------------------------------------- images */
 
+/*
+ * image_get_resinfo: the answer is all in the live T#, decoded as
+ * prospero_surf_parse_image() does; no image is bound for it.
+ */
+static bool lower_resinfo(SpvCtx *c, const RdnaInsn *in)
+{
+    uint32_t t[5], val[4], have, type, msaa, linear, base, last, mip, i, n = 0;
+
+#define FIELD(w, sh, mask) \
+    U2(OpBitwiseAnd, U2(OpShiftRightLogical, t[w], K(sh)), K(mask))
+    for (i = 0; i < 5u; i++) {
+        t[i] = load(c, c->t_u32, sgpr_ptr(c, in->srsrc + i));
+    }
+    have = nz(c, U2(OpBitwiseOr, t[0], FIELD(1, 0, 0xffu)));
+    type = FIELD(3, 28, 0xfu);
+    msaa = B2(OpUGreaterThanEqual, type, K(14));
+    base = sel(c, msaa, K(0), FIELD(3, 12, 0xfu));
+    last = sel(c, msaa, K(0), FIELD(3, 16, 0xfu));
+    mip = ext2(c, GlslUMin, c->t_u32,
+               U2(OpIAdd, base, rd(c, 256u + in->addr_reg[0], 0)), K(15));
+    val[0] = U2(OpIAdd, U2(OpBitwiseOr,
+                           U2(OpShiftLeftLogical, FIELD(2, 0, 0xfffu), K(2)),
+                           FIELD(1, 30, 3u)), K(1));
+    val[1] = U2(OpIAdd, FIELD(2, 14, 0x3fffu), K(1));
+    val[2] = U2(OpIAdd, FIELD(4, 0, 0x1fffu), K(1));
+    val[3] = U2(OpIAdd, U2(OpISub, last, base), K(1));
+    /* A linear 2D image may carry its pitch in DEPTH. */
+    linear = op2(c, OpLogicalAnd, c->t_bool,
+                 B2(OpIEqual, FIELD(3, 20, 0x1fu), K(0)),
+                 op2(c, OpLogicalAnd, c->t_bool, B2(OpIEqual, type, K(9)),
+                     B2(OpUGreaterThan, val[2], val[0])));
+    val[2] = sel(c, linear, K(1), val[2]);
+    for (i = 0; i < 2u; i++) {
+        val[i] = ext2(c, GlslUMax, c->t_u32,
+                      U2(OpShiftRightLogical, val[i], mip), K(1));
+    }
+    for (i = 0; i < 4u; i++) {
+        if (in->dmask & (1u << i)) {
+            wr_v(c, in->vdata + n++, sel(c, have, val[i], K(0)));
+        }
+    }
+#undef FIELD
+    return true;
+}
+
+/*
+ * image_store to a 2D image from a vertex shader. Its texels are records like
+ * those of a typed buffer; the host stores the marked ones after the draw
+ * exactly as the interpreter's image_store does.
+ */
+static bool lower_image_store(SpvCtx *c, const RdnaInsn *in)
+{
+    RdnaSpirvModule *m = c->mod;
+    uint32_t x, y, width, height, index, base, ok, merge, data[4], i, n = 0;
+    uint16_t node[8];
+    int slot = -1;
+
+    if (!descriptor_nodes(c, in->srsrc, 8, node)) {
+        return false;
+    }
+    for (i = 0; i < m->nbuffers; i++) {
+        if (m->buffers[i].image && !memcmp(m->buffers[i].node, node, 8) &&
+            !memcmp(m->buffers[i].image_node, node + 4, 8)) {
+            slot = (int)i;
+        }
+    }
+    if (slot < 0) {
+        /* The format is told by the T#; ~0 keeps the slot from being shared. */
+        slot = claim_buffer_kind(c, in->srsrc, true, true, 0,
+                                 RDNA_SPIRV_NO_NODE, ~0u, true);
+        if (slot < 0) {
+            return false;
+        }
+        m->buffers[slot].image = true;
+        memcpy(m->buffers[slot].image_node, node + 4, 8);
+    }
+    x = rd(c, 256u + in->addr_reg[0], 0);
+    y = rd(c, 256u + in->addr_reg[1], 0);
+    for (i = 0; i < 4u; i++) {
+        data[i] = in->dmask & (1u << i)
+                  ? rd(c, 256u + ((in->vdata + n++) & 255u), 0) : K(0);
+    }
+    width = load(c, c->t_u32, sgpr_ptr(c, in->srsrc + 1u));
+    height = load(c, c->t_u32, sgpr_ptr(c, in->srsrc + 2u));
+    width = U2(OpIAdd, K(1), U2(OpBitwiseOr,
+               U2(OpShiftLeftLogical, U2(OpBitwiseAnd, height, K(0xfff)), K(2)),
+               U2(OpShiftRightLogical, width, K(30))));
+    height = U2(OpIAdd, K(1), U2(OpBitwiseAnd,
+                U2(OpShiftRightLogical, height, K(14)), K(0x3fff)));
+    index = U2(OpIAdd, U2(OpIMul, y, width), x);
+    ok = op2(c, OpLogicalAnd, c->t_bool,
+             op2(c, OpLogicalAnd, c->t_bool, B2(OpULessThan, x, width),
+                 B2(OpULessThan, y, height)),
+             B2(OpULessThan, index,
+                ubo_load(c, RDNA_SPIRV_UBO_BUFSIZE + (uint32_t)slot)));
+    merge = begin_if(c, op2(c, OpLogicalAnd, c->t_bool, ok, exec_bool(c)));
+    base = U2(OpIMul, index, K(RDNA_SPIRV_STORE_RECORD_DWORDS));
+    for (i = 0; i < 4u; i++) {
+        store(c, buffer_word(c, slot, U2(OpIAdd, base, K(i))), data[i]);
+    }
+    store(c, buffer_word(c, slot, U2(OpIAdd, base, K(4))), K(1));
+    end_if(c, merge);
+    return true;
+}
+
 static bool lower_image(SpvCtx *c, const RdnaInsn *in)
 {
     uint32_t coord[2], extra = 0, sampled, res, vec, ok = 0, i, k = 0, n = 0;
     int slot;
 
+    if (in->mem_op == RDNA_M_RESINFO) {
+        return lower_resinfo(c, in);
+    }
+    if (in->mem_op == RDNA_M_STORE && in->op == 8u && in->dim == 1u &&
+        c->stage == PROSPERO_STAGE_VS) {
+        return lower_image_store(c, in);
+    }
+
+    if (in->mem_op == RDNA_M_LOD) {
+        if (in->dim != 1u || c->stage != PROSPERO_STAGE_PS) {
+            return reject(c, "image_get_lod outside 2D pixel shader");
+        }
+        coord[0] = rd(c, 256u + in->addr_reg[0], 0);
+        coord[1] = rd(c, 256u + in->addr_reg[1], 0);
+        slot = claim_image(c, in);
+        if (slot < 0) {
+            return false;
+        }
+        sampled = load(c, c->t_sampled, c->v_image[slot]);
+        vec = op2(c, OpCompositeConstruct, c->t_vec2, as_f(c, coord[0]),
+                  as_f(c, coord[1]));
+        c->image_query = true;
+        res = new_id(c);
+        EMIT(&c->body, OpImageQueryLod, c->t_vec2, res, sampled, vec);
+        for (i = 0; i < 4u; i++) {
+            if (!(in->dmask & (1u << i))) {
+                continue;
+            }
+            wr_v(c, in->vdata + n++,
+                 i < 2u ? as_u(c, extract(c, c->t_f32, res, i)) : K(0));
+        }
+        return true;
+    }
     if (in->dim != 1u || in->img_gather || in->img_compare || in->img_offset ||
         in->img_deriv || in->mem_op != RDNA_M_LOAD ||
         (!in->img_sample && in->op != 0u)) {
-        return reject(c, "image operation");
+        static char why[96];
+
+        snprintf(why, sizeof(why), "image operation (op 0x%x mem %u dim %u%s%s"
+                 "%s%s%s)", in->op, in->mem_op, in->dim,
+                 in->img_sample ? " sample" : "", in->img_gather ? " gather" : "",
+                 in->img_compare ? " compare" : "",
+                 in->img_offset ? " offset" : "", in->img_deriv ? " deriv" : "");
+        return reject(c, why);
     }
     if (in->img_sample && in->lod_mode == RDNA_LOD_BIAS) {
         extra = rd(c, 256u + in->addr_reg[k++], 0);
@@ -1604,8 +2490,42 @@ static bool lower_interp(SpvCtx *c, const RdnaInsn *in)
 
 /* ------------------------------------------------------------- the program */
 
+/* VGPR[reg + index] for an index known only when the shader runs. */
+static uint32_t vgpr_ptr_at(SpvCtx *c, uint32_t reg, uint32_t index)
+{
+    return op2(c, OpAccessChain, c->t_ptr_fn_u32, c->v_vgpr,
+               U2(OpBitwiseAnd, U2(OpIAdd, K(reg & 255u), index), K(255u)));
+}
+
+static bool lower_movrel(SpvCtx *c, const RdnaInsn *in)
+{
+    uint32_t m0 = load(c, c->t_u32, sgpr_ptr(c, 124u)), di = m0, si = m0;
+    uint32_t val, ptr;
+
+    if (in->alu == RDNA_LANE_MOVRELSD_2) {
+        di = U2(OpBitwiseAnd, U2(OpShiftRightLogical, m0, K(16)), K(0x3ffu));
+        si = U2(OpBitwiseAnd, m0, K(0x3ffu));
+    }
+    val = rd(c, in->src[0], in->lit);       /* also checks the first register */
+    regs_flush(c);
+    if (in->alu != RDNA_LANE_MOVRELD) {
+        val = load(c, c->t_u32, vgpr_ptr_at(c, in->src[0] - 256u, si));
+    }
+    if (in->alu == RDNA_LANE_MOVRELS) {
+        wr_v(c, in->dst, val);
+        return true;
+    }
+    ptr = vgpr_ptr_at(c, in->dst, di);
+    store(c, ptr, sel(c, exec_bool(c), val, load(c, c->t_u32, ptr)));
+    regs_forget(c, REG_VGPR, REG_SCC);
+    return true;
+}
+
 static bool lower_lane(SpvCtx *c, const RdnaInsn *in)
 {
+    if (in->alu >= RDNA_LANE_MOVRELD) {
+        return lower_movrel(c, in);
+    }
     if (c->stage == PROSPERO_STAGE_CS) {
         return reject(c, "lane operation in compute");
     }
@@ -1624,16 +2544,8 @@ static bool lower_lane(SpvCtx *c, const RdnaInsn *in)
 
 static bool lower_insn(SpvCtx *c, const RdnaInsn *in)
 {
-    uint32_t i;
-
-    for (i = 0; i < 128u; i++) {        /* conditional writes at a join */
-        if (c->poison_end[i] && in->pc >= c->poison_end[i]) {
-            c->origin[i] = ORIGIN_NONE;
-            c->poison_end[i] = 0;
-        }
-    }
     c->cur_pc = in->pc;
-    if (in->dpp) {
+    if (in->dpp && in->kind != RDNA_K_VALU && in->kind != RDNA_K_VCMP) {
         return reject(c, "DPP");
     }
     switch (in->kind) {
@@ -1641,8 +2553,14 @@ static bool lower_insn(SpvCtx *c, const RdnaInsn *in)
     case RDNA_K_ENDPGM:         /* block terminators are emitted by caller */
     case RDNA_K_BRANCH:
         return true;
-    case RDNA_K_SALU:
-        return lower_salu(c, in);
+    case RDNA_K_SALU: {
+        bool ok = lower_salu(c, in);
+
+        if (in->writes_scc || in->saveexec) {
+            c->scc_node = ORIGIN_NONE;
+        }
+        return ok;
+    }
     case RDNA_K_SCMP: {
         uint32_t a = rd(c, in->src[0], in->lit);
         uint32_t b = rd(c, in->src[1], in->lit);
@@ -1659,6 +2577,17 @@ static bool lower_insn(SpvCtx *c, const RdnaInsn *in)
             return reject(c, "scalar compare predicate");
         }
         store(c, c->v_scc, from_bool(c, res));
+        c->scc_node = ORIGIN_NONE;
+        if (!(in->src_wide & 3u) && in->cmp_type != RDNA_T_U64) {
+            int na = operand_node(c, in->src[0], in->lit);
+            int nb = na < 0 ? na : operand_node(c, in->src[1], in->lit);
+
+            if (nb >= 0) {
+                c->scc_node = (int16_t)computed_node(
+                    c, RDNA_NODE_CMP, na, nb, RDNA_SPIRV_NO_NODE,
+                    in->alu | (uint32_t)in->cmp_type << 8);
+            }
+        }
         return true;
     }
     case RDNA_K_VALU:
@@ -1694,6 +2623,8 @@ static bool lower_insn(SpvCtx *c, const RdnaInsn *in)
         }
         return true;
     }
+    case RDNA_K_SWAPPC:         /* sled jump, checked by sled_exit() */
+        return true;
     case RDNA_K_BARRIER:
         return reject(c, "barrier");
     case RDNA_K_FLAT:
@@ -1707,6 +2638,67 @@ static bool lower_insn(SpvCtx *c, const RdnaInsn *in)
         return reject(c, msg);
     }
     }
+}
+
+/*
+ * A computed delay: S_SWAPPC_B64 without a link register jumps through a table
+ * into the instructions right after it, which only sleep or branch forward to
+ * one common exit. Every target inside that sled behaves like a jump to the
+ * exit. Returns the exit's instruction index, or 0 if the code has another
+ * shape. Sled instructions are one dword each, so every dword-aligned address
+ * in it starts an instruction.
+ */
+static uint32_t sled_exit(const RdnaInsn *insns, uint32_t n, uint32_t at)
+{
+    uint32_t exit = at + 1u, k;
+
+    if (insns[at].dst != 125u /* null */) {
+        return 0;
+    }
+    while (exit < n && insns[exit].len == 1u &&
+           (insns[exit].kind == RDNA_K_NOP ||
+            (insns[exit].kind == RDNA_K_BRANCH &&
+             insns[exit].alu == RDNA_BR_ALWAYS && insns[exit].simm >= 0))) {
+        exit++;
+    }
+    if (exit == n) {
+        return 0;
+    }
+    for (k = at + 1u; k < exit; k++) {
+        if (insns[k].kind == RDNA_K_BRANCH &&
+            (int64_t)insns[k].pc + 1 + insns[k].simm > insns[exit].pc) {
+            return 0;
+        }
+    }
+    return exit;
+}
+
+/* Whether the S_SWAPPC_B64 target lies in the sled [first, exit]. */
+static uint32_t sled_target_ok(SpvCtx *c, const RdnaInsn *in,
+                               uint32_t first_pc, uint32_t exit_pc)
+{
+    uint64_t first = c->opt->pgm_addr + (uint64_t)first_pc * 4u;
+    uint32_t delta = U2(OpISub, rd(c, in->src[0], in->lit),
+                        K((uint32_t)first));
+    uint32_t ok = op2(c, OpLogicalAnd, c->t_bool,
+                      B2(OpULessThanEqual, delta,
+                         K((exit_pc - first_pc) * 4u)),
+                      B2(OpIEqual, U2(OpBitwiseAnd, delta, K(3)), K(0)));
+
+    return op2(c, OpLogicalAnd, c->t_bool, ok,
+               B2(OpIEqual, rd_hi(c, in->src[0]),
+                  K((uint32_t)(first >> 32))));
+}
+
+/* Report a dispatch the host must not trust (RDNA_SPIRV_BIND_STATUS). */
+static void set_status(SpvCtx *c, uint32_t bad)
+{
+    uint32_t merge = begin_if(c, bad), status = new_id(c);
+
+    EMIT(&c->body, OpAccessChain, c->t_ptr_ssbo_u32, status, c->v_status,
+         K(0), K(0));
+    store(c, status, K(1));
+    end_if(c, merge);
 }
 
 /* Forget what is known about every SGPR an instruction writes. */
@@ -1751,16 +2743,63 @@ static void forget_writes(SpvCtx *c, const RdnaInsn *in)
     }
 }
 
+static bool same_origin(const SpvCtx *c, uint32_t reg, int16_t a, int16_t b)
+{
+    if (a == b) {
+        return true;
+    }
+    if (a == ORIGIN_USER && b >= 0) {
+        const RdnaSpirvNode *n = &c->mod->nodes[b];
+        return n->kind == RDNA_NODE_USER && n->value == reg - c->user_base;
+    }
+    if (b == ORIGIN_USER && a >= 0) {
+        const RdnaSpirvNode *n = &c->mod->nodes[a];
+        return n->kind == RDNA_NODE_USER && n->value == reg - c->user_base;
+    }
+    return false;
+}
+
+static void propagate_origin(SpvCtx *c, int16_t *blk_origin,
+                             int16_t *blk_add_node, uint32_t *blk_add_cv,
+                             bool *blk_reached, uint32_t succ)
+{
+    int16_t *dst = blk_origin + succ * 128u;
+    uint32_t r;
+
+    c->blk_exec[succ] = exec_full(c) &&
+                        (!blk_reached[succ] || c->blk_exec[succ]);
+    if (!blk_reached[succ]) {
+        memcpy(dst, c->origin, sizeof(c->origin));
+        blk_add_node[succ] = c->last_add_node;
+        blk_add_cv[succ] = c->last_add_cv;
+        blk_reached[succ] = true;
+        return;
+    }
+    for (r = 0; r < 128u; r++) {
+        if (!same_origin(c, r, dst[r], c->origin[r])) {
+            dst[r] = ORIGIN_NONE;
+        }
+    }
+    if (blk_add_node[succ] != c->last_add_node ||
+        blk_add_cv[succ] != c->last_add_cv) {
+        blk_add_node[succ] = ORIGIN_NONE;
+    }
+}
+
 /* Condition under which a branch is taken. */
 static uint32_t branch_cond(SpvCtx *c, uint32_t kind)
 {
-    uint32_t var = (kind == RDNA_BR_SCC0 || kind == RDNA_BR_SCC1) ? c->v_scc
-                   : (kind == RDNA_BR_VCCZ || kind == RDNA_BR_VCCNZ)
-                   ? c->v_vcc : c->v_exec;
     bool when_set = kind == RDNA_BR_SCC1 || kind == RDNA_BR_VCCNZ ||
                     kind == RDNA_BR_EXECNZ;
-    uint32_t v = load(c, c->t_u32, var);
+    uint32_t v;
 
+    if (kind == RDNA_BR_SCC0 || kind == RDNA_BR_SCC1) {
+        v = load(c, c->t_u32, c->v_scc);
+    } else if (kind == RDNA_BR_VCCZ || kind == RDNA_BR_VCCNZ) {
+        v = U2(OpBitwiseAnd, load(c, c->t_u32, sgpr_ptr(c, 106u)), K(1));
+    } else {
+        v = load(c, c->t_u32, c->v_exec);
+    }
     return B2(when_set ? OpINotEqual : OpIEqual, v, K(0));
 }
 
@@ -1877,6 +2916,9 @@ static void finish_module(SpvCtx *c, uint32_t main_id, uint32_t model,
     if (c->image_query) {
         EMIT(&c->hdr, OpCapability, 50 /* ImageQuery */);
     }
+    if (c->subgroup_quad) {
+        EMIT(&c->hdr, OpCapability, 68 /* GroupNonUniformQuad */);
+    }
     push(&c->hdr, ((2u + 4u) << 16) | OpExtInstImport);
     push(&c->hdr, c->glsl);
     push_string(&c->hdr, "GLSL.std.450");   /* 13 bytes = 4 words */
@@ -1898,7 +2940,8 @@ static void finish_module(SpvCtx *c, uint32_t main_id, uint32_t model,
         }
     }
 
-    out->count = c->hdr.cnt + c->dec.cnt + c->types.cnt + c->body.cnt;
+    out->count = c->hdr.cnt + c->dec.cnt + c->types.cnt + c->ptrs.cnt +
+                 c->body.cnt;
     out->capacity = out->count;
     out->words = g_new(uint32_t, out->count);
     memcpy(out->words, c->hdr.w, c->hdr.cnt * 4u);
@@ -1907,7 +2950,12 @@ static void finish_module(SpvCtx *c, uint32_t main_id, uint32_t model,
     off += c->dec.cnt;
     memcpy(out->words + off, c->types.w, c->types.cnt * 4u);
     off += c->types.cnt;
-    memcpy(out->words + off, c->body.w, c->body.cnt * 4u);
+    memcpy(out->words + off, c->body.w, c->ptrs_at * 4u);
+    off += c->ptrs_at;
+    memcpy(out->words + off, c->ptrs.w, c->ptrs.cnt * 4u);
+    off += c->ptrs.cnt;
+    memcpy(out->words + off, c->body.w + c->ptrs_at,
+           (c->body.cnt - c->ptrs_at) * 4u);
 }
 
 static void free_sections(SpvCtx *c)
@@ -1916,6 +2964,14 @@ static void free_sections(SpvCtx *c)
     g_free(c->dec.w);
     g_free(c->types.w);
     g_free(c->body.w);
+    g_free(c->ptrs.w);
+    g_free(c->blk_exec);
+    if (c->k_u32) {
+        g_hash_table_destroy(c->k_u32);
+    }
+    if (c->k_f32) {
+        g_hash_table_destroy(c->k_f32);
+    }
 }
 
 bool rdna_spirv_compile(const uint32_t *code, uint32_t nwords,
@@ -1924,16 +2980,19 @@ bool rdna_spirv_compile(const uint32_t *code, uint32_t nwords,
 {
     g_autofree RdnaInsn *insns = NULL;
     g_autofree int32_t *block_of_pc = NULL;
-    g_autofree uint32_t *cond_end = NULL;
     g_autofree bool *leader = NULL;
     g_autofree uint32_t *target_of = NULL;
+    g_autofree int16_t *blk_origin = NULL;
+    g_autofree int16_t *blk_add_node = NULL;
+    g_autofree uint32_t *blk_add_cv = NULL;
+    g_autofree bool *blk_reached = NULL;
     ProsperoShaderStage stage = opt->stage;
     SpvCtx ctx = { 0 }, *c = &ctx;
     uint32_t t_arr_sgpr, t_arr_vgpr, t_arr_ubo, t_rtarr, t_ubo;
     uint32_t t_ptr_fn_sgpr, t_ptr_fn_vgpr, t_ptr_ubo, t_fn;
     uint32_t t_ptr_in_u32, t_ptr_in_uvec3, t_ptr_in_bool, t_ptr_out_f32;
     uint32_t null_sgpr, null_vgpr, main_id, entry, nblocks = 0, merge = 0;
-    uint32_t loop_head = 0, loop_cont = 0, loop_merge = 0;
+    uint32_t loop_head = 0, loop_cont = 0, loop_merge = 0, cur_blk = 0;
     uint32_t modes[16], nmodes = 0, max_user, i, k;
     bool block_open = false, ok = true;
     int n;
@@ -1956,7 +3015,6 @@ bool rdna_spirv_compile(const uint32_t *code, uint32_t nwords,
 
     /* Split into basic blocks. */
     leader = g_new0(bool, n);
-    cond_end = g_new0(uint32_t, n);
     target_of = g_new0(uint32_t, n);
     block_of_pc = g_new(int32_t, nwords);
     memset(block_of_pc, 0xff, sizeof(int32_t) * nwords);
@@ -1974,21 +3032,25 @@ bool rdna_spirv_compile(const uint32_t *code, uint32_t nwords,
             leader[k] = true;
             target_of[i] = k;
             if (k <= i) {
-                if (stage != PROSPERO_STAGE_CS) {
-                    snprintf(err, err_len, "SPIR-V: loop at +0x%x",
-                             in->pc * 4u);
-                    return false;
-                }
                 out->has_loop = true;
-            } else {
-                uint32_t m;
-                for (m = i + 1u; m < k; m++) {
-                    cond_end[m] = MAX(cond_end[m], insns[k].pc);
-                }
             }
         }
-        if ((in->kind == RDNA_K_BRANCH || in->kind == RDNA_K_ENDPGM) &&
-            i + 1u < (uint32_t)n) {
+        if (in->kind == RDNA_K_SWAPPC) {
+            uint64_t first = opt->pgm_addr + (uint64_t)(in->pc + 1u) * 4u;
+
+            k = stage == PROSPERO_STAGE_CS ? sled_exit(insns, n, i) : 0;
+            if (!k || (first >> 32) !=
+                      ((first + (insns[k].pc - in->pc) * 4u) >> 32)) {
+                snprintf(err, err_len,
+                         "SPIR-V: indirect S_SWAPPC_B64 branch");
+                return false;
+            }
+            leader[k] = true;
+            target_of[i] = k;
+            out->has_loop = true;       /* the host then checks the status */
+        }
+        if ((in->kind == RDNA_K_BRANCH || in->kind == RDNA_K_ENDPGM ||
+             in->kind == RDNA_K_SWAPPC) && i + 1u < (uint32_t)n) {
             leader[i + 1u] = true;
         }
     }
@@ -2001,6 +3063,7 @@ bool rdna_spirv_compile(const uint32_t *code, uint32_t nwords,
     c->opt = opt;
     c->mod = out;
     c->stage = stage;
+    c->straight = nblocks == 1u;
     max_user = stage == PROSPERO_STAGE_CS ? 16u : RDNA_SPIRV_MAX_USER;
     c->user_sgprs = ((opt->rsrc2 >> 1) & 0x1fu) |
                     (((opt->rsrc2 >> 27) & 1u) << 5);
@@ -2068,7 +3131,7 @@ bool rdna_spirv_compile(const uint32_t *code, uint32_t nwords,
     decorate(c, c->v_ubo, DecSet, opt->set);
     decorate(c, c->v_ubo, DecBinding, RDNA_SPIRV_BIND_UBO);
     declare_var(&c->types, t_ptr_ubo, c->v_ubo, ScUniform);
-    if (out->has_loop) {
+    if (out->has_loop && stage == PROSPERO_STAGE_CS) {
         c->v_status = new_id(c);
         decorate(c, c->v_status, DecSet, opt->set);
         decorate(c, c->v_status, DecBinding, RDNA_SPIRV_BIND_STATUS);
@@ -2119,9 +3182,10 @@ bool rdna_spirv_compile(const uint32_t *code, uint32_t nwords,
     EMIT(&c->body, OpLabel, entry);
     c->v_sgpr = new_id(c);
     c->v_vgpr = new_id(c);
-    c->v_scc = new_id(c);
-    c->v_vcc = new_id(c);
-    c->v_exec = new_id(c);
+    c->reg_ids = c->next_id;
+    c->next_id += REG_SLOTS;
+    c->v_scc = c->reg_ids + REG_SCC;
+    c->v_exec = c->reg_ids + REG_EXEC;
     c->v_pc = new_id(c);
     c->v_alive = new_id(c);
     c->v_iter = new_id(c);
@@ -2130,13 +3194,12 @@ bool rdna_spirv_compile(const uint32_t *code, uint32_t nwords,
     EMIT(&c->body, OpVariable, t_ptr_fn_vgpr, c->v_vgpr, ScFunction,
          null_vgpr);
     declare_var(&c->body, c->t_ptr_fn_u32, c->v_scc, ScFunction);
-    declare_var(&c->body, c->t_ptr_fn_u32, c->v_vcc, ScFunction);
     declare_var(&c->body, c->t_ptr_fn_u32, c->v_exec, ScFunction);
     declare_var(&c->body, c->t_ptr_fn_u32, c->v_pc, ScFunction);
     declare_var(&c->body, c->t_ptr_fn_u32, c->v_alive, ScFunction);
     declare_var(&c->body, c->t_ptr_fn_u32, c->v_iter, ScFunction);
+    c->ptrs_at = c->body.cnt;
     store(c, c->v_scc, K(0));
-    store(c, c->v_vcc, K(0));
     store(c, c->v_exec, K(1));
     store(c, c->v_pc, K(0));
     store(c, c->v_alive, K(0));
@@ -2197,32 +3260,64 @@ bool rdna_spirv_compile(const uint32_t *code, uint32_t nwords,
         loop_head = new_id(c);
         loop_cont = new_id(c);
         loop_merge = new_id(c);
+        regs_flush(c);
+        regs_forget(c, 0, REG_SLOTS);
         EMIT(&c->body, OpBranch, loop_head);
         EMIT(&c->body, OpLabel, loop_head);
         EMIT(&c->body, OpLoopMerge, loop_merge, loop_cont, 0);
         EMIT(&c->body, OpBranch, body);
         EMIT(&c->body, OpLabel, body);
     }
+    blk_origin = g_new(int16_t, (size_t)nblocks * 128u);
+    blk_add_node = g_new(int16_t, nblocks);
+    blk_add_cv = g_new0(uint32_t, nblocks);
+    blk_reached = g_new0(bool, nblocks);
+    memcpy(blk_origin, c->origin, sizeof(c->origin));
+    blk_add_node[0] = ORIGIN_NONE;
+    c->scc_node = ORIGIN_NONE;
+    blk_reached[0] = true;
+    c->blk_exec = g_new0(bool, nblocks);
+    c->blk_exec[0] = true;
+
     for (i = 0; ok && i < (uint32_t)n; i++) {
         const RdnaInsn *in = &insns[i];
         uint32_t blk;
 
         if (leader[i]) {
             uint32_t j, m;
+            bool full;
+
+            c->scc_node = ORIGIN_NONE;
+            blk = (uint32_t)block_of_pc[in->pc];
+            cur_blk = blk;
+            if (blk_reached[blk]) {
+                memcpy(c->origin, blk_origin + blk * 128u, sizeof(c->origin));
+                c->last_add_node = blk_add_node[blk];
+                c->last_add_cv = blk_add_cv[blk];
+            } else {
+                for (j = 0; j < 128u; j++) {
+                    c->origin[j] = ORIGIN_NONE;
+                }
+                c->last_add_node = ORIGIN_NONE;
+            }
+            full = blk_reached[blk] && c->blk_exec[blk];
             /* Registers a loop rewrites are unknown from its header on. */
             for (j = i; j < (uint32_t)n; j++) {
                 if (insns[j].kind == RDNA_K_BRANCH && target_of[j] == i) {
                     for (m = i; m <= j; m++) {
                         forget_writes(c, &insns[m]);
                     }
+                    c->last_add_node = ORIGIN_NONE;
+                    full = false;
                 }
             }
-            blk = (uint32_t)block_of_pc[in->pc];
             merge = begin_if(c, B2(OpIEqual, load(c, c->t_u32, c->v_pc),
                                    K(blk)));
+            if (full) {
+                c->reg.val[REG_EXEC] = K(1);
+            }
             block_open = true;
         }
-        c->cond_end = cond_end[i];
         ok = lower_insn(c, in);
         if (ok && (i + 1u == (uint32_t)n || leader[i + 1u])) {
             uint32_t next = i + 1u < (uint32_t)n
@@ -2230,8 +3325,34 @@ bool rdna_spirv_compile(const uint32_t *code, uint32_t nwords,
                             : nblocks;
             uint32_t pc_val;
 
+            if (blk_reached[cur_blk]) {
+                if (in->kind == RDNA_K_BRANCH || in->kind == RDNA_K_SWAPPC) {
+                    uint32_t tgt =
+                        (uint32_t)block_of_pc[insns[target_of[i]].pc];
+                    if (tgt > cur_blk) {
+                        propagate_origin(c, blk_origin, blk_add_node,
+                                         blk_add_cv, blk_reached, tgt);
+                    }
+                    if (in->kind == RDNA_K_BRANCH &&
+                        in->alu != RDNA_BR_ALWAYS && next < nblocks) {
+                        propagate_origin(c, blk_origin, blk_add_node,
+                                         blk_add_cv, blk_reached, next);
+                    }
+                } else if (in->kind != RDNA_K_ENDPGM && next < nblocks) {
+                    propagate_origin(c, blk_origin, blk_add_node,
+                                     blk_add_cv, blk_reached, next);
+                }
+            }
             if (in->kind == RDNA_K_ENDPGM) {
                 pc_val = K(nblocks);
+            } else if (in->kind == RDNA_K_SWAPPC) {
+                uint32_t inside = sled_target_ok(c, in, in->pc + 1u,
+                                                 insns[target_of[i]].pc);
+
+                set_status(c, op1(c, OpLogicalNot, c->t_bool, inside));
+                pc_val = sel(c, inside,
+                             K(block_of_pc[insns[target_of[i]].pc]),
+                             K(nblocks));
             } else if (in->kind == RDNA_K_BRANCH) {
                 uint32_t tgt = (uint32_t)block_of_pc[insns[target_of[i]].pc];
                 pc_val = in->alu == RDNA_BR_ALWAYS
@@ -2253,7 +3374,7 @@ bool rdna_spirv_compile(const uint32_t *code, uint32_t nwords,
         goto done;
     }
     if (out->has_loop) {
-        uint32_t iter, more, over, over_merge, status;
+        uint32_t iter, more;
 
         EMIT(&c->body, OpBranch, loop_cont);
         EMIT(&c->body, OpLabel, loop_cont);
@@ -2264,13 +3385,11 @@ bool rdna_spirv_compile(const uint32_t *code, uint32_t nwords,
                    B2(OpULessThan, iter, K(SPV_LOOP_BUDGET)));
         EMIT(&c->body, OpBranchConditional, more, loop_head, loop_merge);
         EMIT(&c->body, OpLabel, loop_merge);
-        over = B2(OpULessThan, load(c, c->t_u32, c->v_pc), K(nblocks));
-        over_merge = begin_if(c, over);
-        status = new_id(c);
-        EMIT(&c->body, OpAccessChain, c->t_ptr_ssbo_u32, status, c->v_status,
-             K(0), K(0));
-        store(c, status, K(1));
-        end_if(c, over_merge);
+        regs_forget(c, 0, REG_SLOTS);
+        if (stage == PROSPERO_STAGE_CS) {
+            set_status(c, B2(OpULessThan, load(c, c->t_u32, c->v_pc),
+                             K(nblocks)));
+        }
     }
 
     if (c->smooth_mask & out->flat_mask) {
@@ -2292,6 +3411,12 @@ bool rdna_spirv_compile(const uint32_t *code, uint32_t nwords,
         } else if (c->linear_mask & (1u << i)) {
             EMIT(&c->dec, OpDecorate, c->v_param[i], DecNoPerspective);
         }
+    }
+    /* Any BUFLOAD used to resolve a pointer/descriptor must be read-only. */
+    if (bufload_from_written(out)) {
+        snprintf(err, err_len, "SPIR-V: descriptor loaded from written buffer");
+        ok = false;
+        goto done;
     }
     /* Unwritten buffers must say so: graphics stages have no store feature. */
     for (i = 0; i < out->nbuffers; i++) {

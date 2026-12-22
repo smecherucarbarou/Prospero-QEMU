@@ -65,6 +65,8 @@
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "hw/i386/prospero.h"
+#include "acv.h"
+#include "gpu_vcn.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(ProsperoGpu, PROSPERO_GPU)
 
@@ -118,6 +120,7 @@ struct ProsperoGpu {
     bool synthetic_engines;
     ProsperoGpuEngine *engine;
     QEMUTimer *dcn_irq_timers[4];
+    ProsperoAcv *acv;
 };
 
 static void gpu_note(ProsperoGpu *s, uint8_t bar, hwaddr off, uint64_t v,
@@ -150,6 +153,9 @@ static uint64_t gpu_regs_read(void *opaque, hwaddr off, unsigned size)
     if (off >= PROSPERO_DCN_FIRST && off < PROSPERO_DCN_END) {
         v = prospero_dcn_read(s->dcn, off, v);
     }
+    if (prospero_acv_owns(off >> 2)) {
+        v = prospero_acv_read(s->acv, off >> 2, v);
+    }
     s->reads++;
     gpu_note(s, 5, off, v, false);
     return v;
@@ -176,6 +182,27 @@ static void gpu_vm_invalidate(ProsperoGpu *s, uint32_t idx, uint32_t v)
 static const uint32_t cp_ic_op_cntl[] = { 0xf843, 0xf847, 0xf84b, 0xf84f };
 /* Dword index of RLC_SAFE_MODE (BAR5 + 0x3b014): bit 0 = CMD, bit 1 = MESSAGE. */
 #define RLC_SAFE_MODE_IDX 0xec05u
+
+/*
+ * VCN 2.0 VCPU boot handshake (AMD vcn_2_0_0 headers, segment 1 = 0x7e00).
+ * The driver clears UVD_STATUS, enables the VCPU clock, releases
+ * VCPU_SOFT_RESET and waits for VCPU_REPORT.  No VCN firmware runs; the
+ * command rings are retired without codec output in gpu_vcn.c.
+ */
+#define UVD_VCPU_CNTL_IDX   0x8058u
+#define UVD_SOFT_RESET_IDX  0x8060u
+#define UVD_STATUS_IDX      0x806fu
+
+static void gpu_vcn_write(ProsperoGpu *s, uint32_t idx, uint32_t v, uint32_t old)
+{
+    if (idx == UVD_SOFT_RESET_IDX && (old & BIT(3)) && !(v & BIT(3)) &&
+        (s->regs[UVD_VCPU_CNTL_IDX] & BIT(9))) {
+        s->regs[UVD_STATUS_IDX] |= BIT(1);
+        qemu_log_mask(LOG_UNIMP, "prospero-gpu: VCN VCPU report set; "
+                      "codec firmware is not executed\n");
+    }
+    prospero_vcn_write(s->regs, idx);
+}
 
 static void gpu_cp_icache(ProsperoGpu *s, uint32_t idx, uint32_t v)
 {
@@ -213,12 +240,16 @@ static void gpu_regs_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     gpu_note(s, 5, off, v, true);
     gpu_vm_invalidate(s, off >> 2, v);
     gpu_cp_icache(s, off >> 2, v);
+    gpu_vcn_write(s, off >> 2, v, old);
     if ((off >> 2) == RLC_SAFE_MODE_IDX) {
         s->regs[RLC_SAFE_MODE_IDX] = (v & 1u) ? 2u : 0u;
     }
     if ((off >> 2) == 0x27e1u) {
         /* GCR_PIO_CNTL (BAR5+0x9f84): bit 31 = READY, bit 30 = RSP_DONE. */
         s->regs[0x27e1u] |= 0xc0000000u;
+    }
+    if (prospero_acv_owns(off >> 2)) {
+        prospero_acv_write(s->acv, off >> 2, v);
     }
     prospero_gpu_engine_write(s->engine, off, old);
 }
@@ -243,6 +274,9 @@ static void gpu_db_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 
     s->doorbells++;
     gpu_note(s, 2, off, v, true);
+    if (prospero_acv_doorbell(s->acv, off, v, size)) {
+        return;
+    }
     prospero_gpu_engine_doorbell(s->engine, off, v, size);
 }
 
@@ -280,6 +314,7 @@ static void gpu_realize(PCIDevice *pdev, Error **errp)
         return;
     }
     s->engine = prospero_gpu_engine_create(pdev, s->regs, s->synthetic_engines);
+    s->acv = prospero_acv_create(s->regs, s->engine);
     s->dcn = prospero_dcn_create(pdev, s->regs, s->dcn_otg_start,
                                 s->dcn_flip_due, s->dcn_flip_addr,
                                 s->dcn_irq_timers, s->engine);
@@ -295,7 +330,9 @@ static void gpu_reset(DeviceState *dev)
     s->regs[0x263e] = 0x00000044u;
     /* GCR_PIO_CNTL (0x27e1, BAR5+0x9f84): bit 31 = READY, bit 30 = RSP_DONE. */
     s->regs[0x27e1] = 0xc0000000u;
+    prospero_vcn_reset(true);
     prospero_dcn_reset(s->dcn);
+    prospero_acv_reset(s->acv);
     prospero_gpu_engine_reset(s->engine);
 }
 
@@ -320,6 +357,11 @@ static char *gpu_get_register_state(Object *obj, Error **errp)
     }
     g_string_append(g, "]");
     return g_string_free(g, false);
+}
+
+static char *gpu_get_acv(Object *obj, Error **errp)
+{
+    return prospero_acv_state(PROSPERO_GPU(obj)->acv);
 }
 
 static char *gpu_get_scanout(Object *obj, Error **errp)
@@ -356,14 +398,13 @@ static char *gpu_get_log(Object *obj, Error **errp)
 
 static int gpu_post_load(void *opaque, int version_id)
 {
-    prospero_dcn_restore(((ProsperoGpu *)opaque)->dcn);
-    return 0;
+    return prospero_dcn_restore(((ProsperoGpu *)opaque)->dcn, version_id >= 6);
 }
 
 static const VMStateDescription vmstate_gpu = {
     .name = TYPE_PROSPERO_GPU,
-    .version_id = 4,
-    .minimum_version_id = 4,
+    .version_id = 6,
+    .minimum_version_id = 5,
     .post_load = gpu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, ProsperoGpu),
@@ -374,6 +415,10 @@ static const VMStateDescription vmstate_gpu = {
         VMSTATE_TIMER_PTR_ARRAY(dcn_irq_timers, ProsperoGpu, 4),
         VMSTATE_STRUCT_POINTER(engine, ProsperoGpu,
                                vmstate_prospero_gpu_engine, ProsperoGpuEngine),
+        VMSTATE_STRUCT_POINTER(acv, ProsperoGpu, vmstate_prospero_acv,
+                               ProsperoAcv),
+        VMSTATE_STRUCT_POINTER_V(dcn, ProsperoGpu, 6,
+                                 vmstate_prospero_dcn_flip_vmids, ProsperoDcn),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -400,6 +445,7 @@ static void gpu_class_init(ObjectClass *klass, const void *data)
     device_class_set_props(dc, gpu_props);
     object_class_property_add_str(klass, "access-log", gpu_get_log, NULL);
     object_class_property_add_str(klass, "scanout", gpu_get_scanout, NULL);
+    object_class_property_add_str(klass, "acv-state", gpu_get_acv, NULL);
     object_class_property_add_str(klass, "command-state", gpu_get_engine, NULL);
     object_class_property_add_str(klass, "register-state", gpu_get_register_state, NULL);
 }

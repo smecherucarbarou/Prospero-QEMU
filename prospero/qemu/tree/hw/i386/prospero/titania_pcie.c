@@ -46,6 +46,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/units.h"
 #include "qapi/error.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_bus.h"
@@ -339,16 +340,43 @@ static void titania_realize(PCIDevice *pd, Error **errp)
 
 
 /* Queue state of an enabled controller (QEMU patch 0015). */
+static bool nvme_queue_blob_bounded(void *opaque, int version_id)
+{
+    NvmeCtrl *n = opaque;
+
+    /*
+     * The NMG1 encoding has 16-bit queue and queued-event counts, and
+     * an 8-bit outstanding AER count. Even at their maxima the packed
+     * header, 25-byte CQ, 22-byte SQ and 4-byte event records fit here.
+     * Check before VMState allocates the incoming variable-size field.
+     */
+    return n->mig_blob_len <= 4 * MiB;
+}
+
+static bool nvme_queues_pre_save(void *opaque, Error **errp)
+{
+    if (!nvme_mig_pre_save(opaque, errp)) {
+        return false;
+    }
+    if (!nvme_queue_blob_bounded(opaque, 1)) {
+        nvme_mig_post_save(opaque);
+        error_setg(errp, "nvme: checkpoint queue state exceeds 4 MiB");
+        return false;
+    }
+    return true;
+}
+
 static const VMStateDescription vmstate_titania_f0_queues = {
     .name = TYPE_PROSPERO_TITANIA_F0 "/nvme-queues",
     .version_id = 1,
     .minimum_version_id = 1,
     .needed = nvme_mig_needed,
-    .pre_save_errp = nvme_mig_pre_save,
+    .pre_save_errp = nvme_queues_pre_save,
     .post_save = nvme_mig_post_save,
     .post_load_errp = nvme_mig_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(mig_blob_len, NvmeCtrl),
+        VMSTATE_VALIDATE("nvme-queue-blob-size", nvme_queue_blob_bounded),
         VMSTATE_VBUFFER_ALLOC_UINT32(mig_blob, NvmeCtrl, 0, NULL,
                                      mig_blob_len),
         VMSTATE_END_OF_LIST()
@@ -391,20 +419,16 @@ static const VMStateDescription vmstate_titania_openfw = {
     },
 };
 
-static bool titania_pre_save(void *opaque, Error **errp)
-{
-    return titania_ftl_pre_save(&((ProsperoTitaniaF0 *)opaque)->native_ftl, errp);
-}
-
 static const VMStateDescription vmstate_titania_f0 = {
     .name = TYPE_PROSPERO_TITANIA_F0,
-    .version_id = 1,
-    .minimum_version_id = 1,
-    .pre_save_errp = titania_pre_save,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, NvmeCtrl),
         VMSTATE_MSIX(parent_obj, NvmeCtrl),
         VMSTATE_BUFFER_UNSAFE(bar, NvmeCtrl, 1, sizeof(NvmeBar)),
+        VMSTATE_STRUCT(native_ftl, ProsperoTitaniaF0, 2,
+                       vmstate_titania_native_ftl, TitaniaFtl),
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {
@@ -640,11 +664,12 @@ static const VMStateDescription vmstate_switchtec_queues = {
     .version_id = 1,
     .minimum_version_id = 1,
     .needed = nvme_mig_needed,
-    .pre_save_errp = nvme_mig_pre_save,
+    .pre_save_errp = nvme_queues_pre_save,
     .post_save = nvme_mig_post_save,
     .post_load_errp = nvme_mig_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(mig_blob_len, NvmeCtrl),
+        VMSTATE_VALIDATE("nvme-queue-blob-size", nvme_queue_blob_bounded),
         VMSTATE_VBUFFER_ALLOC_UINT32(mig_blob, NvmeCtrl, 0, NULL, mig_blob_len),
         VMSTATE_END_OF_LIST()
     },

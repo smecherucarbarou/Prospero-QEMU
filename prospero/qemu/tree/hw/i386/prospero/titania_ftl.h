@@ -18,6 +18,8 @@ typedef struct TitaniaFtl {
     uint64_t generation;
     uint64_t capacity[3];
     uint32_t geometry;
+    uint8_t migration_has_media;
+    uint8_t migration_fingerprint[32];
 } TitaniaFtl;
 
 TitaniaFtl *prospero_titania_native_ftl(NvmeCtrl *n);
@@ -27,7 +29,7 @@ bool titania_ftl_identify(NvmeCtrl *n, NvmeRequest *req, uint16_t *status);
 bool titania_ftl_io(NvmeCtrl *n, NvmeRequest *req, uint16_t *status);
 void titania_ftl_reset(TitaniaFtl *s);
 void titania_ftl_transport_stop(TitaniaFtl *s);
-bool titania_ftl_pre_save(TitaniaFtl *s, Error **errp);
+extern const VMStateDescription vmstate_titania_native_ftl;
 /* MP4 storage handoff: a read-only view of the same mounted virtual medium.
  * -ENODEV means the optional native model is absent; other errors mean that
  * a configured medium is not available. No mount/readiness transition here. */

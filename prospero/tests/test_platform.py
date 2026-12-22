@@ -163,6 +163,18 @@ class PlatformTests(unittest.TestCase):
         self.assertRegex(text, r'summary-milestone name=wrong-signature .*hits=0 ')
         self.assertEqual((self.tmp / 'console.log').read_bytes(), b'TABCD')
 
+    def test_amd_intpend_msr_reads_zero_without_gp(self):
+        # 07.00's idle loop (FreeBSD AMD C1E workaround) reads C001_0055;
+        # a #GP there killed every vCPU (gen3-acv-14, gen3-full-01).
+        binary = build_guest(self.tmp, 'msr_intpend.S')
+        g = Guest(['-M', 'prospero,titania=uart', '-m', '256M', '-kernel', str(binary),
+                   '-chardev', f'file,id=uart,path={self.tmp / "console.log"}'], self.tmp)
+        try:
+            self.assertEqual(g.run_until_stopped(), 'paused')
+        finally:
+            g.close()
+        self.assertEqual((self.tmp / 'console.log').read_bytes(), b'I')
+
     def test_monitor_memory_values_are_bounded_and_do_not_change_execution(self):
         binary = build_guest(self.tmp, 'monitor_memory.S')
         nm = shutil.which('llvm-nm') or shutil.which('nm')

@@ -54,6 +54,7 @@ HUBP_VP_START_0 = 0xeaa4
 HUBP_VP_DIM_0 = 0xeaa8
 HUBP_CNTL_0 = 0xeacc
 HUBP_PITCH_0 = 0xeb1c
+HUBP_VMID_0 = 0xeb24
 HUBP_PRI_ADDR_0 = 0xeb28
 HUBP_PRI_ADDR_HI_0 = 0xeb2c
 HUBP_FLIP_CTL_0 = 0xeb6c
@@ -167,7 +168,7 @@ class TestProsperoGpuDcn(unittest.TestCase):
             qemu,
             '-L', str(pc_bios),
             '-machine', 'prospero,memory-backend=ram',
-            '-object', 'memory-backend-ram,id=ram,size=256M',
+            '-object', 'memory-backend-ram,id=ram,size=' + getattr(self, 'RAM_SIZE', '256M'),
             '-accel', 'qtest',
             '-cpu', 'EPYC,x-ps5lab-strict-msr=off,x-ps5lab-tsc-msr=off,'
                     'x-ps5lab-amd-lbr=off,x-ps5lab-sony-msr-experiment=off',
@@ -538,6 +539,85 @@ class TestProsperoGpuDcn(unittest.TestCase):
         self.assertEqual(self.qt.readl(GPU_BAR5 + HUBP_INUSE_0), FB_VM + 0x10000)
         self.assertEqual(self.qt.readl(GPU_BAR5 + HUBP_FLIP_CTL_0) & 0x100, 0)
         self.assertEqual(self._dump('flip-after')[2], b'\0\0\xff' * 4096)
+
+    def _map_scanout_vmid(self, vmid, size, pixel):
+        root = 0x1000000 + vmid * 0x4000
+        pd1, pd0 = root + 0x1000, root + 0x2000
+        target = FB_PA + vmid * 0x200000
+        self.qt.writeq(root + ((FB_VM >> 39) & 511) * 8, pd1 | 5)
+        self.qt.writeq(pd1 + ((FB_VM >> 30) & 511) * 8, pd0 | 5)
+        self.qt.writeq(pd0 + ((FB_VM >> 21) & 511) * 8,
+                       target | (1 << 54) | 0x37)
+        self.qt.write_mem(target, struct.pack('<I', pixel) * (size * size))
+        for reg, value in [(0x1a6c0 + vmid, 7),
+                           (0x1a72b + 2 * vmid, root | 5),
+                           (0x1a74b + 2 * vmid, FB_VM >> 12),
+                           (0x1a76b + 2 * vmid, (FB_VM + size * size * 4 - 1) >> 12)]:
+            self.qt.writel(GPU_BAR5 + reg * 4, value)
+
+    def test_flip_keeps_active_and_submitted_address_spaces(self):
+        size = 8
+        self.qt.write_mem(FB_PA, struct.pack('<I', 0xff0000) * (size * size))
+        self._map_scanout_vmid(1, size, 0x00ff00)
+        self._map_scanout_vmid(2, size, 0x0000ff)
+        self._program_scanout(size, size, 8)
+        self.qt.writel(GPU_BAR5 + OTG_V_TOTAL_0, 1124)
+        self.qt.writel(GPU_BAR5 + OTG_V_BLANK_SE_0, 1080)
+        self.assertEqual(self._dump('vmid-initial'),
+                         (size, size, b'\xff\0\0' * (size * size)))
+
+        self.qt.writel(GPU_BAR5 + HUBP_VMID_0, 1)
+        self.qt.writel(GPU_BAR5 + HUBP_PRI_ADDR_0, FB_VM)
+        self.qt.writel(GPU_BAR5 + HUBP_VMID_0, 2)
+        self.assertEqual(self.qt.readl(GPU_BAR5 + HUBP_FLIP_CTL_0) & 0x100, 0x100)
+        self.assertEqual(self._dump('vmid-pending'),
+                         (size, size, b'\xff\0\0' * (size * size)))
+
+        self.qt.clock_step(16000000)
+        self.assertEqual(self._dump('vmid-first-latch'),
+                         (size, size, b'\0\xff\0' * (size * size)))
+        self.qt.writel(GPU_BAR5 + HUBP_PRI_ADDR_0, FB_VM)
+        self.qt.clock_step(1000000000 // 60)
+        self.assertEqual(self._dump('vmid-second-latch'),
+                         (size, size, b'\0\0\xff' * (size * size)))
+
+    def test_surface_lock_holds_submitted_pair(self):
+        size = 8
+        self._map_scanout_vmid(1, size, 0x00ff00)
+        self._map_scanout_vmid(2, size, 0x0000ff)
+        self._program_scanout(size, size, 8)
+        self.qt.writel(GPU_BAR5 + HUBP_FLIP_CTL_0, 3)
+        self.qt.writel(GPU_BAR5 + HUBP_VMID_0, 1)
+        self.qt.writel(GPU_BAR5 + HUBP_PRI_ADDR_0, FB_VM)
+        self.qt.writel(GPU_BAR5 + HUBP_VMID_0, 2)
+        self.qt.writel(GPU_BAR5 + HUBP_FLIP_CTL_0, 2)
+        self.assertEqual(self._dump('surface-unlock')[2], b'\0\xff\0' * size**2)
+
+    def test_surface_lock_can_hold_an_already_pending_flip(self):
+        self._program_scanout(8, 8, 8)
+        self.qt.writel(GPU_BAR5 + OTG_V_TOTAL_0, 1124)
+        self.qt.writel(GPU_BAR5 + OTG_V_BLANK_SE_0, 1080)
+        self.qt.writel(GPU_BAR5 + HUBP_PRI_ADDR_0, FB_VM + 0x10000)
+        self.qt.writel(GPU_BAR5 + HUBP_FLIP_CTL_0, 1)
+        self.qt.clock_step(16000000)
+        self.assertEqual(self.qt.readl(GPU_BAR5 + HUBP_INUSE_0), FB_VM)
+        self.qt.writel(GPU_BAR5 + HUBP_FLIP_CTL_0, 0)
+        self.qt.clock_step(1000000000 // 60)
+        self.assertEqual(self.qt.readl(GPU_BAR5 + HUBP_INUSE_0), FB_VM + 0x10000)
+
+    def test_pending_flip_resumes_on_otg_restart(self):
+        self._program_scanout(8, 8, 8)
+        self.qt.writel(GPU_BAR5 + OTG_V_TOTAL_0, 1124)
+        self.qt.writel(GPU_BAR5 + OTG_V_BLANK_SE_0, 1080)
+        self.qt.writel(GPU_BAR5 + HUBP_PRI_ADDR_0, FB_VM + 0x10000)
+        self.qt.writel(GPU_BAR5 + OTG_CONTROL_0, 0)
+        self.qt.clock_step(20000000)
+        self.qt.writel(GPU_BAR5 + OTG_CONTROL_0, 1)
+        self.qt.clock_step(15999999)
+        self.assertEqual(self.qt.readl(GPU_BAR5 + HUBP_INUSE_0), FB_VM)
+        self.qt.clock_step(1)
+        self.assertEqual(self.qt.readl(GPU_BAR5 + HUBP_INUSE_0), FB_VM + 0x10000)
+        self.assertFalse(self.qt.readl(GPU_BAR5 + HUBP_FLIP_CTL_0) & 0x100)
 
     def test_9_reset_and_reject_invalid_surface(self):
         self.qt.write_mem(FB_PA, b'\xff' * 16384)

@@ -1,0 +1,348 @@
+From: Prospero
+Subject: [PATCH] whpx, apic: fewer BQL round trips and fewer guest exits
+
+On the 13.20 Home screen the vCPUs left the hypervisor 311000 times a second
+and spent 28% of their time waiting for the BQL (run 286/287).
+
+- The interrupt entries read the MSRs c0000110..117 in a row; the first exit
+  now does all eight (PROSPERO_MSR_FOLD=0 turns that off).
+- whpx_vcpu_pre_run is skipped when no interrupt is requested and the TPR is
+  in sync, whatever the exit was.
+- A vCPU kicked for an interrupt only stays in its run loop.
+- A CPU reads its own local APIC without the BQL.
+
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -2278,6 +2278,13 @@
+ 
+     bql_lock();
+ 
++    /* Another CPU changed the APIC: see what that means for this one */
++    if (!whpx_irqchip_in_kernel() &&
++        cpu_test_interrupt(cpu, CPU_INTERRUPT_POLL)) {
++        cpu_reset_interrupt(cpu, CPU_INTERRUPT_POLL);
++        apic_poll_irq(x86_cpu->apic_state);
++    }
++
+     /* Inject NMI */
+     if (!no_irq && !vcpu->interruption_pending &&
+         cpu_test_interrupt(cpu, CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI)) {
+@@ -2396,6 +2403,36 @@
+     }
+ }
+ 
++/*
++ * With the userspace APIC and no interrupt request pending, all that pre_run
++ * could do is copy the APIC's TPR to CR8. Only this vCPU changes its TPR, so
++ * the comparison needs no BQL.
++ */
++static bool whpx_pre_run_idle(CPUState *cpu)
++{
++    AccelCPUState *vcpu = cpu->accel;
++
++    return !whpx_irqchip_in_kernel() &&
++           whpx_apic_tpr_to_cr8(cpu_get_apic_tpr(X86_CPU(cpu)->apic_state)) ==
++           vcpu->tpr;
++}
++
++/*
++ * The vCPU was kicked for an interrupt and nothing else: no stop, no work, no
++ * other CPU waiting for an exclusive section. All of those are set before the
++ * kick, and a kick that comes later cancels the next run at once.
++ */
++static bool whpx_only_interrupted(CPUState *cpu)
++{
++    uint32_t irq = qatomic_load_acquire(&cpu->interrupt_request);
++
++    return !whpx_irqchip_in_kernel() && irq &&
++           !(irq & ~(CPU_INTERRUPT_HARD | CPU_INTERRUPT_POLL)) &&
++           !qatomic_read(&cpu->exit_request) && !qatomic_read(&cpu->stop) &&
++           !qatomic_read(&cpu->has_waiter) && !cpu->singlestep_enabled &&
++           !cpu->accel->pbp_step && QSIMPLEQ_EMPTY_ATOMIC(&cpu->work_list);
++}
++
+ static void whpx_vcpu_post_run(CPUState *cpu)
+ {
+     AccelCPUState *vcpu = cpu->accel;
+@@ -3386,6 +3423,140 @@
+     }
+ }
+ 
++/*
++ * The 13.20 kernel's interrupt entries save the MSRs c0000110..117 one after
++ * the other (k+0x255d79; the same code in 48 of 51 entries), an exit each. At
++ * the first one do the seven stores and reads that follow as well, and go on
++ * after the last RDMSR. Only when the code there is exactly that.
++ */
++#define SONY_FOLD_READS 7u
++#define SONY_FOLD_STEP  27u
++#define SONY_FOLD_BYTES (2u + SONY_FOLD_READS * SONY_FOLD_STEP)
++
++static void *whpx_gva_to_ram(CPUState *cpu, uint64_t gva, uint32_t len,
++                             WHV_TRANSLATE_GVA_FLAGS flags, hwaddr *gpa)
++{
++    uint32_t first = 0x1000 - (gva & 0xfff);
++
++    if (len > first) {              /* two pages: only if they are neighbours */
++        hwaddr gpa2;
++        uint8_t *a = whpx_gva_to_ram(cpu, gva, first, flags, gpa);
++        uint8_t *b = a ? whpx_gva_to_ram(cpu, gva + first, len - first, flags,
++                                         &gpa2) : NULL;
++
++        return b && b == a + first && gpa2 == *gpa + first ? a : NULL;
++    }
++    WHV_TRANSLATE_GVA_RESULT res = {};
++    WHV_GUEST_PHYSICAL_ADDRESS pa = 0;
++    MemoryRegion *mr;
++    hwaddr xlat, l = len;
++
++    if (FAILED(whp_dispatch.WHvTranslateGva(whpx_global.partition,
++                                            cpu->cpu_index, gva, flags, &res,
++                                            &pa)) ||
++        res.ResultCode != WHvTranslateGvaResultSuccess) {
++        return NULL;
++    }
++    mr = address_space_translate(&address_space_memory, pa, &xlat, &l, true,
++                                 MEMTXATTRS_UNSPECIFIED);
++    if (!memory_region_is_ram(mr) || mr->readonly || l < len) {
++        return NULL;
++    }
++    *gpa = pa;
++    return (uint8_t *)memory_region_get_ram_ptr(mr) + xlat;
++}
++
++static bool whpx_fold_sony_reads(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *ctx)
++{
++    static struct {
++        uint64_t rip;
++        const uint8_t *code;
++    } site[256];
++    static uint8_t want[SONY_FOLD_BYTES];
++    static size_t want_ready;
++    static int on = -1;
++    AccelCPUState *vcpu = cpu->accel;
++    CPUX86State *env = cpu_env(cpu);
++    uint64_t rip = ctx->VpContext.Rip, last;
++    unsigned h = (rip >> 5) & 0xff;
++    const uint8_t *code;
++    uint8_t save[SONY_FOLD_READS * 8];
++    WHV_REGISTER_VALUE rsp;
++    WHV_REGISTER_NAME names[4] = { WHvX64RegisterRip, WHvX64RegisterRax,
++                                   WHvX64RegisterRdx, WHvX64RegisterRcx };
++    WHV_REGISTER_VALUE values[4] = {};
++    hwaddr gpa;
++
++    if (on < 0) {
++        const char *e = getenv("PROSPERO_MSR_FOLD");
++        on = !(e && e[0] == '0');
++    }
++    if (!on || !(rip >> 63) || ctx->VpContext.ExecutionState.Cpl ||
++        cpu->singlestep_enabled || vcpu->pbp_step ||
++        !X86_CPU(cpu)->ps5lab_sony_msr) {
++        return false;
++    }
++    if (g_once_init_enter(&want_ready)) {
++        uint8_t *p = want;
++
++        *p++ = 0x0f;                                    /* rdmsr */
++        *p++ = 0x32;
++        for (unsigned i = 0; i < SONY_FOLD_READS; i++) {
++            /* shl rdx, 32; or rax, rdx; mov [rsp + disp32], rax */
++            static const uint8_t op[11] = { 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09,
++                                            0xd0, 0x48, 0x89, 0x84, 0x24 };
++            memcpy(p, op, sizeof(op));
++            stl_le_p(p + 11, 0xa0 + 8 * i);
++            p[15] = 0x48;                               /* movabs rcx */
++            p[16] = 0xb9;
++            stq_le_p(p + 17, 0xc0000111u + i);
++            p[25] = 0x0f;                               /* rdmsr */
++            p[26] = 0x32;
++            p += SONY_FOLD_STEP;
++        }
++        g_once_init_leave(&want_ready, 1);
++    }
++
++    RCU_READ_LOCK_GUARD();
++    code = qatomic_read(&site[h].rip) == rip ?
++           qatomic_load_acquire(&site[h].code) : NULL;
++    if (!code) {
++        code = whpx_gva_to_ram(cpu, rip, SONY_FOLD_BYTES,
++                               WHvTranslateGvaFlagValidateRead |
++                               WHvTranslateGvaFlagPrivilegeExempt, &gpa);
++        if (!code) {
++            return false;
++        }
++        /* a slot belongs to the first site that takes it */
++        if (!qatomic_cmpxchg(&site[h].rip, 0, rip)) {
++            qatomic_store_release(&site[h].code, code);
++        }
++    }
++    if (memcmp(code, want, sizeof(want))) {
++        return false;
++    }
++    whpx_get_reg(cpu, WHvX64RegisterRsp, &rsp);
++    if (!whpx_gva_to_ram(cpu, rsp.Reg64 + 0xa0, sizeof(save),
++                         WHvTranslateGvaFlagValidateWrite |
++                         WHvTranslateGvaFlagSetPageTableBits, &gpa)) {
++        return false;
++    }
++    for (unsigned i = 0; i < SONY_FOLD_READS; i++) {
++        stq_le_p(save + i * 8, env->ps5lab_sony_bank[i]);
++    }
++    if (address_space_write(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED,
++                            save, sizeof(save)) != MEMTX_OK) {
++        return false;
++    }
++    last = env->ps5lab_sony_bank[SONY_FOLD_READS];
++    values[0].Reg64 = rip + SONY_FOLD_BYTES;
++    values[1].Reg64 = (uint32_t)last;
++    values[2].Reg64 = last >> 32;
++    values[3].Reg64 = 0xc0000110u + SONY_FOLD_READS;
++    return SUCCEEDED(whp_dispatch.WHvSetVirtualProcessorRegisters(
++        whpx_global.partition, cpu->cpu_index, names, 4, values));
++}
++
+ static int whpx_handle_msr(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *ctx)
+ {
+     struct whpx_state *whpx = &whpx_global;
+@@ -4008,7 +4179,7 @@
+  * PROSPERO_EXIT_STATS=1: every 5 s, the most frequent reasons the guest left
+  * the hypervisor for (MSR and direction, or device register and direction).
+  */
+-#define EXIT_STAT_SLOTS 1024u
++#define EXIT_STAT_SLOTS 16384u
+ 
+ static struct {
+     uint64_t key, n, last;
+@@ -4019,7 +4190,8 @@
+ {
+     static int64_t before;
+     double secs = before ? (now - before) / 1e9 : 5.0;
+-    uint64_t total = 0, delta[EXIT_STAT_SLOTS];
++    uint64_t total = 0;
++    g_autofree uint64_t *delta = g_new(uint64_t, EXIT_STAT_SLOTS);
+     g_autoptr(GString) out = g_string_new(NULL);
+ 
+     before = now;
+@@ -4080,7 +4252,7 @@
+         key = 3ull << 56 | (uint32_t)x->ExitReason;
+         break;
+     }
+-    for (unsigned i = (key * 0x9e3779b97f4a7c15ull) >> 54, k = 0; k < 32u;
++    for (unsigned i = (key * 0x9e3779b97f4a7c15ull) >> 50, k = 0; k < 32u;
+          k++, i = (i + 1) % EXIT_STAT_SLOTS) {
+         uint64_t old = qatomic_read(&exit_stat[i].key);
+ 
+@@ -4194,7 +4366,8 @@
+              * the BQL and starved the guest.  A request raised after this
+              * check kicks the vCPU (cpu_exit -> exit_request below).
+              */
+-            if (!vcpu->fast_reentry || qatomic_read(&cpu->interrupt_request)) {
++            if (qatomic_read(&cpu->interrupt_request) ||
++                (!vcpu->fast_reentry && !whpx_pre_run_idle(cpu))) {
+                 whpx_vcpu_pre_run(cpu);
+             } else {
+                 vcpu->ready_for_pic_interrupt = false;
+@@ -4274,6 +4447,8 @@
+                  * over.
+                  */
+                 ret = 0;
++            } else if (whpx_only_interrupted(cpu)) {
++                ret = 0;                    /* pre_run takes it from here */
+             } else {
+                 cpu->exception_index = EXCP_INTERRUPT;
+                 ret = 1;
+@@ -4282,7 +4457,10 @@
+         case WHvRunVpExitReasonX64MsrAccess: {
+             uint32_t idx = vcpu->exit_ctx.MsrAccess.MsrNumber;
+ 
+-            ret = whpx_handle_msr(cpu, &vcpu->exit_ctx);
++            ret = idx == 0xc0000110 &&
++                  !vcpu->exit_ctx.MsrAccess.AccessInfo.IsWrite &&
++                  whpx_fold_sony_reads(cpu, &vcpu->exit_ctx) ? 0 :
++                  whpx_handle_msr(cpu, &vcpu->exit_ctx);
+             vcpu->fast_reentry = !ret && idx != MSR_IA32_APICBASE &&
+                 !(idx >= MSR_APIC_START && idx <= MSR_APIC_END);
+             break;
+--- a/hw/intc/apic.c
++++ b/hw/intc/apic.c
+@@ -18,6 +18,7 @@
+  */
+ #include "qemu/osdep.h"
+ #include "qemu/thread.h"
++#include "qemu/main-loop.h"
+ #include "qemu/error-report.h"
+ #include "hw/i386/apic_internal.h"
+ #include "hw/i386/apic.h"
+@@ -505,6 +506,27 @@
+     apic_update_irq(s);
+ }
+ 
++/*
++ * The common EOI, without the BQL: an edge interrupt, and nothing else that
++ * could be delivered now. Only the CPU itself changes its ISR; another CPU
++ * that sets an IRR bit raises CPU_INTERRUPT_POLL after it.
++ */
++static bool apic_eoi_quick(APICCommonState *s)
++{
++    int isrv = get_highest_priority_int(s->isr);
++
++    if (s->vapic_paddr || isrv < 0 || apic_get_bit(s->tmr, isrv)) {
++        return false;
++    }
++    apic_reset_bit(s->isr, isrv);
++    smp_mb();
++    if (apic_irq_pending(s) > 0) {
++        BQL_LOCK_GUARD();
++        apic_update_irq(s);
++    }
++    return true;
++}
++
+ static bool apic_match_dest(APICCommonState *apic, uint32_t dest)
+ {
+     if (is_x2apic_mode(apic)) {
+@@ -876,6 +898,16 @@
+     }
+ 
+     index = (addr >> 4) & 0xff;
++    if (index == 0x08 || index == 0x0a) {   /* may sync with the vAPIC page */
++        BQL_LOCK_GUARD();
++        apic_register_read(s, index, &val);
++        return val;
++    }
++    /*
++     * No BQL: a CPU reads its own APIC, and what other threads change there
++     * (IRR, ISR, TMR) are single words. The 13.20 kernel polls the ICR
++     * around every IPI, 23000 times a second.
++     */
+     apic_register_read(s, index, &val);
+ 
+     return val;
+@@ -1057,6 +1089,18 @@
+     APICCommonState *s = cpu_get_current_apic();
+     int index = (addr >> 4) & 0xff;
+ 
++    if (s && size == 4 && addr <= 0xfff && !is_x2apic_mode(s)) {
++        if (index == 0x31) {        /* the destination of the next IPI */
++            s->icr[1] = val;
++            return;
++        }
++        if (index == 0x0b && apic_eoi_quick(s)) {
++            return;
++        }
++    }
++
++    BQL_LOCK_GUARD();
++
+     if (size < 4) {
+         return;
+     }
+@@ -1136,6 +1180,7 @@
+      * safe.
+      */
+     s->io_memory.disable_reentrancy_guard = true;
++    memory_region_enable_lockless_io(&s->io_memory);
+ 
+     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, apic_timer, s);
+ 

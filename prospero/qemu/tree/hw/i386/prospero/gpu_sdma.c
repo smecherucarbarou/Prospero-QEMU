@@ -21,6 +21,7 @@
  * Queue progress is not migrated.
  */
 #include "qemu/osdep.h"
+#include "migration/vmstate.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
@@ -45,6 +46,7 @@
 
 #define MAX_PACKETS     4096u
 #define MAX_IB_DWORDS   (1u << 20)
+#define SDMA_INDIRECT_WORDS 6u
 #define COPY_CHUNK      4096u
 
 enum {
@@ -133,7 +135,7 @@ static uint32_t packet_dwords(uint32_t header)
     case SDMA_NOP: return 1u + ((header >> 16) & 0x3fffu);
     case SDMA_COPY: return 7;
     case SDMA_WRITE: return 4;              /* plus the data */
-    case SDMA_INDIRECT: return 6;
+    case SDMA_INDIRECT: return SDMA_INDIRECT_WORDS;
     case SDMA_FENCE: return 4;
     case SDMA_TRAP: return 2;
     case SDMA_POLL_REGMEM: return 6;
@@ -193,12 +195,26 @@ static SdmaResult exec_packet(ProsperoGpuSdma *s, uint32_t eng, uint32_t n,
         if (sub != 0) {
             return queue_fault(s, eng, n, "unsupported write", p[0]);
         }
-        for (i = 0; i < count; i++) {
-            uint8_t raw[4];
-            stl_le_p(raw, inline_data[i]);
-            if (!rw(s, vmid, addr + i * 4ULL, raw, 4, true)) {
-                return queue_fault(s, eng, n, "write fault", p[0]);
+        /*
+         * perf-max: write in chunks of up to COPY_CHUNK bytes.  If a chunk
+         * fails, replay it dword by dword so the same bytes land in memory
+         * before the same "write fault" (same faulting dword) as before.
+         */
+        for (i = 0; i < count; ) {
+            uint32_t k, cnt = MIN(count - i, COPY_CHUNK / 4u);
+            for (k = 0; k < cnt; k++) {
+                stl_le_p(buf + k * 4u, inline_data[i + k]);
             }
+            if (!rw(s, vmid, addr + i * 4ULL, buf, cnt * 4u, true)) {
+                for (k = 0; k < cnt; k++) {
+                    uint8_t raw[4];
+                    stl_le_p(raw, inline_data[i + k]);
+                    if (!rw(s, vmid, addr + (i + k) * 4ULL, raw, 4, true)) {
+                        return queue_fault(s, eng, n, "write fault", p[0]);
+                    }
+                }
+            }
+            i += cnt;
         }
         return SDMA_OK;
     }
@@ -235,6 +251,10 @@ static SdmaResult exec_packet(ProsperoGpuSdma *s, uint32_t eng, uint32_t n,
         if (!q->polling) {
             q->polling = true;
             q->polls_left = retries;
+        } else if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < q->retry_at) {
+            /* A doorbell or another queue's timer got here before the retry
+             * interval elapsed: an extra look is free, not a retry. */
+            return SDMA_WAIT;
         }
         if (retries != 0xfffu) {        /* 0xfff means retry forever */
             if (!q->polls_left) {
@@ -337,6 +357,49 @@ static bool retire(ProsperoGpuSdma *s, uint32_t eng, uint32_t n, uint64_t rptr,
     return true;
 }
 
+/*
+ * perf-max: fetch 'count' dwords starting at dword 'index' of the packet at
+ * 'pos', bulk-reading each wrap-free run.  On any failure the whole range is
+ * re-read dword by dword, so the failing access is the same as before.
+ * Result is in host order.
+ */
+static bool sdma_fetch_dwords(ProsperoGpuSdma *s, uint8_t vmid, uint64_t stream,
+                              uint64_t pos, bool ib, uint32_t size,
+                              uint32_t index, uint32_t count, uint32_t *out)
+{
+    uint32_t done = 0, i;
+
+    while (done < count) {
+        uint64_t at = pos + (uint64_t)(index + done) * 4ULL;
+        uint32_t nd = count - done;
+
+        if (!ib) {
+            at &= size - 1u;
+            nd = MIN(nd, (size - (uint32_t)at) / 4u);
+        }
+        if (!rw(s, vmid, stream + at, out + done, nd * 4u, false)) {
+            for (i = 0; i < count; i++) {
+                uint64_t a = pos + (uint64_t)(index + i) * 4ULL;
+                if (!ib) {
+                    a &= size - 1u;
+                }
+                if (!rw(s, vmid, stream + a, &out[i], 4, false)) {
+                    return false;
+                }
+            }
+            break;
+        }
+        done += nd;
+    }
+    for (i = 0; i < count; i++) {
+        out[i] = le32_to_cpu(out[i]);
+    }
+    return true;
+}
+
+static uint32_t *sdma_data_buf;     /* perf-max: reused WRITE payload buffer */
+static uint32_t sdma_data_cap;
+
 static void run_queue(ProsperoGpuSdma *s, uint32_t eng, uint32_t n)
 {
     SdmaQueue *q = &s->q[eng][n];
@@ -347,7 +410,7 @@ static void run_queue(ProsperoGpuSdma *s, uint32_t eng, uint32_t n)
     uint64_t base = reg64(r, queue_reg(eng, n, Q_RB_BASE)) << 8;
     uint64_t rptr = reg64(r, queue_reg(eng, n, Q_RPTR));
     uint64_t wptr = reg64(r, queue_reg(eng, n, Q_WPTR));
-    g_autofree uint32_t *data = NULL;
+    uint32_t *data = NULL;   /* perf-max: points at static sdma_data_buf */
     uint32_t size, budget;
 
     if (!(cntl & 1u) || !base || rptr == wptr) {
@@ -363,10 +426,14 @@ static void run_queue(ProsperoGpuSdma *s, uint32_t eng, uint32_t n)
         return;
     }
     q->blocker[0] = 0;
+    if (!prospero_gpu_cp_settle(s->eng->cp)) {
+        queue_fault(s, eng, n, "render target write-back failed", cntl);
+        return;
+    }
 
     for (budget = 0; rptr < wptr && budget < MAX_PACKETS; budget++) {
         uint64_t stream, pos, avail;
-        uint32_t p[10] = { 0 }, words, total, skip = 0, i;
+        uint32_t p[10] = { 0 }, words, total, skip = 0;
         uint8_t vmid;
         SdmaResult res;
 
@@ -383,28 +450,24 @@ static void run_queue(ProsperoGpuSdma *s, uint32_t eng, uint32_t n)
         pos = q->ib_active ? (uint64_t)q->ib_pos * 4u : rptr;
         avail = q->ib_active ? q->ib_dwords - q->ib_pos : (wptr - rptr) / 4u;
 
-#define FETCH(index, out)                                                     \
-    rw(s, vmid, stream + (q->ib_active ? pos + (index) * 4ULL                 \
-                          : (pos + (index) * 4ULL) & (size - 1u)),            \
-       (out), 4, false)
-
-        if (!FETCH(0, &p[0])) {
+        /* perf-max: bulk header/payload fetch (see sdma_fetch_dwords) */
+        if (!sdma_fetch_dwords(s, vmid, stream, pos, q->ib_active, size,
+                               0, 1, &p[0])) {
             queue_fault(s, eng, n, "command fetch fault", 0);
             return;
         }
-        p[0] = le32_to_cpu(p[0]);
         words = packet_dwords(p[0]);
         if (!words || words > avail) {
             queue_fault(s, eng, n, words ? "truncated packet"
                                          : "unsupported packet", p[0]);
             return;
         }
-        for (i = 1; i < MIN(words, 10u) && (p[0] & 0xffu) != SDMA_NOP; i++) {
-            if (!FETCH(i, &p[i])) {
+        if ((p[0] & 0xffu) != SDMA_NOP && MIN(words, 10u) > 1) {
+            if (!sdma_fetch_dwords(s, vmid, stream, pos, q->ib_active, size,
+                                   1, MIN(words, 10u) - 1, &p[1])) {
                 queue_fault(s, eng, n, "command fetch fault", p[0]);
                 return;
             }
-            p[i] = le32_to_cpu(p[i]);
         }
         total = words;
         if ((p[0] & 0xffu) == SDMA_WRITE) {
@@ -413,18 +476,19 @@ static void run_queue(ProsperoGpuSdma *s, uint32_t eng, uint32_t n)
                 queue_fault(s, eng, n, "truncated write", p[0]);
                 return;
             }
-            g_free(data);
-            data = g_new(uint32_t, count);
-            for (i = 0; i < count; i++) {
-                if (!FETCH(words + i, &data[i])) {
-                    queue_fault(s, eng, n, "command fetch fault", p[0]);
-                    return;
-                }
-                data[i] = le32_to_cpu(data[i]);
+            if (count > sdma_data_cap) {
+                sdma_data_buf = g_realloc(sdma_data_buf,
+                                          count * sizeof(uint32_t));
+                sdma_data_cap = count;
+            }
+            data = sdma_data_buf;
+            if (!sdma_fetch_dwords(s, vmid, stream, pos, q->ib_active, size,
+                                   words, count, data)) {
+                queue_fault(s, eng, n, "command fetch fault", p[0]);
+                return;
             }
             total += count;
         }
-#undef FETCH
 
         if ((p[0] & 0xffu) == SDMA_INDIRECT) {
             uint64_t ib = (uint64_t)p[1] | ((uint64_t)p[2] << 32);
@@ -550,3 +614,51 @@ ProsperoGpuSdma *prospero_gpu_sdma_create(ProsperoGpuEngine *eng)
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sdma_tick, s);
     return s;
 }
+
+static int sdma_queue_post_load(void *opaque, int version_id)
+{
+    SdmaQueue *q = opaque;
+
+    q->blocker[sizeof(q->blocker) - 1] = '\0';
+    if (q->ib_active &&
+        (!q->ib_dwords || q->ib_dwords > MAX_IB_DWORDS ||
+         q->ib_pos > q->ib_dwords || q->ib_vmid > 15 ||
+         (q->ib_base & 3u) || q->ib_packet_bytes != SDMA_INDIRECT_WORDS * 4u)) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_sdma_queue = {
+    .name = "prospero-gpu-sdma/queue",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = sdma_queue_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(ib_active, SdmaQueue),
+        VMSTATE_UINT64(ib_base, SdmaQueue),
+        VMSTATE_UINT32(ib_pos, SdmaQueue),
+        VMSTATE_UINT32(ib_dwords, SdmaQueue),
+        VMSTATE_UINT8(ib_vmid, SdmaQueue),
+        VMSTATE_UINT32(ib_packet_bytes, SdmaQueue),
+        VMSTATE_BOOL(polling, SdmaQueue),
+        VMSTATE_UINT32(polls_left, SdmaQueue),
+        VMSTATE_INT64(retry_at, SdmaQueue),
+        VMSTATE_BUFFER_UNSAFE(blocker, SdmaQueue, 0,
+                              sizeof_field(SdmaQueue, blocker)),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+const VMStateDescription vmstate_prospero_gpu_sdma = {
+    .name = "prospero-gpu-sdma",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_2DARRAY(q, ProsperoGpuSdma, N_ENGINES, N_QUEUES, 1,
+                               vmstate_sdma_queue, SdmaQueue),
+        VMSTATE_TIMER_PTR(timer, ProsperoGpuSdma),
+        VMSTATE_UINT64(packets, ProsperoGpuSdma),
+        VMSTATE_END_OF_LIST()
+    },
+};

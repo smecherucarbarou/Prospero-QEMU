@@ -29,6 +29,7 @@
 #include "dma.h"
 #include "gpu_vm.h"
 #include "gpu_sdma.h"
+#include "gpu_cp.h"
 
 #define SREG(x) (0x2000 + (x))
 #define IREG(x) (0x10a0 + (x))
@@ -155,6 +156,8 @@ static bool mem_check(ProsperoGpuEngine *e, uint64_t a, unsigned len, bool wr)
 static bool mem_rw(ProsperoGpuEngine *e, uint64_t a, void *buf,
                     unsigned len, bool wr)
 {
+    /* perf-max: unchanged semantics; mem_check still precedes any copy.
+     * Retranslation is kept since translate may have side effects/state. */
     if (!mem_check(e, a, len, wr)) {
         return false;
     }
@@ -332,16 +335,42 @@ bool prospero_gpu_ih_push(ProsperoGpuEngine *e, uint8_t client, uint8_t source,
     return prospero_gpu_ih_push_ex(e, client, source, 0, 0, context);
 }
 
-static bool ring_fetch(ProsperoGpuEngine *e, uint64_t base, uint64_t rp,
-                        uint32_t size, uint32_t *data, unsigned words)
+/*
+ * perf-max: read 'bytes' (multiple of 4) contiguous ring bytes with one
+ * mem_rw per wrap-free chunk instead of one per dword.  Reads have no side
+ * effects, so a fault anywhere still yields the same failure.  Data is left
+ * in guest (little-endian) byte order.
+ */
+static bool ring_fetch_raw(ProsperoGpuEngine *e, uint64_t base, uint64_t rp,
+                           uint32_t size, uint8_t *dst, unsigned bytes)
 {
-    for (unsigned i = 0; i < words; i++) {
-        uint64_t offset = size ? ((rp + i * 4) & (size - 1)) : rp + i * 4;
-        if (base > MAX_ADDRESS || offset > MAX_ADDRESS - base ||
-            !mem_rw(e, base + offset, &data[i], 4, false)) {
+    unsigned done = 0;
+
+    while (done < bytes) {
+        uint64_t off = size ? ((rp + done) & (size - 1)) : rp + done;
+        unsigned n = bytes - done;
+
+        if (size && n > size - off) {
+            n = size - off;
+        }
+        if (base > MAX_ADDRESS || off > MAX_ADDRESS - base ||
+            !mem_rw(e, base + off, dst + done, n, false)) {
             fail(e, "command fetch address/DMA fault");
             return false;
         }
+        done += n;
+    }
+    return true;
+}
+
+static bool ring_fetch(ProsperoGpuEngine *e, uint64_t base, uint64_t rp,
+                        uint32_t size, uint32_t *data, unsigned words)
+{
+    /* perf-max: bulk fetch (split only at the ring wrap) */
+    if (!ring_fetch_raw(e, base, rp, size, (uint8_t *)data, words * 4)) {
+        return false;
+    }
+    for (unsigned i = 0; i < words; i++) {
         data[i] = le32_to_cpu(data[i]);
     }
     return true;
@@ -466,12 +495,9 @@ static void run(void *opaque)
                 bytes + 16 > avail) {
                 fail(e, "invalid/incomplete SDMA WRITE"); return;
             }
-            for (unsigned i = 0; i < bytes; i += 4) {
-                uint32_t data;
-                if (!ring_fetch(e, stream, pos + 16 + i, wrap, &data, 1)) {
-                    return;
-                }
-                stl_le_p(buf + i, data);
+            /* perf-max: bulk payload fetch straight into buf (LE bytes) */
+            if (!ring_fetch_raw(e, stream, pos + 16, wrap, buf, bytes)) {
+                return;
             }
             if (!mem_rw(e, dst, buf, bytes, true)) {
                 return;
@@ -652,8 +678,8 @@ ProsperoGpuEngine *prospero_gpu_engine_create(PCIDevice *gpu, uint32_t *regs,
 
 const VMStateDescription vmstate_prospero_gpu_engine = {
     .name = "prospero-gpu-execution",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(ib_active, ProsperoGpuEngine),
         VMSTATE_BOOL(poll_active, ProsperoGpuEngine),
@@ -664,6 +690,10 @@ const VMStateDescription vmstate_prospero_gpu_engine = {
         VMSTATE_UINT32(ib_bytes, ProsperoGpuEngine),
         VMSTATE_UINT32(poll_left, ProsperoGpuEngine),
         VMSTATE_TIMER_PTR(poll_timer, ProsperoGpuEngine),
+        VMSTATE_STRUCT_POINTER(sdma, ProsperoGpuEngine,
+                               vmstate_prospero_gpu_sdma, ProsperoGpuSdma),
+        VMSTATE_STRUCT_POINTER(cp, ProsperoGpuEngine,
+                               vmstate_prospero_gpu_cp, ProsperoGpuCp),
         VMSTATE_END_OF_LIST()
     }
 };

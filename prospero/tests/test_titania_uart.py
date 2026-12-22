@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Focused qtest regression suite for Prospero Titania UART0 & PCIe glue MSI.
 
 Exercises the live Prospero machine's Titania PCIe glue (40:00.1, 104d:90ec)
@@ -108,6 +109,9 @@ class QTest:
 
 
 class TestTitaniaUart(unittest.TestCase):
+    ACCEL = 'tcg'
+    CPU = ('-S',)
+
     def setUp(self):
         qemu = QEMU
         if not qemu or not Path(qemu).exists():
@@ -120,12 +124,12 @@ class TestTitaniaUart(unittest.TestCase):
             '-L', str(pc_bios),
             '-machine', 'prospero,memory-backend=ram',
             '-object', 'memory-backend-ram,id=ram,size=256M',
-            '-accel', 'tcg',
+            '-accel', self.ACCEL,
+            *self.CPU,
             '-smp', '1',
             '-nodefaults',
             '-display', 'none',
             '-no-user-config',
-            '-S',
             '-qtest', f'tcp:127.0.0.1:{port},server=on',
             '-qtest-log', 'none',
         ]
@@ -218,6 +222,84 @@ class TestTitaniaUart(unittest.TestCase):
         self.qt.writel(UART0_BASE + UART_CTRL, 0)
         self.qt.writel(UART0_BASE + UART_TX, ord('X'))
         self.qt.writel(UART0_BASE + UART_CTRL, CTRL_TXIDLE_IE)
+        self.assertEqual(self.qt.readl(MSI_SINK_PA), 0)
+
+
+
+HPET = GLUE_BAR4 + 0x111000
+HPET_CFG, HPET_ISR, HPET_COUNTER = HPET + 0x10, HPET + 0x20, HPET + 0xf0
+TICK_NS = 80
+
+
+class TestTitaniaHpetRouter(unittest.TestCase):
+    """HPET timer lines through the glue's interrupt router, as 13.20 sets it."""
+    ACCEL = 'qtest'             # clock_step drives the HPET; -S would stop it
+    CPU = ('-cpu', 'EPYC,x-ps5lab-strict-msr=off,x-ps5lab-tsc-msr=off,x-ps5lab'
+           '-amd-lbr=off,x-ps5lab-sony-msr-experiment=off')
+    setUp = TestTitaniaUart.setUp
+    tearDown = TestTitaniaUart.tearDown
+    _cfgr = TestTitaniaUart._cfgr
+    _cfgw = TestTitaniaUart._cfgw
+    _init_titania_glue_pci = TestTitaniaUart._init_titania_glue_pci
+
+    def step(self, ticks):
+        r = self.qt.cmd(f'clock_step {ticks * TICK_NS}')
+        self.assertTrue(r.startswith('OK'), r)
+
+    def program(self, timer, ctrl=0x33):
+        w = self.qt.writel
+        w(MSI_SINK_PA, 0)
+        w(MSI_ADDR_LO, MSI_SINK_PA)
+        w(MSI_ADDR_HI, 0)
+        w(MSI_DATA, 0xc0)
+        for n in range(8):
+            w(GLUE_BAR4 + 0x120218 + 4 * n, n)
+        w(MSI_UART0_VEC, 8)
+        w(GLUE_BAR4 + 0x120230, 8)
+        w(MSI_CTRL, ctrl)
+        # level, enabled, 32-bit, route 18 + n, no FSB
+        w(HPET + 0x100 + 0x20 * timer, 0x106 | (18 + timer) << 9)
+        w(HPET_CFG, 1)
+
+    def arm(self, timer, ticks):
+        now = self.qt.readl(HPET_COUNTER)
+        self.qt.writel(HPET + 0x108 + 0x20 * timer, (now + ticks) & 0xffffffff)
+
+    def test_each_timer_sends_its_message(self):
+        for timer in range(4):
+            with self.subTest(timer=timer):
+                self.program(timer)
+                self.arm(timer, 1000)
+                self.step(900)
+                self.assertEqual(self.qt.readl(MSI_SINK_PA), 0)
+                self.step(200)
+                self.assertEqual(self.qt.readl(MSI_SINK_PA), 0xc0 + timer)
+                self.assertEqual(self.qt.readl(HPET_ISR), 1 << timer)
+                self.qt.writel(HPET_ISR, 1 << timer)
+                self.assertEqual(self.qt.readl(HPET_ISR), 0)
+
+    def test_acknowledge_rearms(self):
+        self.program(1)
+        for _ in range(3):
+            self.qt.writel(MSI_SINK_PA, 0)
+            self.arm(1, 100)
+            self.step(200)
+            self.assertEqual(self.qt.readl(MSI_SINK_PA), 0xc1)
+            self.qt.writel(HPET_ISR, 2)
+
+    def test_no_second_message_while_status_is_set(self):
+        self.program(1)
+        self.arm(1, 100)
+        self.step(200)
+        self.qt.writel(MSI_SINK_PA, 0)
+        self.arm(1, 100)
+        self.step(200)
+        self.assertEqual(self.qt.readl(MSI_SINK_PA), 0)
+
+    def test_disabled_router_is_silent(self):
+        self.program(1, ctrl=0)
+        self.arm(1, 100)
+        self.step(200)
         self.assertEqual(self.qt.readl(MSI_SINK_PA), 0)
 
 

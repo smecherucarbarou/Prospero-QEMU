@@ -1,0 +1,27 @@
+{
+ "width": 416,
+ "height": 240,
+ "depth": 10,
+ "encode": "ffmpeg -v error -y -f lavfi -i mandelbrot=size=416x240:rate=24,fade=in:0:14 -frames:v 18 -pix_fmt yuv420p10le -c:v libx265 -x265-params crf=32:keyint=48:open-gop=0:bframes=4:b-adapt=0:b-pyramid=1:ref=4:weightp=1:weightb=1:sao=1:rect=1:amp=1:info=0:frame-threads=1:pools=4:log-level=error -bsf:v filter_units=remove_types=39|40 -f hevc main10_b.hevc",
+ "decode": "ffmpeg -v error -i main10_b.hevc -fps_mode passthrough -f rawvideo -pix_fmt yuv420p10le -",
+ "frames": [
+  "82b3315a1d75a47db94b989451dea2a72fd190ee246298aaee5dd0e8f00b4484",
+  "11b636d8ea14198682d2728b027e3f511e68d24f9e48009722b79672552fc268",
+  "0a724b813721d09be775253be70b13fba00998d6f84ff387be1a27f7d41663ce",
+  "33b71ab3e2624f6c8ecce6bf79fe68af157cb01f4c1ce38778e7beecc498c65a",
+  "a60f636d2778a6c01398f365690e773e0091dc40b800df87b0ca1e0071a360b5",
+  "91352d2662e0768ef3a6e416ecbf5041a61de775dc40becf0a937d6ce7e678f8",
+  "386196c608798c0cded91a6710e3b0bd571fa0593202355e06fc840675da1d1c",
+  "8aa46536b9fd50a0c54d46e7fd9aeb8e7e24701ff52a95e44ebff773a4378515",
+  "507eb89937952ecd8c30023ff48371e0519829ae0462b6a00e4af777d5741762",
+  "2a12611375dde2b9cec7b57d55a5a3ec9aeb0b04bd0f1759f0ed10c9e347a798",
+  "2b6c81e9e9b4a8f341d952769a099cc8a57769e87cf67a47fd56f1017eee0c88",
+  "afd42f3b068cdc4e3f24283238007ed3acb11f8b851845d75f56d1679dd898b4",
+  "50243dcb10cf26609e912a6bca2c2d649495df0b07f9b8af8ad3c944d45ee170",
+  "8e41b030439eaf081fe4834a928a9f1c6baae2edb272f6b9da5a415f32a1df47",
+  "7bc7920aca8dd58a298bc07a461e8952fb44c1bb00741db01b83e5f5f1775efe",
+  "c6e10957fc020d14a6781f4492258a1013b1a4d900bedcec1fd5b9b8529180ef",
+  "44053cad5aa7a83295b5f1cca55808b2d832db1499bfd7ca285010dddb986353",
+  "004d9c9adf612c8878ecf4b96fabf978e502ef9c3c26d371e98b82c1fa596647"
+ ]
+}

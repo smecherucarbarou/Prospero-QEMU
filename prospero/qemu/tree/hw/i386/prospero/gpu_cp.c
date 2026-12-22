@@ -21,10 +21,17 @@
  * packets. Unsupported packets stop the queue (fail closed).
  */
 #include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "migration/misc.h"
+#include "migration/vmstate.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "qemu/main-loop.h"
+#include "qemu/thread.h"
+#include "qemu/rcu.h"
 #include "hw/pci/pci_device.h"
 #include "system/address-spaces.h"
+#include "system/runstate.h"
 #include "hw/i386/prospero.h"
 #include "dma.h"
 #include "gpu_vm.h"
@@ -35,6 +42,7 @@
 #define MAX_IB_DWORDS    0xfffffu
 #define MAX_DMA_BYTES    (64u * 1024u * 1024u)
 #define CP_BUDGET_PKTS   4096u
+#define CP_PM4_MAX_WORDS 0x4001u
 #define CP_POLL_MIN_NS   20000LL      /* 20 us */
 #define CP_POLL_MAX_NS   4000000LL    /* 4 ms */
 #define CP_STALL_LOG_NS  5000000000LL /* report a wait older than 5 s once */
@@ -139,6 +147,13 @@
 #define PKT3_SET_CONFIG_REG           0x68u
 #define PKT3_SET_CONTEXT_REG          0x69u
 #define PKT3_SET_CONTEXT_REG_INDEX    0x6au
+/*
+ * Sony gfx pipe lock (AgcCompositor 3ffd7..40023, 4053d, 40bb6): one payload
+ * word, bit 0 = lock, bit 1 = context-manager mode ("pipe locked" /
+ * "pipe locked (cntx mgr)", the hp3d lock); 0 releases. While a gfx queue
+ * holds it, the other gfx queues do not execute.
+ */
+#define PKT3_GFX_PIPE_LOCK            0x75u
 #define PKT3_SET_SH_REG               0x76u
 #define PKT3_SET_UCONFIG_REG          0x79u
 #define PKT3_SET_UCONFIG_REG_INDEX    0x7au
@@ -181,6 +196,8 @@ typedef struct CpQueue {
     bool is_mec;
     bool blocked;
     bool running;
+    bool drop_pending;          /* stream reset requested mid-run */
+    bool reset_pending;         /* device reset arrived mid-run */
     bool waiting;
     bool wait_logged;
     uint8_t me, pipe, queue;
@@ -210,6 +227,7 @@ typedef struct CpQueue {
 typedef struct CpTlbEntry {
     uint64_t tag;           /* (va page << 5) | vmid << 1 | write */
     uint64_t bus_page;
+    uint64_t leaf;          /* bytes the page-table entry maps */
     bool valid;
 } CpTlbEntry;
 
@@ -217,10 +235,35 @@ struct ProsperoGpuCp {
     ProsperoGpuEngine *eng;
     CpTlbEntry tlb[CP_TLB_ENTRIES];
     bool tlb_active;
+    /* One packet walker per CP; no other caller uses this scratch buffer. */
+    uint32_t packet_words[CP_PM4_MAX_WORDS];
     const ProsperoGpuBackend *backend;
     CpQueue gfx[GFX_N_PIPES][GFX_N_QUEUES];
-    CpQueue mec[MEC_N_MES][MEC_N_PIPES][MEC_N_QUEUES];
+    CpQueue mec[MEC_N_MES * MEC_N_PIPES][MEC_N_QUEUES];
     QEMUTimer *poll_timer;
+    CpQueue *gfx_lock;          /* gfx queue holding PKT3_GFX_PIPE_LOCK */
+    uint8_t lock_slot;          /* VMState: zero or one-based GFX queue index */
+    bool configured;           /* HQD state has been programmed */
+    bool checkpoint_prepared;
+    bool checkpoint_vulkan;
+    bool checkpoint_threaded;
+    bool checkpoint_wake;
+    NotifierWithReturn migration_notifier;
+    NotifierWithReturn precopy_notifier;
+    /*
+     * With a GPU thread, queues run there instead of in the main loop or
+     * in the vCPU that rang a doorbell, and the BQL is released while the
+     * backend works so that vCPUs and timers keep running. backend_lock
+     * serialises all backend calls.
+     */
+    bool threaded;
+    /* BQL protects worker ownership, pending wakes and the checkpoint freeze. */
+    bool worker_active;
+    bool kick_pending;
+    bool checkpoint_frozen;
+    QemuThread thread;
+    QemuEvent kick;
+    QemuMutex backend_lock;
     uint8_t gds[CP_GDS_BYTES];
     uint8_t ce_ram[CP_CE_RAM_BYTES];
     uint64_t zpass;
@@ -229,10 +272,51 @@ struct ProsperoGpuCp {
     uint64_t dispatches;
     uint64_t dma_ops;
     uint64_t eop_irqs;
+    /* Per-VMID counts (observation): which address spaces submit work. */
+    uint64_t vmid_draws[32];
+    uint64_t vmid_dispatches[32];
+    unsigned nested_trace_left; /* host diagnostic budget, never guest state */
+    unsigned pm4_left, pm4_words_left, draw_trace_left;
+    uint64_t draw_completed, draw_skipped, draw_failed; /* since reset/load */
     char last_blocker[160];
 };
 
 /* ------------------------------------------------------------------ memory */
+
+static __thread bool cp_in_backend;     /* this thread holds backend_lock */
+
+/* The thread that runs queues; the CP TLB is only used there. */
+static __thread bool cp_gpu_thread;
+static __thread bool cp_tlb_local;
+
+/*
+ * Backend calls run with the BQL released when made from the GPU thread.
+ * They touch only backend state, the snapshot of pipeline state and guest
+ * RAM, never device registers, IRQs or timers.
+ */
+static void cp_backend_enter(ProsperoGpuCp *cp)
+{
+    if (cp->threaded && cp_gpu_thread) {
+        bql_unlock();
+    }
+    {
+        int64_t t = prospero_gpu_prof_now();
+        qemu_mutex_lock(&cp->backend_lock);
+        prospero_gpu_prof_add(PROSPERO_PROF_LOCK_WAIT, t);
+    }
+    cp_in_backend = true;
+}
+
+static void cp_backend_exit(ProsperoGpuCp *cp)
+{
+    cp_in_backend = false;
+    qemu_mutex_unlock(&cp->backend_lock);
+    if (cp->threaded && cp_gpu_thread) {
+        int64_t t = prospero_gpu_prof_now();
+        bql_lock();
+        prospero_gpu_prof_add(PROSPERO_PROF_BQL_WAIT, t);
+    }
+}
 
 static uint64_t reg_pair(const uint32_t *r, uint32_t lo)
 {
@@ -244,27 +328,33 @@ static uint64_t make_u64(uint32_t lo, uint32_t hi)
     return (uint64_t)lo | ((uint64_t)hi << 32);
 }
 
-static bool cp_translate(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
-                         bool wr, uint64_t *bus)
+/*
+ * *avail: bytes from va on that this translation covers contiguously. A leaf
+ * can map 8 KiB, 64 KiB or 2 MiB, so bulk accesses need not walk per 4 KiB.
+ */
+static bool cp_translate_leaf(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                              bool wr, uint64_t *bus, uint64_t *avail)
 {
     const uint32_t *r = cp->eng->r;
     uint32_t cntl;
-    uint64_t root, start, end;
+    uint64_t root, start, end, leaf = 4096;
 
     vmid &= 0xfu;
     cntl = r[REG_GCVM_CTX_CNTL(vmid)];
     if (!(cntl & 1u)) {
         if (vmid == 0) {
             *bus = va;
+            *avail = 4096u - (va & 4095u);
             return true;
         }
         return false;
     }
-    if (cp->tlb_active) {
+    if (cp->tlb_active && cp_tlb_local) {
         uint64_t tag = ((va >> 12) << 5) | (vmid << 1) | wr;
         const CpTlbEntry *t = &cp->tlb[(va >> 12) % CP_TLB_ENTRIES];
         if (t->valid && t->tag == tag) {
             *bus = t->bus_page | (va & 0xfffu);
+            *avail = t->leaf - (va & (t->leaf - 1));
             return true;
         }
     }
@@ -273,7 +363,7 @@ static bool cp_translate(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
     end = reg_pair(r, REG_GCVM_CTX_END(vmid));
     if ((cntl & 0x7fu) != 7u || start > end || end >= (1ULL << 36) ||
         (va >> 12) < start || (va >> 12) > end ||
-        !prospero_gpuvm_system_lookup(root, va, wr, bus)) {
+        !prospero_gpuvm_system_lookup_leaf(root, va, wr, bus, &leaf)) {
         static uint32_t fail_log;
         if (fail_log < 16u) {
             fail_log++;
@@ -284,13 +374,26 @@ static bool cp_translate(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
         }
         return false;
     }
-    if (cp->tlb_active) {
+    if (((va | (leaf - 1)) >> 12) > end) {
+        leaf = 4096;            /* the context ends inside this leaf */
+    }
+    *avail = leaf - (va & (leaf - 1));
+    if (cp->tlb_active && cp_tlb_local) {
         CpTlbEntry *t = &cp->tlb[(va >> 12) % CP_TLB_ENTRIES];
         t->tag = ((va >> 12) << 5) | (vmid << 1) | wr;
         t->bus_page = *bus & ~0xfffULL;
+        t->leaf = leaf;
         t->valid = true;
     }
     return true;
+}
+
+static bool cp_translate(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                         bool wr, uint64_t *bus)
+{
+    uint64_t avail;
+
+    return cp_translate_leaf(cp, vmid, va, wr, bus, &avail);
 }
 
 static bool cp_phys_ram_rw(uint64_t pa, void *buf, unsigned len, bool wr)
@@ -303,17 +406,280 @@ static bool cp_phys_ram_rw(uint64_t pa, void *buf, unsigned len, bool wr)
         return false;
     }
     RCU_READ_LOCK_GUARD();
-    mr = address_space_translate(&address_space_memory, pa, &translated,
-                                 &rem, wr, MEMTXATTRS_UNSPECIFIED);
-    if (rem < len || !memory_region_is_ram(mr) ||
-        (wr && memory_region_is_rom(mr))) {
+    /*
+     * perf-max: a coalesced run may span several RAM regions; check and copy
+     * each translated piece. Every byte is still required to be RAM (and not
+     * ROM on writes), as before.
+     */
+    while (len) {
+        rem = len;
+        mr = address_space_translate(&address_space_memory, pa, &translated,
+                                     &rem, wr, MEMTXATTRS_UNSPECIFIED);
+        if (!rem || !memory_region_is_ram(mr) ||
+            (wr && memory_region_is_rom(mr))) {
+            return false;
+        }
+        rem = MIN(rem, (hwaddr)len);
+        res = wr
+            ? address_space_write(&address_space_memory, pa,
+                                  MEMTXATTRS_UNSPECIFIED, buf, rem)
+            : address_space_read(&address_space_memory, pa,
+                                 MEMTXATTRS_UNSPECIFIED, buf, rem);
+        if (res != MEMTX_OK) {
+            return false;
+        }
+        pa += rem;
+        buf = (uint8_t *)buf + rem;
+        len -= rem;
+    }
+    return true;
+}
+
+/* --- render targets left on the host GPU (gpu_backend.h: settle) --- */
+
+bool prospero_gpu_target_resident;
+bool prospero_gpu_buffers_pending;
+uint32_t prospero_gpu_texture_gen;
+
+static struct {
+    QemuSpin lock;
+    int n;
+    ProsperoPhysRun run[PROSPERO_PENDING_MAX];
+    /* A range the display waits for while the GPU thread is busy. */
+    bool want, want_image;
+    uint64_t want_pa, want_len;
+    ProsperoScanoutReq want_req;
+} cp_pending;
+static __thread bool cp_pending_off;
+
+void prospero_gpu_pending_set(const ProsperoPhysRun *runs, int n)
+{
+    assert(n >= 0 && n <= PROSPERO_PENDING_MAX);
+    qemu_spin_lock(&cp_pending.lock);
+    memcpy(cp_pending.run, runs, n * sizeof(*runs));
+    qatomic_set(&cp_pending.n, n);
+    qemu_spin_unlock(&cp_pending.lock);
+}
+
+void prospero_gpu_pending_bypass(bool on)
+{
+    cp_pending_off = on;
+}
+
+bool prospero_gpu_pending_hit(uint64_t pa, uint64_t len)
+{
+    bool hit = false;
+    int i;
+
+    if (likely(!qatomic_read(&cp_pending.n))) {
         return false;
     }
-    res = wr
-        ? address_space_write(&address_space_memory, pa,
-                              MEMTXATTRS_UNSPECIFIED, buf, len)
-        : address_space_read(&address_space_memory, pa,
-                             MEMTXATTRS_UNSPECIFIED, buf, len);
+    qemu_spin_lock(&cp_pending.lock);
+    for (i = 0; i < cp_pending.n && !hit; i++) {
+        hit = pa < cp_pending.run[i].hi && cp_pending.run[i].lo < pa + len;
+    }
+    qemu_spin_unlock(&cp_pending.lock);
+    return hit;
+}
+
+/*
+ * Store pending targets touching [pa, pa + len) before the range is used.
+ * Outside a backend call the BQL stays held (callers may be in the middle of
+ * a packet); a backend_lock holder never waits for the BQL, so that is safe.
+ */
+static bool cp_fetch_pending(ProsperoGpuCp *cp, uint64_t pa, uint64_t len)
+{
+    bool ok;
+
+    if (likely(!qatomic_read(&cp_pending.n)) || cp_pending_off ||
+        !prospero_gpu_pending_hit(pa, len)) {
+        return true;
+    }
+    if (cp_in_backend) {
+        return cp->backend->sync_range(cp, pa, len);
+    }
+    qemu_mutex_lock(&cp->backend_lock);
+    cp_in_backend = true;
+    ok = cp->backend->sync_range(cp, pa, len);
+    cp_in_backend = false;
+    qemu_mutex_unlock(&cp->backend_lock);
+    return ok;
+}
+
+bool prospero_gpu_cp_scanout_ready(ProsperoGpuCp *cp, uint64_t pa,
+                                   uint64_t len)
+{
+    if (!prospero_gpu_pending_hit(pa, len)) {
+        return true;
+    }
+    if (qemu_mutex_trylock(&cp->backend_lock) == 0) {
+        bool ok;
+
+        cp_in_backend = true;
+        ok = cp->backend->sync_range(cp, pa, len);
+        cp_in_backend = false;
+        qemu_mutex_unlock(&cp->backend_lock);
+        return ok;
+    }
+    qemu_spin_lock(&cp_pending.lock);
+    cp_pending.want_image = false;
+    cp_pending.want_pa = pa;
+    cp_pending.want_len = len;
+    qatomic_set(&cp_pending.want, true);
+    qemu_spin_unlock(&cp_pending.lock);
+    return false;
+}
+
+/* A picture the GPU thread made for the display (cp_fetch_wanted). */
+static struct {
+    GMutex lock;
+    ProsperoScanoutReq req;
+    uint32_t *px;
+    size_t cap;
+    int64_t made_ms;
+    bool ready, refused;
+} cp_shot;
+
+static bool cp_shot_same(const ProsperoScanoutReq *a,
+                         const ProsperoScanoutReq *b)
+{
+    return a->pa == b->pa && a->w == b->w && a->h == b->h &&
+           a->pitch == b->pitch && a->sw_mode == b->sw_mode &&
+           a->fmt == b->fmt && a->swap_rb == b->swap_rb &&
+           a->out_w == b->out_w && a->out_h == b->out_h;
+}
+
+/* cp_shot.lock held: room for one picture. */
+static uint32_t *cp_shot_room(const ProsperoScanoutReq *req)
+{
+    size_t need = (size_t)req->out_w * req->out_h * 4u;
+
+    if (cp_shot.cap < need) {
+        g_free(cp_shot.px);
+        cp_shot.px = g_try_malloc(need);
+        cp_shot.cap = cp_shot.px ? need : 0;
+    }
+    return cp_shot.px;
+}
+
+int prospero_gpu_cp_scanout_image(ProsperoGpuCp *cp,
+                                  const ProsperoScanoutReq *req,
+                                  uint32_t *dst, size_t stride)
+{
+    int ret = -1;
+    uint32_t y;
+
+    if (!cp || !cp->backend || !cp->backend->scanout_image) {
+        return -1;
+    }
+    g_mutex_lock(&cp_shot.lock);
+    if ((cp_shot.ready || cp_shot.refused) &&
+        cp_shot_same(&cp_shot.req, req) &&
+        g_get_monotonic_time() / 1000 - cp_shot.made_ms < 100) {
+        ret = cp_shot.ready ? 1 : -1;
+    } else if (!prospero_gpu_pending_hit(req->pa, 1)) {
+        ret = -1;
+    } else if (qemu_mutex_trylock(&cp->backend_lock) == 0) {
+        cp_in_backend = true;
+        if (cp_shot_room(req) &&
+            cp->backend->scanout_image(cp, req, cp_shot.px)) {
+            ret = 1;
+        }
+        cp_in_backend = false;
+        qemu_mutex_unlock(&cp->backend_lock);
+    } else {
+        qemu_spin_lock(&cp_pending.lock);
+        cp_pending.want_req = *req;
+        cp_pending.want_image = true;
+        cp_pending.want_pa = req->pa;
+        cp_pending.want_len = 1;
+        qatomic_set(&cp_pending.want, true);
+        qemu_spin_unlock(&cp_pending.lock);
+        ret = 0;
+    }
+    if (ret == 1) {
+        for (y = 0; y < req->out_h; y++) {
+            memcpy((uint8_t *)dst + y * stride,
+                   cp_shot.px + (size_t)y * req->out_w, req->out_w * 4u);
+        }
+    }
+    if (ret) {
+        cp_shot.ready = cp_shot.refused = false;
+    }
+    g_mutex_unlock(&cp_shot.lock);
+    return ret;
+}
+
+/* GPU thread, inside a backend call: serve the display's request. */
+static void cp_fetch_wanted(ProsperoGpuCp *cp)
+{
+    ProsperoScanoutReq req;
+    uint64_t pa, len;
+    bool image;
+
+    if (likely(!qatomic_read(&cp_pending.want))) {
+        return;
+    }
+    qemu_spin_lock(&cp_pending.lock);
+    pa = cp_pending.want_pa;
+    len = cp_pending.want_len;
+    req = cp_pending.want_req;
+    image = cp_pending.want_image;
+    cp_pending.want_image = false;
+    qatomic_set(&cp_pending.want, false);
+    qemu_spin_unlock(&cp_pending.lock);
+    if (image && prospero_gpu_pending_hit(pa, len)) {
+        /* The display never holds this lock while waiting for backend_lock. */
+        g_mutex_lock(&cp_shot.lock);
+        cp_shot.req = req;
+        cp_shot.ready = cp_shot_room(&req) &&
+                        cp->backend->scanout_image(cp, &req, cp_shot.px);
+        cp_shot.refused = !cp_shot.ready;
+        cp_shot.made_ms = g_get_monotonic_time() / 1000;
+        g_mutex_unlock(&cp_shot.lock);
+        return;                 /* refused: the display then asks for RAM */
+    }
+    if (prospero_gpu_pending_hit(pa, len)) {
+        cp->backend->sync_range(cp, pa, len);
+    }
+}
+
+/* One physically contiguous piece of a prospero_cp_mem_rw() access. */
+static bool cp_bus_rw(ProsperoGpuCp *cp, bool gpuvm_en, uint64_t bus,
+                      void *buf, unsigned n, bool wr)
+{
+    ProsperoGpuEngine *e = cp->eng;
+    MemTxResult res;
+
+    if (!cp_fetch_pending(cp, gpuvm_en ? bus : 0,
+                          gpuvm_en ? n : n > 4096u ? UINT64_MAX : 0)) {
+        return false;
+    }
+    if (gpuvm_en) {
+        /* Oberon GCVM translates GPU VAs directly to unified physical
+         * GDDR6 RAM (bypassing PCIe IOMMU). Restrict strictly to RAM. */
+        return cp_phys_ram_rw(bus, buf, n, wr);
+    }
+    if (n > 4096u && !prospero_dma_ram_ok(e->gpu, bus, n, wr, MAX_ADDRESS)) {
+        /* Same page-by-page outcome as before coalescing (partial copy up
+         * to the first bad page). */
+        while (n) {
+            unsigned c = MIN(n, 4096u - (unsigned)(bus & 4095u));
+
+            if (!cp_bus_rw(cp, gpuvm_en, bus, buf, c, wr)) {
+                return false;
+            }
+            bus += c;
+            buf = (uint8_t *)buf + c;
+            n -= c;
+        }
+        return true;
+    }
+    if (!prospero_dma_ram_ok(e->gpu, bus, n, wr, MAX_ADDRESS)) {
+        return false;
+    }
+    res = wr ? pci_dma_write(e->gpu, bus, buf, n)
+             : pci_dma_read(e->gpu, bus, buf, n);
     return res == MEMTX_OK;
 }
 
@@ -326,31 +692,456 @@ bool prospero_cp_mem_rw(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
     if (!len || va > MAX_ADDRESS || len - 1 > MAX_ADDRESS - va) {
         return false;
     }
-    while (len) {
-        uint64_t bus;
-        unsigned n = MIN(len, 4096u - (unsigned)(va & 4095u));
-        if (!cp_translate(cp, vmid, va, wr, &bus)) {
+    /*
+     * perf-max: translate page by page as before, but copy physically
+     * contiguous pages as one run (one region lookup and one memcpy instead
+     * of one per 4 KiB). Large render targets and textures are normally
+     * backed by contiguous memory, so a 32 MiB plane becomes a handful of
+     * copies instead of 8192. Translation and fault semantics are unchanged:
+     * every page is still translated, and the copy of the pages translated
+     * so far happens before a later translation fault is reported, as the
+     * per-page loop did.
+     */
+    {
+        uint64_t run_bus = 0;
+        uint8_t *run_buf = buf;
+        unsigned run_len = 0;
+
+        while (len) {
+            uint64_t bus, avail;
+            unsigned n;
+
+            if (!cp_translate_leaf(cp, vmid, va, wr, &bus, &avail)) {
+                if (run_len) {
+                    cp_bus_rw(cp, gpuvm_en, run_bus, run_buf, run_len, wr);
+                }
+                return false;
+            }
+            n = (unsigned)MIN((uint64_t)len, avail);
+            if (run_len && bus == run_bus + run_len) {
+                run_len += n;
+            } else {
+                if (run_len &&
+                    !cp_bus_rw(cp, gpuvm_en, run_bus, run_buf, run_len, wr)) {
+                    return false;
+                }
+                run_bus = bus;
+                run_buf = buf;
+                run_len = n;
+            }
+            va += n;
+            buf = (uint8_t *)buf + n;
+            len -= n;
+        }
+        return !run_len ||
+               cp_bus_rw(cp, gpuvm_en, run_bus, run_buf, run_len, wr);
+    }
+}
+
+/*
+ * A chunk that cannot be mapped: one write per run of changed dwords. `addr` is
+ * a VA of context `vmid`, or guest-physical with `phys`.
+ */
+static bool cp_merge_runs(ProsperoGpuCp *cp, bool phys, uint8_t vmid,
+                          uint64_t addr, const uint32_t *now,
+                          const uint32_t *old, unsigned ndw)
+{
+    unsigned i = 0, end;
+
+    while (i < ndw) {
+        for (end = i; end < ndw && now[end] != old[end]; end++) {
+        }
+        if (end == i) {
+            i++;
+            continue;
+        }
+        if (phys
+            ? !cp_phys_ram_rw(addr + i * 4u, (void *)(now + i),
+                              (end - i) * 4u, true)
+            : !prospero_cp_mem_rw(cp, vmid, addr + i * 4u, (void *)(now + i),
+                                  (end - i) * 4u, true)) {
             return false;
         }
-        if (gpuvm_en) {
-            /* Oberon GCVM translates GPU VAs directly to unified physical
-             * GDDR6 RAM (bypassing PCIe IOMMU). Restrict strictly to RAM. */
-            if (!cp_phys_ram_rw(bus, buf, n, wr)) {
-                return false;
+        i = end;
+    }
+    return true;
+}
+
+/*
+ * Store a chunk's changed dwords through one mapping of physical `pa`. False,
+ * with nothing written, when the chunk is not plain writable RAM.
+ */
+static bool cp_merge_mapped(uint64_t pa, const uint32_t *now,
+                            const uint32_t *old, unsigned n)
+{
+    hwaddr xlat, plen = n;
+    MemoryRegion *mr;
+    uint32_t *host;
+    unsigned i;
+
+    if (pa > MAX_ADDRESS || n - 1 > MAX_ADDRESS - pa) {
+        return false;
+    }
+    WITH_RCU_READ_LOCK_GUARD() {
+        mr = address_space_translate(&address_space_memory, pa, &xlat, &plen,
+                                     true, MEMTXATTRS_UNSPECIFIED);
+        if (plen < n || !memory_region_is_ram(mr) ||
+            memory_region_is_rom(mr) || memory_region_is_ram_device(mr)) {
+            return false;
+        }
+    }
+    plen = n;
+    host = address_space_map(&address_space_memory, pa, &plen, true,
+                             MEMTXATTRS_UNSPECIFIED);
+    if (!host) {
+        return false;
+    }
+    if (plen < n) {
+        address_space_unmap(&address_space_memory, host, plen, true, 0);
+        return false;
+    }
+    for (i = 0; i < n / 4u; i++) {
+        /* Never rewrite an unchanged dword: a vCPU may be storing to it. */
+        if (now[i] != old[i]) {
+            qatomic_set(&host[i], now[i]);
+        }
+    }
+    /* Marks the page dirty, which the write tracker relies on. */
+    address_space_unmap(&address_space_memory, host, plen, true, plen);
+    return true;
+}
+
+bool prospero_cp_mem_merge(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                           const void *now, const void *old, uint64_t len)
+{
+    bool gpuvm_en = (cp->eng->r[REG_GCVM_CTX_CNTL(vmid & 0xfu)] & 1u) != 0;
+    const uint8_t *src = now, *was = old;
+
+    if (!len || va > MAX_ADDRESS || len - 1 > MAX_ADDRESS - va ||
+        !QEMU_IS_ALIGNED(va | len, 4)) {
+        return false;
+    }
+    while (len) {
+        unsigned n = MIN(len, 4096u - (va & 4095u));
+
+        /* Compare first: an untouched read-only page must not fault. */
+        if (memcmp(src, was, n)) {
+            const uint32_t *nw = (const uint32_t *)src;
+            const uint32_t *od = (const uint32_t *)was;
+            bool stored = false;
+            uint64_t pa, avail;
+
+            if (gpuvm_en) {
+                if (!cp_translate_leaf(cp, vmid, va, true, &pa, &avail) ||
+                    !cp_fetch_pending(cp, pa, n)) {
+                    return false;
+                }
+                stored = cp_merge_mapped(pa, nw, od, n);
             }
-        } else {
-            MemTxResult res;
-            if (!prospero_dma_ram_ok(e->gpu, bus, n, wr, MAX_ADDRESS)) {
-                return false;
-            }
-            res = wr ? pci_dma_write(e->gpu, bus, buf, n)
-                     : pci_dma_read(e->gpu, bus, buf, n);
-            if (res != MEMTX_OK) {
+            if (!stored &&
+                !cp_merge_runs(cp, false, vmid, va, nw, od, n / 4u)) {
                 return false;
             }
         }
         va += n;
-        buf = (uint8_t *)buf + n;
+        src += n;
+        was += n;
+        len -= n;
+    }
+    return true;
+}
+
+bool prospero_cp_phys_merge(ProsperoGpuCp *cp, const ProsperoPhysRun *run,
+                            int n, const void *now, const void *old)
+{
+    const uint8_t *src = now, *was = old;
+    int i;
+
+    for (i = 0; i < n; i++) {
+        uint64_t pa = run[i].lo, len = run[i].hi - run[i].lo;
+
+        if (!QEMU_IS_ALIGNED(pa | len, 4)) {
+            return false;
+        }
+        while (len) {
+            unsigned c = MIN(len, 4096u - (pa & 4095u));
+            const uint32_t *nw = (const uint32_t *)src;
+            const uint32_t *od = (const uint32_t *)was;
+
+            if (memcmp(src, was, c) && !cp_merge_mapped(pa, nw, od, c) &&
+                !cp_merge_runs(cp, true, 0, pa, nw, od, c / 4u)) {
+                return false;
+            }
+            pa += c;
+            src += c;
+            was += c;
+            len -= c;
+        }
+    }
+    return true;
+}
+
+/*
+ * perf-max: true when guest [va, va + len) holds exactly `buf`. Reads through
+ * a small cache-resident bounce buffer and stops at the first difference, so
+ * validating a cached 33 MB copy needs no 33 MB allocation. Faults compare
+ * unequal.
+ */
+/*
+ * perf-max: compare one physically contiguous run in place, on the RAM
+ * block's host pointer (no copy). The same RAM-only rule as cp_bus_rw: GCVM
+ * runs are system physical addresses, the others go through the GPU's
+ * PCI/IOMMU address space. Returns false on a mismatch, *ok = false when the
+ * run is not plain RAM (the caller then falls back to the copying compare).
+ */
+static bool cp_bus_equal(ProsperoGpuCp *cp, bool gpuvm_en, uint64_t bus,
+                         const uint8_t *buf, uint64_t n, bool *ok)
+{
+    AddressSpace *as = gpuvm_en ? &address_space_memory
+                                : pci_get_address_space(cp->eng->gpu);
+
+    *ok = false;
+    if (!n || bus > MAX_ADDRESS || n - 1 > MAX_ADDRESS - bus ||
+        (!gpuvm_en && !(pci_get_word(cp->eng->gpu->config + PCI_COMMAND) &
+                        PCI_COMMAND_MASTER))) {
+        return true;
+    }
+    if (!cp_fetch_pending(cp, gpuvm_en ? bus : 0, gpuvm_en ? n : UINT64_MAX)) {
+        return true;
+    }
+    RCU_READ_LOCK_GUARD();
+    while (n) {
+        hwaddr xlat, rem = n;
+        MemoryRegion *mr = address_space_translate(as, bus, &xlat, &rem, false,
+                                                   MEMTXATTRS_UNSPECIFIED);
+        const uint8_t *host;
+
+        if (!rem || !memory_region_is_ram(mr) ||
+            memory_region_is_ram_device(mr)) {
+            return true;
+        }
+        rem = MIN(rem, (hwaddr)n);
+        host = (const uint8_t *)memory_region_get_ram_ptr(mr) + xlat;
+        if (memcmp(host, buf, rem)) {
+            *ok = true;
+            return false;
+        }
+        bus += rem;
+        buf += rem;
+        n -= rem;
+    }
+    *ok = true;
+    return true;
+}
+
+/* In-place variant of prospero_cp_mem_equal; *ok = false: not decided. */
+static bool cp_mem_equal_direct(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                                const uint8_t *buf, uint64_t len, bool *ok)
+{
+    bool gpuvm_en = (cp->eng->r[REG_GCVM_CTX_CNTL(vmid & 0xfu)] & 1u) != 0;
+    uint64_t run_bus = 0, run_len = 0;
+    const uint8_t *run_buf = buf;
+
+    *ok = false;
+    if (!len || va > MAX_ADDRESS || len - 1 > MAX_ADDRESS - va) {
+        return false;
+    }
+    while (len) {
+        uint64_t bus, avail, n;
+
+        if (!cp_translate_leaf(cp, vmid, va, false, &bus, &avail)) {
+            *ok = true;             /* a fault compares unequal */
+            return false;
+        }
+        n = MIN(len, avail);
+        if (run_len && bus == run_bus + run_len) {
+            run_len += n;
+        } else {
+            if (run_len &&
+                !cp_bus_equal(cp, gpuvm_en, run_bus, run_buf, run_len, ok)) {
+                return false;
+            }
+            if (run_len && !*ok) {
+                return false;
+            }
+            run_bus = bus;
+            run_buf = buf;
+            run_len = n;
+        }
+        va += n;
+        buf += n;
+        len -= n;
+    }
+    return cp_bus_equal(cp, gpuvm_en, run_bus, run_buf, run_len, ok);
+}
+
+/* --- guest write tracking (gpu_dirty.h) --- */
+
+const ProsperoDirtyOps *prospero_dirty_ops;
+
+static bool cp_watch_run(ProsperoGpuCp *cp, uint64_t pa, uint64_t len,
+                         ProsperoMemWatch *w, bool *guest, uint64_t since,
+                         unsigned long *written, uint64_t bit)
+{
+    if (pa > MAX_ADDRESS || len - 1 > MAX_ADDRESS - pa) {
+        return false;
+    }
+    /* The range's newest contents may still be on the host GPU. */
+    if (!cp_fetch_pending(cp, pa, len)) {
+        return false;
+    }
+    w->map = (w->map ^ pa) * 0x9e3779b97f4a7c15ULL;
+    w->map = ((w->map ^ (w->map >> 29)) ^ len) * 0xc2b2ae3d27d4eb4fULL;
+    RCU_READ_LOCK_GUARD();
+    while (len) {
+        hwaddr xlat, rem = len;
+        MemoryRegion *mr = address_space_translate(&address_space_memory, pa,
+                                                   &xlat, &rem, false,
+                                                   MEMTXATTRS_UNSPECIFIED);
+
+        rem = MIN(rem, (hwaddr)len);
+        if (!rem || !memory_region_is_ram(mr) ||
+            !prospero_dirty_ops->sync(mr, xlat, pa, rem, &w->epoch, guest,
+                                      since, written, bit)) {
+            return false;
+        }
+        bit += ((pa & 4095u) + rem) >> 12;
+        pa += rem;
+        len -= rem;
+    }
+    return true;
+}
+
+static bool cp_mem_watch(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                         uint64_t len, ProsperoMemWatch *w, bool *guest,
+                         uint64_t since, unsigned long *written)
+{
+    ProsperoMemWatch now = { .map = 14695981039346656037ULL };
+    uint64_t run_bus = 0, run_len = 0, base = va & ~4095ULL, run_va = va;
+    bool wrote = false;
+
+    w->epoch = 0;
+    /* Only GCVM addresses are physical ones; the rest pass an IOMMU. */
+    if (!prospero_dirty_ops || !len || va > MAX_ADDRESS ||
+        len - 1 > MAX_ADDRESS - va ||
+        !(cp->eng->r[REG_GCVM_CTX_CNTL(vmid & 0xfu)] & 1u)) {
+        return false;
+    }
+    while (len) {
+        uint64_t bus, avail, n;
+
+        if (!cp_translate_leaf(cp, vmid, va, false, &bus, &avail)) {
+            return false;
+        }
+        n = MIN(len, avail);
+        if (run_len && bus == run_bus + run_len) {
+            run_len += n;
+        } else {
+            if (run_len &&
+                !cp_watch_run(cp, run_bus, run_len, &now, &wrote, since,
+                              written, (run_va - base) >> 12)) {
+                return false;
+            }
+            run_va = va;
+            run_bus = bus;
+            run_len = n;
+        }
+        va += n;
+        len -= n;
+    }
+    if (!cp_watch_run(cp, run_bus, run_len, &now, &wrote, since, written,
+                      (run_va - base) >> 12)) {
+        return false;
+    }
+    *w = now;
+    if (guest) {
+        *guest |= wrote;
+    }
+    return true;
+}
+
+bool prospero_cp_mem_watch(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                           uint64_t len, ProsperoMemWatch *w, bool *guest)
+{
+    return cp_mem_watch(cp, vmid, va, len, w, guest, 0, NULL);
+}
+
+int prospero_cp_mem_written(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                            uint64_t len, const ProsperoMemWatch *w,
+                            unsigned long *written)
+{
+    ProsperoMemWatch now;
+
+    if (!w->epoch ||
+        !cp_mem_watch(cp, vmid, va, len, &now, NULL, w->epoch, written) ||
+        now.map != w->map) {
+        return -1;
+    }
+    return now.epoch != w->epoch;
+}
+
+int prospero_cp_phys_runs(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                          uint64_t len, ProsperoPhysRun *out, int max)
+{
+    int n = 0;
+
+    if (!len || va > MAX_ADDRESS || len - 1 > MAX_ADDRESS - va ||
+        !(cp->eng->r[REG_GCVM_CTX_CNTL(vmid & 0xfu)] & 1u)) {
+        return -1;
+    }
+    while (len) {
+        uint64_t bus, avail, c;
+
+        /* Read-only memory must fail now, not when it is stored later. */
+        if (!cp_translate_leaf(cp, vmid, va, true, &bus, &avail)) {
+            return -1;
+        }
+        c = MIN(len, avail);
+        if (n && out[n - 1].hi == bus) {
+            out[n - 1].hi += c;
+        } else {
+            if (n == max) {
+                return -1;
+            }
+            out[n++] = (ProsperoPhysRun) { bus, bus + c };
+        }
+        va += c;
+        len -= c;
+    }
+    return n;
+}
+
+bool prospero_cp_mem_unchanged(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                               uint64_t len, const ProsperoMemWatch *w)
+{
+    ProsperoMemWatch now;
+
+    return w->epoch && prospero_cp_mem_watch(cp, vmid, va, len, &now, NULL) &&
+           now.map == w->map && now.epoch == w->epoch;
+}
+
+bool prospero_cp_mem_equal(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                           const void *buf, uint64_t len)
+{
+    enum { CHUNK = 256 * 1024 };
+    bool ok;
+    bool eq = cp_mem_equal_direct(cp, vmid, va, buf, len, &ok);
+
+    if (ok) {
+        return eq;
+    }
+    g_autofree uint8_t *bounce = g_malloc(MIN(len, (uint64_t)CHUNK));
+    const uint8_t *p = buf;
+
+    while (len) {
+        unsigned n = (unsigned)MIN(len, (uint64_t)CHUNK);
+
+        if (!prospero_cp_mem_rw(cp, vmid, va, bounce, n, false) ||
+            memcmp(bounce, p, n)) {
+            return false;
+        }
+        va += n;
+        p += n;
         len -= n;
     }
     return true;
@@ -415,6 +1206,7 @@ void prospero_cp_state_defaults(CpPipelineState *st)
     }
     memset(st->cb_blend_color, 0, sizeof(st->cb_blend_color));
     st->db_render_control = 0;
+    st->db_count_control = 0;
     st->db_depth_control = 0;
     st->db_stencil_control = 0;
     st->db_stencil_refmask = 0;
@@ -588,6 +1380,7 @@ static void track_context_reg(CpPipelineState *st, uint32_t idx, uint32_t val)
     }
     switch (idx) {
     case 0xa000u: st->db_render_control = val; break;
+    case 0xa001u: st->db_count_control = val; break;
     case 0xa005u: set_addr_lo(&st->db_htile_base, val); break;
     case 0xa007u: st->db_depth_size_xy = val; break;
     case 0xa00au: st->db_stencil_clear = val; break;
@@ -753,7 +1546,7 @@ static CpQueue *cp_select_queue(ProsperoGpuCp *cp, uint32_t srbm)
         return NULL;
     }
     if (me <= MEC_N_MES && pipe < MEC_N_PIPES && queue < MEC_N_QUEUES) {
-        return &cp->mec[me - 1][pipe][queue];
+        return &cp->mec[(me - 1) * MEC_N_PIPES + pipe][queue];
     }
     return NULL;
 }
@@ -767,8 +1560,7 @@ static CpQueue *cp_queue_by_index(ProsperoGpuCp *cp, unsigned n)
     }
     n -= gfx;
     if (n < MEC_N_MES * MEC_N_PIPES * MEC_N_QUEUES) {
-        return &cp->mec[n / (MEC_N_PIPES * MEC_N_QUEUES)]
-                       [(n / MEC_N_QUEUES) % MEC_N_PIPES][n % MEC_N_QUEUES];
+        return &cp->mec[n / MEC_N_QUEUES][n % MEC_N_QUEUES];
     }
     return NULL;
 }
@@ -821,6 +1613,36 @@ static int q_fault(ProsperoGpuCp *cp, CpQueue *q, const char *msg)
     return CP_FAULT;
 }
 
+/* Observation only: say which stage of a stream fetch failed. */
+static void cp_explain_fetch(ProsperoGpuCp *cp, CpQueue *q, unsigned depth,
+                             uint8_t vmid, uint64_t va, uint32_t pos,
+                             uint32_t avail)
+{
+    const uint32_t *r = cp->eng->r;
+    uint8_t v = vmid & 0xfu;
+    uint32_t cntl = r[REG_GCVM_CTX_CNTL(v)];
+    uint64_t bus = 0;
+    bool tr = cp_translate(cp, vmid, va, false, &bus);
+    static uint32_t logged;
+
+    if (logged++ >= 32u) {
+        return;
+    }
+    qemu_log_mask(LOG_UNIMP,
+                  "prospero-gpu-cp: %s%u.%u.%u fetch fault depth=%u vmid=%u "
+                  "va=0x%" PRIx64 " pos=0x%x avail=0x%x cntl=0x%x "
+                  "root=0x%" PRIx64 " start=0x%" PRIx64 " end=0x%" PRIx64
+                  " translate=%d bus=0x%" PRIx64 " bus_ram=%d\n",
+                  q->is_mec ? "mec" : "gfx", q->me, q->pipe, q->queue, depth,
+                  v, va, pos, avail, cntl,
+                  reg_pair(r, REG_GCVM_CTX_BASE(v)),
+                  reg_pair(r, REG_GCVM_CTX_START(v)),
+                  reg_pair(r, REG_GCVM_CTX_END(v)), tr, bus,
+                  tr ? cp_phys_ram_rw(bus, &(uint32_t){0}, 4, false) : -1);
+}
+
+static void cp_arm_timer(ProsperoGpuCp *cp, int64_t delay_ns);
+
 static void q_drop_stream_state(CpQueue *q)
 {
     q->ib_depth = 0;
@@ -830,6 +1652,16 @@ static void q_drop_stream_state(CpQueue *q)
     q->waiting = false;
     q->wait_logged = false;
     q->blocked = false;
+}
+
+/* Register writes may land while the GPU thread runs q without the BQL. */
+static void q_request_drop(CpQueue *q)
+{
+    if (q->running) {
+        q->drop_pending = true;
+    } else {
+        q_drop_stream_state(q);
+    }
 }
 
 static bool cp_eval_cmp(uint32_t func, uint64_t val, uint64_t ref)
@@ -1086,13 +1918,154 @@ static bool cp_predicate_passes(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid)
     return draw_if_set ? (v != 0) : (v == 0);
 }
 
+/* A compositor can nest a client's IB in its own address space. Report the
+ * actual stream containing the work, before backend execution. This does
+ * not imply successful rasterization or identify the client by itself. */
+static void cp_trace_nested(ProsperoGpuCp *cp, CpQueue *q, const char *event,
+                            uint32_t value, uint64_t target)
+{
+    const CpIb *ib;
+
+    if (!cp->nested_trace_left || q->ib_depth < 2 ||
+        !qemu_loglevel_mask(LOG_UNIMP)) {
+        return;
+    }
+    ib = &q->ib[q->ib_depth - 1];
+    cp->nested_trace_left--;
+    qemu_log_mask(LOG_UNIMP, "prospero-cp: nested-ib %s%u.%u.%u vmid=%u "
+                  "base=0x%" PRIx64 " dw=%u parent=0x%" PRIx64
+                  " packet=%" PRIu64 " %s pos=%u value=%u target=0x%" PRIx64 "\n",
+                  q->is_mec ? "mec" : "gfx", q->me, q->pipe, q->queue,
+                  ib->vmid, ib->base, ib->size, q->ib[q->ib_depth - 2].base,
+                  cp->packets, event, ib->rp, value, target);
+}
+
+/* Log the actual fetch without a guest re-read or flush. Exclude wait
+ * retries and keep the legacy nested-only budget independent. */
+static void cp_trace_packet(ProsperoGpuCp *cp, const CpQueue *q, uint8_t vmid,
+                            unsigned depth, uint64_t base, uint32_t size,
+                            uint32_t pos, const uint32_t *w, uint32_t n, int rc)
+{
+    if (rc == CP_WAIT || !qemu_loglevel_mask(LOG_UNIMP)) {
+        return;
+    }
+    if (n > cp->pm4_words_left) {
+        cp->pm4_left = 0;
+    } else {
+        g_autoptr(GString) words = g_string_sized_new(n * 8u);
+        for (unsigned i = 0; i < n; i++) {
+            g_string_append_printf(words, "%08x", w[i]);
+        }
+        qemu_log_mask(LOG_UNIMP, "prospero-cp: pm4 %s%u.%u.%u vmid=%u "
+                      "depth=%u base=0x%" PRIx64 " dw=%u pos=%u packet=%" PRIu64
+                      " rc=%d words=%s\n",
+                      q->is_mec ? "mec" : "gfx", q->me, q->pipe, q->queue,
+                      vmid, depth, base, size, pos, cp->packets, rc, words->str);
+        cp->pm4_left--;
+        cp->pm4_words_left -= n;
+    }
+    if (!cp->pm4_left || !cp->pm4_words_left) {
+        cp->pm4_left = 0;
+        qemu_log_mask(LOG_UNIMP, "prospero-cp: pm4-budget exhausted\n");
+    }
+}
+
+/* --- flight recorder: the packets before an unreadable shader --- */
+
+#define CP_REC_PACKETS 160u
+
+static struct CpRecPacket {
+    uint8_t vmid, pipe, depth, op;
+    uint16_t n;
+    uint32_t w[6];
+} cp_rec[CP_REC_PACKETS];
+static uint32_t cp_rec_n;
+
+static void cp_rec_packet(const CpQueue *q, uint8_t vmid, unsigned depth,
+                          const uint32_t *w, uint32_t nwords)
+{
+    struct CpRecPacket *p = &cp_rec[cp_rec_n++ % CP_REC_PACKETS];
+
+    p->vmid = vmid;
+    p->pipe = q->pipe | (q->is_mec ? 0x80u : 0);
+    p->depth = depth;
+    p->op = (w[0] >> 8) & 0xffu;
+    p->n = MIN(nwords, 0xffffu);
+    for (uint32_t i = 0; i < G_N_ELEMENTS(p->w); i++) {
+        p->w[i] = i + 1u < nwords ? w[i + 1u] : 0;
+    }
+}
+
+static void cp_explain_program(ProsperoGpuCp *cp, uint8_t vmid,
+                               const char *stage, uint64_t addr)
+{
+    uint32_t w[8] = { 0 };
+    uint64_t bus = 0;
+    bool tr, rd;
+
+    if (!addr) {
+        return;
+    }
+    tr = cp_translate(cp, vmid, addr, false, &bus);
+    rd = prospero_cp_mem_rw(cp, vmid, addr, w, sizeof(w), false);
+    qemu_log_mask(LOG_UNIMP, "prospero-cp: bad draw %s=0x%" PRIx64
+                  " translate=%d bus=0x%" PRIx64 " read=%d %08x %08x %08x %08x"
+                  " %08x %08x %08x %08x\n", stage, addr, tr, bus, rd,
+                  w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+}
+
+/*
+ * A draw whose program can't be read or decoded draws nothing. Stopping the
+ * queue instead makes the guest reset the GPU and lose every client.
+ * PROSPERO_GPU_BAD_SHADER_STOP=1 stops it, as before.
+ */
+static bool cp_skip_bad_shader(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
+                               const char *err)
+{
+    static int stop = -1;
+    static uint32_t logged;
+
+    if (!g_str_has_prefix(err, "shader fetch/decode fault") &&
+        !g_str_has_prefix(err, "unsupported RDNA insn")) {
+        return false;
+    }
+    if (stop < 0) {
+        const char *e = getenv("PROSPERO_GPU_BAD_SHADER_STOP");
+        stop = e && e[0] == '1';
+    }
+    if (logged < 64u) {
+        qemu_log_mask(LOG_UNIMP, "prospero-cp: bad draw #%u packet=%" PRIu64
+                      " pipe=%u vmid=%u %s: %s\n", ++logged, cp->packets,
+                      q->pipe, vmid, stop ? "stops" : "skipped", err);
+        cp_explain_program(cp, vmid, "es", q->st.es_pgm_addr);
+        cp_explain_program(cp, vmid, "vs", q->st.vs_pgm_addr);
+        cp_explain_program(cp, vmid, "ps", q->st.ps_pgm_addr);
+        for (uint32_t i = CP_REC_PACKETS; logged <= 4u && i; i--) {
+            const struct CpRecPacket *p;
+
+            if (cp_rec_n < i) {
+                continue;
+            }
+            p = &cp_rec[(cp_rec_n - i) % CP_REC_PACKETS];
+            qemu_log_mask(LOG_UNIMP, "prospero-cp: rec -%u pipe=%x vmid=%u "
+                          "d=%u op=0x%02x n=%u %08x %08x %08x %08x %08x %08x\n",
+                          i, p->pipe, p->vmid, p->depth, p->op, p->n, p->w[0],
+                          p->w[1], p->w[2], p->w[3], p->w[4], p->w[5]);
+        }
+    }
+    return !stop;
+}
+
 static int cp_draw(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
                    uint32_t count, bool indexed, uint64_t index_addr)
 {
     char err[160] = { 0 };
     static uint32_t draw_log_cnt;
+    const char *skip = NULL;
+    bool ok = true;
 
-    if (draw_log_cnt < 24u) {
+    cp_trace_nested(cp, q, "draw-attempt", count, q->st.cb[0].base);
+    if (draw_log_cnt < 24u || cp->vmid_draws[vmid & 31u] < 4u) {
         CpVertexStage vs;
         draw_log_cnt++;
         prospero_cp_vertex_stage(&q->st, &vs);
@@ -1109,14 +2082,46 @@ static int cp_draw(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
                       q->st.cb[0].attrib3, q->st.cb[0].info);
     }
     cp->draws++;
+    cp->vmid_draws[vmid & 31u]++;
     if (!count) {
-        return CP_OK;
+        skip = "zero-count";
+    } else {
+        int64_t t = prospero_gpu_prof_now();
+
+        cp_backend_enter(cp);
+        ok = cp->backend->exec_draw(cp, vmid, &q->st, count, indexed,
+                                    index_addr, &skip, err, sizeof(err));
+        cp_backend_exit(cp);
+        prospero_gpu_prof_add(PROSPERO_PROF_DRAW, t);
+        if (!ok && cp_skip_bad_shader(cp, q, vmid, err)) {
+            ok = true;
+            skip = "bad-shader";
+        }
     }
-    if (!cp->backend->exec_draw(cp, vmid, &q->st, count, indexed, index_addr,
-                                err, sizeof(err))) {
-        return q_fault(cp, q, err);
+    if (!ok) {
+        cp->draw_failed++;
+    } else if (skip) {
+        cp->draw_skipped++;
+    } else {
+        cp->draw_completed++;
     }
-    return CP_OK;
+    if (cp->draw_trace_left && qemu_loglevel_mask(LOG_UNIMP)) {
+        CpVertexStage vs;
+        prospero_cp_vertex_stage(&q->st, &vs);
+        qemu_log_mask(LOG_UNIMP, "prospero-cp: draw-result packet=%" PRIu64
+                      " vmid=%u count=%u result=%s cb0=0x%" PRIx64
+                      " mask=0x%x info=0x%x attr2=0x%x attr3=0x%x"
+                      " vs=0x%" PRIx64 " ps=0x%" PRIx64 "\n",
+                      cp->packets, vmid, count, !ok ? "failed" :
+                      (skip ? skip : "completed"), q->st.cb[0].base,
+                      q->st.cb_target_mask, q->st.cb[0].info,
+                      q->st.cb[0].attrib2, q->st.cb[0].attrib3,
+                      vs.pgm_addr, q->st.ps_pgm_addr);
+        if (!--cp->draw_trace_left) {
+            qemu_log_mask(LOG_UNIMP, "prospero-cp: draw-budget exhausted\n");
+        }
+    }
+    return ok ? CP_OK : q_fault(cp, q, err);
 }
 
 static uint32_t cp_index_bytes(const CpPipelineState *st)
@@ -1183,7 +2188,8 @@ static int cp_dispatch(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
     static uint32_t disp_log_cnt;
     bool ok;
 
-    if (disp_log_cnt < 24u) {
+    cp_trace_nested(cp, q, "dispatch-attempt", init, q->st.cs_pgm_addr);
+    if (disp_log_cnt < 24u || cp->vmid_dispatches[vmid & 31u] < 4u) {
         disp_log_cnt++;
         qemu_log_mask(LOG_UNIMP,
                       "prospero-cp: DISPATCH vmid=%u dim=(%u,%u,%u) init=0x%x "
@@ -1193,6 +2199,7 @@ static int cp_dispatch(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
                       q->st.cs_rsrc2, q->st.cs_pgm_addr);
     }
     cp->dispatches++;
+    cp->vmid_dispatches[vmid & 31u]++;
     if (!(init & 1u)) {                              /* COMPUTE_SHADER_EN */
         return CP_OK;
     }
@@ -1213,10 +2220,60 @@ static int cp_dispatch(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
         memcpy(q->st.cs_start, saved_start, sizeof(saved_start));
         return CP_OK;
     }
-    ok = cp->backend->exec_cs(cp, vmid, &q->st, dim[0], dim[1], dim[2],
-                              err, sizeof(err));
+    {
+        int64_t t = prospero_gpu_prof_now();
+        cp_backend_enter(cp);
+        ok = cp->backend->exec_cs(cp, vmid, &q->st, dim[0], dim[1], dim[2],
+                                  err, sizeof(err));
+        cp_backend_exit(cp);
+        prospero_gpu_prof_add(PROSPERO_PROF_CS, t);
+    }
     memcpy(q->st.cs_start, saved_start, sizeof(saved_start));
     return ok ? CP_OK : q_fault(cp, q, err);
+}
+
+static bool cp_flush_with(ProsperoGpuCp *cp, bool (*fl)(ProsperoGpuCp *cp),
+                          const char *fn, int line);
+
+/* perf-max: pending compute buffers go to memory before the CPU can be told. */
+static bool cp_store_buffers_at(ProsperoGpuCp *cp, const char *fn, int line)
+{
+    if (!qatomic_read(&prospero_gpu_buffers_pending) || !cp->backend ||
+        !cp->backend->store_buffers) {
+        return true;
+    }
+    return cp_flush_with(cp, cp->backend->store_buffers, fn, line);
+}
+
+/*
+ * Before the guest CPU is told that work finished. Its reads of a pending
+ * target cannot be caught; PROSPERO_VK_LAZY_WB=fence stores them all here.
+ */
+static bool cp_settle_for_cpu(ProsperoGpuCp *cp, const char *fn, int line)
+{
+    static int fence = -1;
+    bool ok;
+
+    if (fence < 0) {
+        const char *e = getenv("PROSPERO_VK_LAZY_WB");
+        fence = e && !strcmp(e, "fence");
+    }
+    ok = fence ? prospero_gpu_cp_flush_at(cp, fn, line)
+               : prospero_gpu_cp_settle_at(cp, fn, line);
+    return cp_store_buffers_at(cp, fn, line) && ok;
+}
+
+FILE *prospero_tl_file;
+
+void prospero_tl_write(const char *tag, uint64_t a, uint64_t b)
+{
+    fprintf(prospero_tl_file, "%" PRId64 " %s %" PRIx64 " %" PRIx64 "\n",
+            g_get_monotonic_time(), tag, a, b);
+}
+
+static uint32_t cp_tl_queue(const CpQueue *q)
+{
+    return (q->is_mec ? 0x100u : 0) | q->pipe << 4 | q->queue;
 }
 
 static void cp_raise_eop(ProsperoGpuCp *cp, const CpQueue *q, uint8_t vmid,
@@ -1228,6 +2285,7 @@ static void cp_raise_eop(ProsperoGpuCp *cp, const CpQueue *q, uint8_t vmid,
 
     prospero_gpu_ih_push_ex(cp->eng, IH_CLIENT_GRBM_CP, IH_SRC_CP_EOP_DONE,
                             ring_id, vmid, context);
+    PROSPERO_TL("eop", cp_tl_queue(q), vmid);
     cp->eop_irqs++;
 }
 
@@ -1237,7 +2295,9 @@ static int cp_end_of_pipe(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
 {
     bool ok = true;
 
-    prospero_gpu_cp_flush(cp);
+    if (!cp_settle_for_cpu(cp, __func__, __LINE__)) {
+        return CP_FAULT;
+    }
     switch (data_sel) {
     case 0:                                  /* no data */
         break;
@@ -1287,14 +2347,23 @@ static int cp_event_write(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
     event_index = (w[1] >> 8) & 0xfu;
     if (event_type == 0x07u || event_type == 0x0fu ||
         event_type == 0x10u) {                /* CS/VS/PS_PARTIAL_FLUSH */
-        prospero_gpu_cp_flush(cp);
+        if (!prospero_gpu_cp_settle(cp)) {
+            return CP_FAULT;
+        }
     }
     if (nwords < 4) {
         return CP_OK;
     }
     if (event_index == 1u && event_type == 0x01u) { /* ZPASS_DONE: per-RB pairs */
         addr = make_u64(w[2] & ~7u, w[3] & 0xffffu);
-        prospero_gpu_cp_flush(cp);
+        if (!prospero_gpu_cp_settle(cp)) {
+            return CP_FAULT;
+        }
+        if (cp->backend && cp->backend->finish_draws) {
+            cp_backend_enter(cp);
+            cp->backend->finish_draws();
+            cp_backend_exit(cp);
+        }
         for (i = 0; i < 16u; i++) {
             if (!prospero_cp_write_u64(cp, vmid, addr + i * 16u,
                                        (i ? 0 : cp->zpass) | BIT_ULL(63))) {
@@ -1305,7 +2374,9 @@ static int cp_event_write(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
                (event_index == 3u && event_type >= 0x1eu && event_type <= 0x21u)) {
         uint32_t n = (event_index == 2u) ? 11u : 4u;
         addr = make_u64(w[2] & ~7u, w[3] & 0xffffu);
-        prospero_gpu_cp_flush(cp);
+        if (!prospero_gpu_cp_settle(cp)) {
+            return CP_FAULT;
+        }
         for (i = 0; i < n; i++) {
             if (!prospero_cp_write_u64(cp, vmid, addr + i * 8u, BIT_ULL(63))) {
                 return q_fault(cp, q, "EVENT_WRITE statistics fault");
@@ -1323,6 +2394,22 @@ static int cp_request_ib(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
 
     if (!dwords) {
         return CP_OK;
+    }
+    /* IB_BASE_HI is DW[15:0] of the address-high dword; bits 31:16 are
+     * reserved and ignored by the CP (gfx10 PM4; amdgpu emits
+     * upper_32_bits(addr) & 0xffff). 7.00 AgcCompositor's ring submissions
+     * set some of them, which made the fetch address non-canonical. */
+    if (addr >> 48) {
+        static uint32_t logged;
+        if (logged++ < 8u) {
+            qemu_log_mask(LOG_UNIMP, "prospero-gpu-cp: %s%u.%u.%u IB base-hi "
+                          "reserved bits 0x%04x ignored (addr 0x%012" PRIx64
+                          " dwords=%u control=0x%08x depth=%u)\n",
+                          q->is_mec ? "mec" : "gfx", q->me, q->pipe, q->queue,
+                          (unsigned)(addr >> 48),
+                          addr & ((1ULL << 48) - 1), dwords, control, depth);
+        }
+        addr &= (1ULL << 48) - 1;
     }
     /* Only the privileged ring may select a VMID; nested IBs inherit it. */
     if (depth > 0 || !ib_vmid) {
@@ -1426,7 +2513,9 @@ static int cp_wait_reg_mem(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
     if (nwords < (wide ? 9u : 7u)) {
         return q_fault(cp, q, "WAIT_REG_MEM packet too short");
     }
-    prospero_gpu_cp_flush(cp);
+    if (!prospero_gpu_cp_settle(cp)) {
+        return CP_FAULT;
+    }
     func = w[1] & 7u;
     mem_space = (w[1] >> 4) & 3u;
     operation = (w[1] >> 6) & 3u;       /* bit 8 is the engine, not a width */
@@ -1466,17 +2555,33 @@ static int cp_wait_reg_mem(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
 }
 
 /*
- * Packets that only set up state or draw. Any other packet may observe or
- * change guest memory, so render targets the backend holds go back first.
+ * Packets that only set up state, write GC registers, or draw. Any other
+ * packet may observe or change guest memory, so render targets the backend
+ * holds go back first.
  */
-static bool cp_packet_keeps_targets(uint32_t op)
+bool prospero_cp_packet_keeps_targets(const uint32_t *w, uint32_t nwords)
 {
+    uint32_t op;
+
+    if (!nwords) {
+        return false;
+    }
+    op = (w[0] >> 8) & 0xffu;
     switch (op) {
     case PKT3_NOP:
     case PKT3_CONTEXT_CONTROL:
     case PKT3_PFP_SYNC_ME:
     case PKT3_PREAMBLE_CNTL:
+    case PKT3_INCREMENT_CE_COUNTER:
+    case PKT3_INCREMENT_DE_COUNTER:
+    case PKT3_WAIT_ON_CE_COUNTER:
+    case PKT3_WAIT_ON_DE_COUNTER_DIFF:
+    case PKT3_SWITCH_BUFFER:
+    case PKT3_FRAME_CONTROL:
+    case PKT3_PRIME_UTCL2:
     case PKT3_DRAW_PREAMBLE:
+    case PKT3_OCCLUSION_QUERY:
+    case PKT3_PRED_EXEC:
     case PKT3_SET_BASE:
     case PKT3_CLEAR_STATE:
     case PKT3_SET_CONFIG_REG:
@@ -1487,6 +2592,14 @@ static bool cp_packet_keeps_targets(uint32_t op)
     case PKT3_SET_UCONFIG_REG:
     case PKT3_SET_UCONFIG_REG_INDEX:
     case PKT3_CONTEXT_REG_RMW:
+    case PKT3_REG_RMW:
+    case PKT3_LOAD_CONFIG_REG:
+    case PKT3_LOAD_CONTEXT_REG:
+    case PKT3_LOAD_SH_REG:
+    case PKT3_LOAD_UCONFIG_REG:
+    case PKT3_LOAD_SH_REG_INDEX:
+    case PKT3_LOAD_UCONFIG_REG_INDEX:
+    case PKT3_LOAD_CONTEXT_REG_INDEX:
     case PKT3_INDEX_BUFFER_SIZE:
     case PKT3_INDEX_BASE:
     case PKT3_INDEX_TYPE:
@@ -1496,9 +2609,66 @@ static bool cp_packet_keeps_targets(uint32_t op)
     case PKT3_DRAW_INDEX_OFFSET_2:
     case PKT3_INDIRECT_BUFFER:
         return true;
+    case PKT3_WRITE_DATA: {
+        /*
+         * Keep resident render targets only for GC register-only writes
+         * (dst_sel == 0) whose entire destination range lies in non-rendering
+         * UCONFIG scratch/marker registers (e.g. 0xc343 debug markers). Any
+         * write to memory, GDS, GCVM, HQD, SH, CONTEXT, or VGT/CP-control
+         * registers flushes first.
+         */
+        uint32_t reg, end_reg;
+        bool one_reg;
+        if (nwords < 5u || ((w[1] >> 8) & 0xfu) != 0u) {
+            return false;
+        }
+        reg = w[2] & 0x1ffffu;
+        one_reg = (w[1] >> 15) & 1u;
+        end_reg = one_reg ? reg : reg + (nwords - 5u);
+        return reg >= 0xc300u && end_reg <= 0xcfffu && end_reg >= reg;
+    }
     default:
         return false;
     }
+}
+
+/*
+ * perf-max: guest CPU reads cannot be trapped, so pending compute buffers are
+ * stored before any packet that writes memory or signals: such a write may be
+ * the label the CPU polls.
+ */
+bool prospero_cp_packet_keeps_buffers(const uint32_t *w, uint32_t nwords)
+{
+    if (!nwords) {
+        return false;
+    }
+    if (prospero_cp_packet_keeps_targets(w, nwords)) {
+        return true;
+    }
+    switch ((w[0] >> 8) & 0xffu) {
+    case PKT3_DISPATCH_DIRECT:
+    case PKT3_DISPATCH_INDIRECT:
+    case PKT3_ACQUIRE_MEM:
+    case PKT3_SURFACE_SYNC:
+    case PKT3_WAIT_REG_MEM:
+    case PKT3_WAIT_REG_MEM64:
+        return true;
+    case PKT3_EVENT_WRITE:
+        return nwords < 4u;                 /* no address */
+    default:
+        return false;
+    }
+}
+
+static bool cp_dispatch_keeps_targets(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("PROSPERO_VK_CS_KEEP_RT");
+        on = !(e && e[0] == '0');
+    }
+    return on;
 }
 
 /* Return CP_OK, CP_WAIT (retry this packet later) or CP_FAULT. */
@@ -1509,6 +2679,7 @@ static int cp_exec_pkt3(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
     uint32_t op = (hdr >> 8) & 0xffu;
     static uint32_t pkt_trace_cnt;
 
+    cp_rec_packet(q, vmid, depth, w, nwords);
     if (vmid != 0 && pkt_trace_cnt < 120u) {
         pkt_trace_cnt++;
         qemu_log_mask(LOG_UNIMP,
@@ -1519,8 +2690,20 @@ static int cp_exec_pkt3(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
                       nwords > 3 ? w[3] : 0u);
     }
 
-    if (!cp_packet_keeps_targets(op)) {
-        prospero_gpu_cp_flush(cp);
+    /*
+     * perf-max: a direct dispatch leaves the decision to the backend, which
+     * writes resident targets back only when the stage touches them (and
+     * before any software fallback). PROSPERO_VK_CS_KEEP_RT=0 restores the
+     * flush here. The site is named after the opcode for the profiler.
+     */
+    if (!prospero_cp_packet_keeps_buffers(w, nwords) &&
+        !cp_store_buffers_at(cp, "pkt3-op", (int)op)) {
+        return CP_FAULT;
+    }
+    if (!prospero_cp_packet_keeps_targets(w, nwords) &&
+        !(op == PKT3_DISPATCH_DIRECT && cp_dispatch_keeps_targets()) &&
+        !prospero_gpu_cp_settle_at(cp, "pkt3-op", (int)op)) {
+        return CP_FAULT;
     }
 
     /* Header bit 0: packet is predicated. */
@@ -1550,8 +2733,11 @@ static int cp_exec_pkt3(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
 
     case PKT3_SURFACE_SYNC:
     case PKT3_ACQUIRE_MEM:
-        prospero_gpu_cp_flush(cp);
+        if (!prospero_gpu_cp_settle(cp)) {
+            return CP_FAULT;
+        }
         if (cp->backend->invalidate) {
+            /* Atomic: not worth releasing the BQL for. */
             cp->backend->invalidate();
         }
         return CP_OK;
@@ -1926,25 +3112,38 @@ static int cp_exec_pkt3(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
 
     case PKT3_INDIRECT_BUFFER:
     case PKT3_INDIRECT_BUFFER_CONST:
-        if (nwords >= 14) {                   /* COND_INDIRECT_BUFFER */
-            uint32_t mode = (w[1] >> 8) & 3u;
+        if (nwords == 14) {                   /* COND_INDIRECT_BUFFER */
+            /* PFP and MEC ordinal 2: MODE[1:0], FUNCTION[10:8].
+             * Branch descriptors carry size and cache policy, no VMID
+             * selector or CHAIN. The comparison observes guest memory. */
+            uint32_t mode = w[1] & 3u;
+            uint32_t func = (w[1] >> 8) & 7u;
             uint64_t val = 0;
+            unsigned branch;
+
+            if ((mode != 1 && mode != 2) || func == 7) {
+                return q_fault(cp, q, "invalid COND_INDIRECT_BUFFER control");
+            }
+            if (!prospero_gpu_cp_settle(cp)) {
+                return CP_FAULT;
+            }
             if (!cp_read_u64(cp, vmid, make_u64(w[2] & ~7u, w[3]), &val)) {
                 return q_fault(cp, q, "COND_INDIRECT_BUFFER read fault");
             }
-            if (cp_eval_cmp(w[1] & 7u, val & make_u64(w[4], w[5]),
+            if (cp_eval_cmp(func, val & make_u64(w[4], w[5]),
                             make_u64(w[6], w[7]))) {
-                return cp_request_ib(cp, q, vmid, make_u64(w[8] & ~3u, w[9]),
-                                     w[10], depth);
+                branch = 8;
+            } else if (mode == 2u) {
+                branch = 11;
+            } else {
+                return CP_OK;
             }
-            if (mode == 2u) {
-                return cp_request_ib(cp, q, vmid, make_u64(w[11] & ~3u, w[12]),
-                                     w[13], depth);
-            }
-            return CP_OK;
+            return cp_request_ib(cp, q, vmid,
+                                 make_u64(w[branch] & ~3u, w[branch + 1]),
+                                 w[branch + 2] & MAX_IB_DWORDS, depth);
         }
-        if (nwords < 4) {
-            return q_fault(cp, q, "INDIRECT_BUFFER packet too short");
+        if (nwords != 4) {
+            return q_fault(cp, q, "invalid INDIRECT_BUFFER length");
         }
         return cp_request_ib(cp, q, vmid, make_u64(w[1] & ~3u, w[2]), w[3],
                              depth);
@@ -1961,13 +3160,33 @@ static int cp_exec_pkt3(ProsperoGpuCp *cp, CpQueue *q, uint8_t vmid,
         if (nwords < 5) {
             return q_fault(cp, q, "EVENT_WRITE_EOS packet too short");
         }
-        prospero_gpu_cp_flush(cp);
+        if (!prospero_gpu_cp_settle(cp)) {
+            return CP_FAULT;
+        }
         if ((w[3] >> 29) == 2u &&
             !prospero_cp_write_u32(cp, vmid,
                                    make_u64(w[2] & ~3u, w[3] & 0xffffu),
                                    w[4])) {
             return q_fault(cp, q, "EVENT_WRITE_EOS fence write fault");
         }
+        return CP_OK;
+
+    case PKT3_GFX_PIPE_LOCK:
+        if (q->is_mec) {
+            return q_fault(cp, q, "pipe lock on a compute queue");
+        }
+        if (w[1] & 1u) {
+            if (cp->gfx_lock && cp->gfx_lock != q) {
+                return CP_WAIT;
+            }
+            cp->gfx_lock = q;
+        } else if (cp->gfx_lock == q) {
+            cp->gfx_lock = NULL;
+            cp_arm_timer(cp, 0);            /* run the queues held back */
+        }
+        qemu_log_mask(LOG_UNIMP, "prospero-gpu-cp: gfx%u.%u.%u pipe %s "
+                      "(0x%x)\n", q->me, q->pipe, q->queue,
+                      (w[1] & 1u) ? "lock" : "unlock", w[1]);
         return CP_OK;
 
     case PKT3_RELEASE_MEM:
@@ -2001,17 +3220,21 @@ static int cp_walk(ProsperoGpuCp *cp, CpQueue *q, uint8_t ring_vmid,
                    uint32_t *ring_rp, uint32_t wptr, unsigned *executed)
 {
     uint32_t mask = ring_dwords - 1u;
-    g_autofree uint32_t *w = g_new(uint32_t, 0x4001);
+    uint32_t *w = cp->packet_words;
     unsigned budget;
 
     for (budget = 0; budget < CP_BUDGET_PKTS; budget++) {
         CpIb *ib = NULL;
         uint64_t base;
         uint32_t pos, avail, hdr = 0, ptype, count, nwords, i, advance;
+        uint32_t prefetched;
         uint8_t vmid;
         unsigned depth;
         int rc;
 
+        if (q->drop_pending) {
+            return CP_OK;
+        }
         while (q->ib_depth && q->ib[q->ib_depth - 1u].rp >=
                               q->ib[q->ib_depth - 1u].size) {
             q->ib_depth--;
@@ -2032,9 +3255,34 @@ static int cp_walk(ProsperoGpuCp *cp, CpQueue *q, uint8_t ring_vmid,
             vmid = ring_vmid;
             avail = (wptr - *ring_rp) & mask;
         }
-        if (!prospero_cp_read_u32(cp, vmid,
+        /*
+         * perf-max: fetch the header together with as many following dwords
+         * as share its guest page (and precede the ring wrap) in one bulk
+         * read. The old code did one full GPUVM walk (3-4 guest reads) per
+         * dword. The window never leaves the header's page, so it faults
+         * exactly when the header fetch would.
+         */
+        prefetched = 0;
+        {
+            uint64_t a0 = base + (uint64_t)(ib ? pos : pos & mask) * 4u;
+            uint32_t win = MIN(avail, (uint32_t)((4096u - (a0 & 4095u)) / 4u));
+
+            if (!ib) {
+                win = MIN(win, ring_dwords - (pos & mask));
+            }
+            win = MAX(1u, MIN(win, CP_PM4_MAX_WORDS));
+            if (prospero_cp_mem_rw(cp, vmid, a0, w, win * 4u, false)) {
+                prefetched = win;
+                hdr = le32_to_cpu(w[0]);
+            }
+        }
+        if (!prefetched &&
+            !prospero_cp_read_u32(cp, vmid,
                                   base + (uint64_t)(ib ? pos : pos & mask) * 4u,
                                   &hdr)) {
+            cp_explain_fetch(cp, q, depth, vmid,
+                             base + (uint64_t)(ib ? pos : pos & mask) * 4u,
+                             pos, avail);
             return q_fault(cp, q, "ring/IB header fetch DMA fault");
         }
         ptype = hdr >> 30;
@@ -2052,11 +3300,23 @@ static int cp_walk(ProsperoGpuCp *cp, CpQueue *q, uint8_t ring_vmid,
             return q_fault(cp, q, "truncated PM4 packet");
         }
         w[0] = hdr;
-        for (i = 1; i < nwords; i++) {
+        for (i = 1; i < MIN(nwords, prefetched); i++) {
+            w[i] = le32_to_cpu(w[i]);
+        }
+        /* Rest of the payload: contiguous runs up to the ring wrap. */
+        while (i < nwords) {
             uint32_t wi = ib ? pos + i : (pos + i) & mask;
-            if (!prospero_cp_read_u32(cp, vmid, base + (uint64_t)wi * 4u,
-                                      &w[i])) {
+            uint32_t run = nwords - i;
+
+            if (!ib) {
+                run = MIN(run, ring_dwords - wi);
+            }
+            if (!prospero_cp_mem_rw(cp, vmid, base + (uint64_t)wi * 4u,
+                                    &w[i], run * 4u, false)) {
                 return q_fault(cp, q, "PM4 payload fetch DMA fault");
+            }
+            for (; run; run--, i++) {
+                w[i] = le32_to_cpu(w[i]);
             }
         }
 
@@ -2064,9 +3324,20 @@ static int cp_walk(ProsperoGpuCp *cp, CpQueue *q, uint8_t ring_vmid,
         q->skip_dwords = 0;
         memset(cp->tlb, 0, sizeof(cp->tlb));
         cp->tlb_active = true;
+        cp_tlb_local = true;
         rc = (ptype == 3u && nwords > 1u)
              ? cp_exec_pkt3(cp, q, vmid, w, nwords, depth) : CP_OK;
+        cp_tlb_local = false;
         cp->tlb_active = false;
+        /* DCN can flush the resident plane while a worker has dropped
+         * the BQL. Do not retire a packet after that flush failed. */
+        if (q->blocked) {
+            rc = CP_FAULT;
+        }
+        if (unlikely(cp->pm4_left)) {
+            cp_trace_packet(cp, q, vmid, depth, base, ib ? ib->size : ring_dwords,
+                            pos, w, nwords, rc);
+        }
         if (rc != CP_OK) {
             return rc;
         }
@@ -2085,6 +3356,7 @@ static int cp_walk(ProsperoGpuCp *cp, CpQueue *q, uint8_t ring_vmid,
             } else {
                 q->ib[q->ib_depth++] = q->ib_next;
             }
+            cp_trace_nested(cp, q, "selected", 0, 0);
             q->ib_request = false;
         }
     }
@@ -2104,6 +3376,20 @@ static bool cp_any_busy(ProsperoGpuCp *cp)
     return false;
 }
 
+/* PROSPERO_CP_POLL_MAX_US: longest pause between looks at a waited-for value. */
+static int64_t cp_poll_max_ns(void)
+{
+    static int64_t max;
+
+    if (!max) {
+        const char *e = getenv("PROSPERO_CP_POLL_MAX_US");
+        int64_t us = e ? strtoll(e, NULL, 0) : 0;
+
+        max = us > 0 ? MAX(us * 1000, CP_POLL_MIN_NS) : CP_POLL_MAX_NS;
+    }
+    return max;
+}
+
 static void cp_arm_timer(ProsperoGpuCp *cp, int64_t delay_ns)
 {
     int64_t when = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_ns;
@@ -2112,6 +3398,13 @@ static void cp_arm_timer(ProsperoGpuCp *cp, int64_t delay_ns)
         timer_expire_time_ns(cp->poll_timer) > when) {
         timer_mod(cp->poll_timer, when);
     }
+}
+
+static void cp_reset_pipeline(CpQueue *q)
+{
+    q->last_err[0] = 0;
+    memset(&q->st, 0, sizeof(q->st));
+    prospero_cp_state_defaults(&q->st);
 }
 
 static void cp_run_queue(ProsperoGpuCp *cp, CpQueue *q)
@@ -2125,6 +3418,9 @@ static void cp_run_queue(ProsperoGpuCp *cp, CpQueue *q)
 
     if (q->blocked || q->running) {
         return;
+    }
+    if (!q->is_mec && cp->gfx_lock && cp->gfx_lock != q) {
+        return;                             /* released by PKT3_GFX_PIPE_LOCK */
     }
     if (!(q_reg(q, q->is_mec ? REG_CP_HQD_ACTIVE
                              : REG_CP_GFX_HQD_ACTIVE) & 1u)) {
@@ -2153,12 +3449,31 @@ static void cp_run_queue(ProsperoGpuCp *cp, CpQueue *q)
         return;
     }
 
+    cp->checkpoint_prepared = false;
     q->running = true;
     cp->eng->r[REG_GRBM_STATUS] |= BIT(31) | BIT(29);
+    if (!q->waiting) {
+        PROSPERO_TL("run", cp_tl_queue(q), wp);
+    }
     rc = cp_walk(cp, q, vmid, base, ring_dwords, &rp, wp, &executed);
+    if (executed || !q->waiting) {
+        PROSPERO_TL(rc == CP_WAIT ? "wait" : "stop", cp_tl_queue(q), executed);
+    }
     /* The CPU and other engines may look at memory from here on. */
-    prospero_gpu_cp_flush(cp);
+    if (!cp_settle_for_cpu(cp, __func__, __LINE__)) {
+        rc = CP_FAULT;
+    }
     q->running = false;
+    if (q->drop_pending) {
+        /* A newer queue configuration owns the cursor and readback address. */
+        q->drop_pending = false;
+        q_drop_stream_state(q);
+        if (q->reset_pending) {
+            q->reset_pending = false;
+            cp_reset_pipeline(q);
+        }
+        goto notify_progress;
+    }
 
     if (q->is_mec) {
         q_set_reg(cp, q, REG_CP_HQD_PQ_RPTR, rp);
@@ -2180,7 +3495,7 @@ static void cp_run_queue(ProsperoGpuCp *cp, CpQueue *q)
             q->wait_interval = CP_POLL_MIN_NS;
             q->wait_logged = false;
         } else {
-            q->wait_interval = MIN(q->wait_interval * 2, CP_POLL_MAX_NS);
+            q->wait_interval = MIN(q->wait_interval * 2, cp_poll_max_ns());
         }
         q->waiting = true;
         if (!q->wait_logged && now - q->wait_since > CP_STALL_LOG_NS) {
@@ -2197,6 +3512,7 @@ static void cp_run_queue(ProsperoGpuCp *cp, CpQueue *q)
             cp_arm_timer(cp, 0);             /* slice exhausted: resume */
         }
     }
+notify_progress:
     if (executed) {
         /* Progress may satisfy another queue's semaphore or fence wait. */
         for (n = 0; (other = cp_queue_by_index(cp, n)) != NULL; n++) {
@@ -2212,9 +3528,8 @@ static void cp_run_queue(ProsperoGpuCp *cp, CpQueue *q)
     }
 }
 
-static void cp_poll_tick(void *opaque)
+static void cp_run_all(ProsperoGpuCp *cp)
 {
-    ProsperoGpuCp *cp = opaque;
     unsigned n;
     CpQueue *q;
 
@@ -2223,9 +3538,58 @@ static void cp_poll_tick(void *opaque)
     }
 }
 
+static void *cp_thread_fn(void *opaque)
+{
+    ProsperoGpuCp *cp = opaque;
+
+    rcu_register_thread();
+    cp_gpu_thread = true;
+    for (;;) {
+        qemu_event_reset(&cp->kick);
+        bql_lock();
+        if (cp->kick_pending && !cp->checkpoint_frozen &&
+            !runstate_check(RUN_STATE_INMIGRATE) &&
+            !runstate_check(RUN_STATE_POSTMIGRATE)) {
+            cp->kick_pending = false;
+            cp->worker_active = true;
+            cp_run_all(cp);
+            cp->worker_active = false;
+        }
+        bql_unlock();
+        qemu_event_wait(&cp->kick);
+    }
+    return NULL;
+}
+
+/* Run queues now, or hand them to the GPU thread. */
+static void cp_kick(ProsperoGpuCp *cp, CpQueue *q)
+{
+    if (cp->threaded) {
+        cp->kick_pending = true;
+        if (!cp->checkpoint_frozen) {
+            qemu_event_set(&cp->kick);
+        }
+    } else if (q) {
+        cp_run_queue(cp, q);
+    } else {
+        cp_run_all(cp);
+    }
+}
+
+static void cp_poll_tick(void *opaque)
+{
+    ProsperoGpuCp *cp = opaque;
+
+    cp_kick(cp, NULL);
+}
+
 static void cp_deactivate(ProsperoGpuCp *cp, CpQueue *q)
 {
-    q_drop_stream_state(q);
+    q_request_drop(q);
+    if (cp->gfx_lock == q) {
+        cp->gfx_lock = NULL;
+        cp_arm_timer(cp, 0);
+    }
     q_set_reg(cp, q, q->is_mec ? REG_CP_HQD_ACTIVE : REG_CP_GFX_HQD_ACTIVE, 0);
     if (!cp_any_busy(cp)) {
         cp->eng->r[REG_GRBM_STATUS] &= ~(BIT(31) | BIT(29));
@@ -2245,7 +3609,7 @@ void prospero_gpu_cp_write(ProsperoGpuCp *cp, uint32_t off, uint32_t old)
     if (idx == REG_CP_ME_CNTL) {
         if ((old & 0xe0000000u) == 0xe0000000u &&
             (val & 0xe0000000u) != 0xe0000000u) {
-            cp_poll_tick(cp);
+            cp_kick(cp, NULL);
         }
         return;
     }
@@ -2254,20 +3618,21 @@ void prospero_gpu_cp_write(ProsperoGpuCp *cp, uint32_t off, uint32_t old)
         if (!q || q->is_mec) {
             return;
         }
+        cp->configured = true;
         q->regs[idx - GFX_HQD_FIRST] = val;
         if (idx == REG_CP_GFX_HQD_DEQUEUE && (val & 1u)) {
             cp_deactivate(cp, q);
         } else if (idx == REG_CP_GFX_HQD_BASE ||
                    idx == REG_CP_GFX_HQD_BASE_HI ||
                    idx == REG_CP_GFX_HQD_CSMD_RPTR) {
-            q_drop_stream_state(q);
+            q_request_drop(q);
         } else if (idx == REG_CP_GFX_HQD_ACTIVE) {
-            q_drop_stream_state(q);
+            q_request_drop(q);
             if (val & 1u) {
-                cp_run_queue(cp, q);
+                cp_kick(cp, q);
             }
         } else if (idx == REG_CP_GFX_HQD_WPTR) {
-            cp_run_queue(cp, q);
+            cp_kick(cp, q);
         }
         return;
     }
@@ -2276,6 +3641,7 @@ void prospero_gpu_cp_write(ProsperoGpuCp *cp, uint32_t off, uint32_t old)
         if (!q || !q->is_mec) {
             return;
         }
+        cp->configured = true;
         q->regs[idx - MEC_HQD_FIRST] = val;
         if (idx == REG_CP_HQD_DEQUEUE_REQUEST && (val & 7u)) {
             cp_deactivate(cp, q);
@@ -2283,14 +3649,14 @@ void prospero_gpu_cp_write(ProsperoGpuCp *cp, uint32_t off, uint32_t old)
         } else if (idx == REG_CP_HQD_PQ_BASE ||
                    idx == REG_CP_HQD_PQ_BASE_HI ||
                    idx == REG_CP_HQD_PQ_RPTR) {
-            q_drop_stream_state(q);
+            q_request_drop(q);
         } else if (idx == REG_CP_HQD_ACTIVE) {
-            q_drop_stream_state(q);
+            q_request_drop(q);
             if (val & 1u) {
-                cp_run_queue(cp, q);
+                cp_kick(cp, q);
             }
         } else if (idx == REG_CP_HQD_PQ_WPTR_LO) {
-            cp_run_queue(cp, q);
+            cp_kick(cp, q);
         }
     }
 }
@@ -2317,7 +3683,8 @@ void prospero_gpu_cp_doorbell(ProsperoGpuCp *cp, uint32_t off,
                                        : REG_CP_GFX_HQD_WPTR_HI,
                       (uint32_t)(value >> 32));
         }
-        cp_run_queue(cp, q);
+        PROSPERO_TL("bell", cp_tl_queue(q), value);
+        cp_kick(cp, q);
     }
 }
 
@@ -2325,29 +3692,43 @@ char *prospero_gpu_cp_state(ProsperoGpuCp *cp)
 {
     unsigned n, waiting = 0, blocked = 0;
     CpQueue *q;
+    g_autoptr(GString) vd = g_string_new(NULL);
+    g_autoptr(GString) vc = g_string_new(NULL);
 
     for (n = 0; (q = cp_queue_by_index(cp, n)) != NULL; n++) {
         waiting += q->waiting;
         blocked += q->blocked;
     }
+    for (n = 0; n < 32u; n++) {
+        g_string_append_printf(vd, "%s%" PRIu64, n ? "," : "",
+                               cp->vmid_draws[n]);
+        g_string_append_printf(vc, "%s%" PRIu64, n ? "," : "",
+                               cp->vmid_dispatches[n]);
+    }
     return g_strdup_printf(
         "{\"backend\":\"%s\",\"packets\":%" PRIu64 ",\"draws\":%" PRIu64
         ",\"dispatches\":%" PRIu64 ",\"dma_ops\":%" PRIu64
         ",\"eop_irqs\":%" PRIu64 ",\"waiting_queues\":%u,"
-        "\"blocked_queues\":%u,\"blocker\":\"%s\"}",
+        "\"blocked_queues\":%u,\"blocker\":\"%s\","
+        "\"draw_completed\":%" PRIu64 ",\"draw_skipped\":%" PRIu64
+        ",\"draw_failed\":%" PRIu64 ",\"pm4_left\":%u,\"nested_left\":%u,"
+        "\"trace_unimp\":%s,\"vmid_draws\":[%s],\"vmid_dispatches\":[%s]}",
         prospero_gpu_cp_get_backend(cp),
         cp->packets, cp->draws, cp->dispatches, cp->dma_ops,
-        cp->eop_irqs, waiting, blocked, cp->last_blocker);
+        cp->eop_irqs, waiting, blocked, cp->last_blocker,
+        cp->draw_completed, cp->draw_skipped, cp->draw_failed,
+        cp->pm4_left, cp->nested_trace_left,
+        qemu_loglevel_mask(LOG_UNIMP) ? "true" : "false", vd->str, vc->str);
 }
 
 static void cp_reset_queue(CpQueue *q)
 {
     memset(q->regs, 0, sizeof(q->regs));
     q_drop_stream_state(q);
-    q->running = false;
-    q->last_err[0] = 0;
-    memset(&q->st, 0, sizeof(q->st));
-    prospero_cp_state_defaults(&q->st);
+    /* The GPU thread may be inside a backend call for this queue. It must
+     * abandon the old stream, not publish its cursor into the new one. */
+    q->drop_pending = q->reset_pending = q->running;
+    cp_reset_pipeline(q);
 }
 
 void prospero_gpu_cp_reset(ProsperoGpuCp *cp)
@@ -2356,12 +3737,26 @@ void prospero_gpu_cp_reset(ProsperoGpuCp *cp)
     CpQueue *q;
 
     timer_del(cp->poll_timer);
+    cp->kick_pending = false;
+    cp->checkpoint_prepared = false;
+    if (!cp->threaded) {
+        cp->configured = false;
+    }
     if (cp->backend && cp->backend->invalidate) {
+        cp_backend_enter(cp);
+        if (cp->backend->finish_draws) {
+            cp->backend->finish_draws();
+        }
         cp->backend->invalidate();
+        cp_backend_exit(cp);
     }
     cp->packets = cp->draws = cp->dispatches = cp->dma_ops = cp->eop_irqs = 0;
+    cp->draw_completed = cp->draw_skipped = cp->draw_failed = 0;
+    memset(cp->vmid_draws, 0, sizeof(cp->vmid_draws));
+    memset(cp->vmid_dispatches, 0, sizeof(cp->vmid_dispatches));
     cp->zpass = 0;
     cp->last_blocker[0] = 0;
+    cp->gfx_lock = NULL;
     memset(cp->gds, 0, sizeof(cp->gds));
     memset(cp->ce_ram, 0, sizeof(cp->ce_ram));
     for (n = 0; (q = cp_queue_by_index(cp, n)) != NULL; n++) {
@@ -2374,9 +3769,10 @@ bool prospero_gpu_cp_set_backend(ProsperoGpuCp *cp, const char *name)
     if (!cp || !name) {
         return false;
     }
-    if (cp->backend && cp->backend->flush) {
-        cp->backend->flush(cp);
+    if (!prospero_gpu_cp_flush(cp)) {
+        return false;
     }
+    cp->checkpoint_prepared = false;
     if (strcmp(name, "sw") == 0 ||
         strcmp(name, prospero_gpu_sw_backend.name) == 0) {
         cp->backend = &prospero_gpu_sw_backend;
@@ -2406,11 +3802,168 @@ const char *prospero_gpu_cp_get_backend(const ProsperoGpuCp *cp)
     return (cp && cp->backend) ? cp->backend->name : "none";
 }
 
-void prospero_gpu_cp_flush(ProsperoGpuCp *cp)
+static const char *const prof_names[PROSPERO_PROF_N] = {
+    "draw", "cs", "flush", "sw-draw", "sw-cs", "rt-writeback", "scanout",
+    "rt-gpu", "rt-store", "cs-bind", "cs-gpu", "cs-wb",
+    "rt-load", "d-bind", "d-gpu", "d-compile", "tex-hash", "tex-upload",
+    "rt-hit",
+    "rt-view", "cs-compile", "cs-resolve", "cs-release", "lock-wait",
+    "bql-wait", "spv-fast", "spv-miss", "rt-skip", "rt-lazy", "rt-fetch",
+    "cs-keep", "cs-store", "cs-same",
+};
+static int64_t prof_ns[PROSPERO_PROF_N];
+static uint64_t prof_calls[PROSPERO_PROF_N];
+static int64_t prof_last_report;
+
+bool prospero_gpu_prof_on(void)
 {
-    if (cp && cp->backend && cp->backend->flush) {
-        cp->backend->flush(cp);
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = g_getenv("PROSPERO_GPU_PROF");
+        on = e && *e && strcmp(e, "0") != 0;
     }
+    return on;
+}
+
+int64_t prospero_gpu_prof_now(void)
+{
+    return prospero_gpu_prof_on() ? get_clock_realtime() : 0;
+}
+
+/*
+ * perf-max: which call site asked for each render-target write-back. A
+ * flush records its caller (prospero_gpu_cp_flush is a macro carrying
+ * __func__/__LINE__); backends name their own sites. Reported with the
+ * bucket line as "wb-by: site=count".
+ */
+static const char *wb_site_fn = "other";
+static int wb_site_line;
+static struct {
+    const char *fn;
+    int line;
+    uint64_t n;
+} wb_sites[24];
+
+void prospero_gpu_prof_wb_site(const char *fn, int line)
+{
+    wb_site_fn = fn ? fn : "other";
+    wb_site_line = line;
+}
+
+void prospero_gpu_prof_wb_note(void)
+{
+    unsigned i;
+
+    if (!prospero_gpu_prof_on()) {
+        return;
+    }
+    for (i = 0; i < G_N_ELEMENTS(wb_sites); i++) {
+        if (!wb_sites[i].fn ||
+            (wb_sites[i].line == wb_site_line &&
+             !strcmp(wb_sites[i].fn, wb_site_fn))) {
+            wb_sites[i].fn = wb_site_fn;
+            wb_sites[i].line = wb_site_line;
+            wb_sites[i].n++;
+            return;
+        }
+    }
+}
+
+void prospero_gpu_prof_add(unsigned bucket, int64_t start_ns)
+{
+    int64_t now;
+    unsigned i;
+
+    if (!prospero_gpu_prof_on() || bucket >= PROSPERO_PROF_N) {
+        return;
+    }
+    now = get_clock_realtime();
+    prof_ns[bucket] += now - start_ns;
+    prof_calls[bucket]++;
+    if (!prof_last_report) {
+        prof_last_report = now;
+    }
+    if (now - prof_last_report >= 2000000000LL) {
+        GString *g = g_string_new("prospero-prof:");
+        for (i = 0; i < PROSPERO_PROF_N; i++) {
+            g_string_append_printf(g, " %s=%" PRIu64 "/%" PRId64 "ms",
+                                   prof_names[i], prof_calls[i],
+                                   prof_ns[i] / 1000000);
+            prof_ns[i] = 0;
+            prof_calls[i] = 0;
+        }
+        g_string_append_printf(g, " window=%" PRId64 "ms",
+                               (now - prof_last_report) / 1000000);
+        if (wb_sites[0].fn) {
+            g_string_append(g, " wb-by:");
+            for (i = 0; i < G_N_ELEMENTS(wb_sites) && wb_sites[i].fn; i++) {
+                g_string_append_printf(g, " %s:%d=%" PRIu64, wb_sites[i].fn,
+                                       wb_sites[i].line, wb_sites[i].n);
+            }
+            memset(wb_sites, 0, sizeof(wb_sites));
+        }
+        g_string_append_c(g, '\n');
+        qemu_log_mask(LOG_UNIMP, "%s", g->str);
+        g_string_free(g, true);
+        prof_last_report = now;
+    }
+}
+
+static bool cp_flush_with(ProsperoGpuCp *cp, bool (*fl)(ProsperoGpuCp *cp),
+                          const char *fn, int line)
+{
+    if (fl) {
+        int64_t t = prospero_gpu_prof_now();
+        bool ok;
+
+        cp_backend_enter(cp);
+        prospero_gpu_prof_wb_site(fn, line);
+        ok = fl(cp);
+        prospero_gpu_prof_wb_site(NULL, 0);
+        cp_backend_exit(cp);
+        prospero_gpu_prof_add(PROSPERO_PROF_FLUSH, t);
+        if (!ok) {
+            /* Queue walks are serialized and flush at the end of each
+             * slice. Only the running queue can own a resident target. */
+            CpQueue *q;
+            for (unsigned i = 0; (q = cp_queue_by_index(cp, i)); i++) {
+                if (q->running) {
+                    q_note_err(cp, q, "render target write-back failed");
+                }
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+bool prospero_gpu_cp_flush_at(ProsperoGpuCp *cp, const char *fn, int line)
+{
+    return !cp || !cp->backend ||
+           cp_flush_with(cp, cp->backend->flush, fn, line);
+}
+
+static bool cp_settle_backend(ProsperoGpuCp *cp)
+{
+    bool ok = cp->backend->settle(cp);
+
+    cp_fetch_wanted(cp);
+    return ok;
+}
+
+bool prospero_gpu_cp_settle_at(ProsperoGpuCp *cp, const char *fn, int line)
+{
+    if (!cp || !cp->backend || !cp->backend->settle) {
+        return prospero_gpu_cp_flush_at(cp, fn, line);
+    }
+    /* Most packets come with nothing rendered since the last one. */
+    qatomic_inc(&prospero_gpu_texture_gen);
+    if (!qatomic_read(&prospero_gpu_target_resident) &&
+        !qatomic_read(&cp_pending.want)) {
+        return true;
+    }
+    return cp_flush_with(cp, cp_settle_backend, fn, line);
 }
 
 bool prospero_gpu_cp_scanout_read(ProsperoGpuCp *cp, uint8_t vmid, uint64_t addr,
@@ -2419,10 +3972,85 @@ bool prospero_gpu_cp_scanout_read(ProsperoGpuCp *cp, uint8_t vmid, uint64_t addr
                                   uint32_t *dst_bgra, int dst_stride)
 {
     if (cp && cp->backend && cp->backend->scanout_read) {
-        return cp->backend->scanout_read(cp, vmid, addr, x0, y0, w, h,
-                                         fmt, swap_rb, dst_bgra, dst_stride);
+        bool ok;
+
+        cp_backend_enter(cp);
+        ok = cp->backend->scanout_read(cp, vmid, addr, x0, y0, w, h,
+                                       fmt, swap_rb, dst_bgra, dst_stride);
+        cp_backend_exit(cp);
+        return ok;
     }
     return false;
+}
+
+static bool cp_at_packet_boundary(ProsperoGpuCp *cp)
+{
+    unsigned n;
+    CpQueue *q;
+
+    if (cp->worker_active) {
+        return false;
+    }
+    for (n = 0; (q = cp_queue_by_index(cp, n)) != NULL; n++) {
+        if (q->running || q->drop_pending) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int cp_migration_notify(NotifierWithReturn *notifier,
+                               MigrationEvent *event, Error **errp)
+{
+    ProsperoGpuCp *cp = container_of(notifier, ProsperoGpuCp, migration_notifier);
+
+    if (event->type != MIG_EVENT_SETUP) {
+        return 0;
+    }
+    assert(bql_locked());
+    cp->checkpoint_prepared = false;
+    if (!cp->configured || (!cp->threaded && !cp->backend->prepare_checkpoint)) {
+        return 0;
+    }
+    if (runstate_is_running() || !cp_at_packet_boundary(cp)) {
+        error_setg(errp, "prospero-gpu-cp: checkpoint requires a paused VM "
+                   "and an idle worker at a packet boundary");
+        return -EBUSY;
+    }
+
+    cp->checkpoint_frozen = cp->threaded;
+    if (cp->backend->prepare_checkpoint) {
+        bool prepared;
+
+        /* Finish guest RAM write-back before the migration RAM scan. */
+        cp_backend_enter(cp);
+        prepared = cp->backend->prepare_checkpoint(cp, errp);
+        cp_backend_exit(cp);
+        if (!prepared) {
+            return -EIO;
+        }
+    }
+    cp->checkpoint_prepared = true;
+    return 0;
+}
+
+static int cp_precopy_notify(NotifierWithReturn *notifier, void *opaque,
+                             Error **errp)
+{
+    ProsperoGpuCp *cp = container_of(notifier, ProsperoGpuCp, precopy_notifier);
+    PrecopyNotifyData *event = opaque;
+
+    if (event->reason == PRECOPY_NOTIFY_CLEANUP) {
+        assert(bql_locked());
+        cp->checkpoint_prepared = false;
+        if (cp->checkpoint_frozen) {
+            cp->checkpoint_frozen = false;
+            if (cp->kick_pending && !runstate_check(RUN_STATE_POSTMIGRATE)) {
+                qemu_event_set(&cp->kick);
+            }
+        }
+    }
+    return 0;
 }
 
 ProsperoGpuCp *prospero_gpu_cp_create(ProsperoGpuEngine *eng)
@@ -2432,6 +4060,18 @@ ProsperoGpuCp *prospero_gpu_cp_create(ProsperoGpuEngine *eng)
     unsigned p, qi, m;
 
     cp->eng = eng;
+    if (g_strcmp0(g_getenv("PROSPERO_GPU_TRACE_NESTED_IB"), "1") == 0) {
+        cp->nested_trace_left = 8192;
+    }
+    if (g_strcmp0(g_getenv("PROSPERO_GPU_TRACE_PM4"), "1") == 0) {
+        cp->pm4_left = 131072;
+        cp->pm4_words_left = 1u << 20;
+        cp->draw_trace_left = 8192;
+    }
+    if (cp->pm4_left || cp->nested_trace_left) {
+        qemu_log_mask(LOG_UNIMP, "prospero-cp: trace-enabled pm4=%u nested=%u\n",
+                      cp->pm4_left, cp->nested_trace_left);
+    }
     if (!prospero_gpu_cp_set_backend(cp, env ? env : "auto")) {
         qemu_log_mask(LOG_UNIMP,
                       "prospero-cp: requested backend '%s' unavailable, "
@@ -2440,6 +4080,25 @@ ProsperoGpuCp *prospero_gpu_cp_create(ProsperoGpuEngine *eng)
         cp->backend = &prospero_gpu_sw_backend;
     }
     cp->poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_poll_tick, cp);
+    qemu_mutex_init(&cp->backend_lock);
+    qemu_spin_init(&cp_pending.lock);
+    {
+        /* PROSPERO_GPU_THREAD=0 restores in-place execution under the BQL. */
+        const char *th = g_getenv("PROSPERO_GPU_THREAD");
+
+        cp->threaded = !(th && strcmp(th, "0") == 0);
+        if (getenv("PROSPERO_TIMELINE") && !prospero_tl_file) {
+            prospero_tl_file = fopen(getenv("PROSPERO_TIMELINE"), "w");
+            if (prospero_tl_file) {
+                setvbuf(prospero_tl_file, NULL, _IOFBF, 1 << 16);
+            }
+        }
+    }
+    if (cp->threaded) {
+        qemu_event_init(&cp->kick, false);
+        qemu_thread_create(&cp->thread, "prospero-gpu-cp", cp_thread_fn, cp,
+                           QEMU_THREAD_DETACHED);
+    }
     for (p = 0; p < GFX_N_PIPES; p++) {
         for (qi = 0; qi < GFX_N_QUEUES; qi++) {
             cp->gfx[p][qi].is_mec = false;
@@ -2452,13 +4111,288 @@ ProsperoGpuCp *prospero_gpu_cp_create(ProsperoGpuEngine *eng)
     for (m = 0; m < MEC_N_MES; m++) {
         for (p = 0; p < MEC_N_PIPES; p++) {
             for (qi = 0; qi < MEC_N_QUEUES; qi++) {
-                cp->mec[m][p][qi].is_mec = true;
-                cp->mec[m][p][qi].me = m + 1;
-                cp->mec[m][p][qi].pipe = p;
-                cp->mec[m][p][qi].queue = qi;
-                prospero_cp_state_defaults(&cp->mec[m][p][qi].st);
+                CpQueue *q = &cp->mec[m * MEC_N_PIPES + p][qi];
+
+                q->is_mec = true;
+                q->me = m + 1;
+                q->pipe = p;
+                q->queue = qi;
+                prospero_cp_state_defaults(&q->st);
             }
         }
     }
+    migration_add_notifier(&cp->migration_notifier, cp_migration_notify);
+    cp->precopy_notifier.notify = cp_precopy_notify;
+    precopy_add_notifier(&cp->precopy_notifier);
     return cp;
 }
+
+static const VMStateDescription vmstate_cp_color_target = {
+    .name = "prospero-gpu-cp/color-target",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(base, CpColorTarget),
+        VMSTATE_UINT32(pitch, CpColorTarget),
+        VMSTATE_UINT32(slice, CpColorTarget),
+        VMSTATE_UINT32(view, CpColorTarget),
+        VMSTATE_UINT32(info, CpColorTarget),
+        VMSTATE_UINT32(attrib, CpColorTarget),
+        VMSTATE_UINT32(attrib2, CpColorTarget),
+        VMSTATE_UINT32(attrib3, CpColorTarget),
+        VMSTATE_UINT32(dcc_control, CpColorTarget),
+        VMSTATE_UINT64(dcc_base, CpColorTarget),
+        VMSTATE_UINT64(cmask_base, CpColorTarget),
+        VMSTATE_UINT64(fmask_base, CpColorTarget),
+        VMSTATE_UINT32(clear_word0, CpColorTarget),
+        VMSTATE_UINT32(clear_word1, CpColorTarget),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_cp_pipeline = {
+    .name = "prospero-gpu-cp/pipeline",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(base_addr, CpPipelineState),
+        VMSTATE_UINT64(cs_pgm_addr, CpPipelineState),
+        VMSTATE_UINT32(cs_rsrc1, CpPipelineState),
+        VMSTATE_UINT32(cs_rsrc2, CpPipelineState),
+        VMSTATE_UINT32(cs_rsrc3, CpPipelineState),
+        VMSTATE_UINT32(cs_tmpring_size, CpPipelineState),
+        VMSTATE_UINT32_ARRAY(cs_num_threads, CpPipelineState, 3),
+        VMSTATE_UINT32_ARRAY(cs_start, CpPipelineState, 3),
+        VMSTATE_UINT32(cs_dispatch_initiator, CpPipelineState),
+        VMSTATE_UINT32_ARRAY(cs_user_data, CpPipelineState, CP_CS_USER_DATA),
+        VMSTATE_UINT64(ps_pgm_addr, CpPipelineState),
+        VMSTATE_UINT64(vs_pgm_addr, CpPipelineState),
+        VMSTATE_UINT64(gs_pgm_addr, CpPipelineState),
+        VMSTATE_UINT64(es_pgm_addr, CpPipelineState),
+        VMSTATE_UINT64(hs_pgm_addr, CpPipelineState),
+        VMSTATE_UINT64(ls_pgm_addr, CpPipelineState),
+        VMSTATE_UINT32(ps_rsrc1, CpPipelineState),
+        VMSTATE_UINT32(ps_rsrc2, CpPipelineState),
+        VMSTATE_UINT32(vs_rsrc1, CpPipelineState),
+        VMSTATE_UINT32(vs_rsrc2, CpPipelineState),
+        VMSTATE_UINT32(gs_rsrc1, CpPipelineState),
+        VMSTATE_UINT32(gs_rsrc2, CpPipelineState),
+        VMSTATE_UINT32(hs_rsrc1, CpPipelineState),
+        VMSTATE_UINT32(hs_rsrc2, CpPipelineState),
+        VMSTATE_UINT32_ARRAY(ps_user_data, CpPipelineState, CP_GFX_USER_DATA),
+        VMSTATE_UINT32_ARRAY(vs_user_data, CpPipelineState, CP_GFX_USER_DATA),
+        VMSTATE_UINT32_ARRAY(gs_user_data, CpPipelineState, CP_GFX_USER_DATA),
+        VMSTATE_UINT32_ARRAY(hs_user_data, CpPipelineState, CP_GFX_USER_DATA),
+        VMSTATE_STRUCT_ARRAY(cb, CpPipelineState, 8, 1,
+                             vmstate_cp_color_target, CpColorTarget),
+        VMSTATE_UINT32(cb_target_mask, CpPipelineState),
+        VMSTATE_UINT32(cb_shader_mask, CpPipelineState),
+        VMSTATE_UINT32(cb_color_control, CpPipelineState),
+        VMSTATE_UINT32_ARRAY(cb_blend_control, CpPipelineState, 8),
+        VMSTATE_UINT32_ARRAY(cb_blend_color, CpPipelineState, 4),
+        VMSTATE_UINT32(db_render_control, CpPipelineState),
+        VMSTATE_UINT32(db_count_control, CpPipelineState),
+        VMSTATE_UINT32(db_depth_control, CpPipelineState),
+        VMSTATE_UINT32(db_stencil_control, CpPipelineState),
+        VMSTATE_UINT32(db_stencil_refmask, CpPipelineState),
+        VMSTATE_UINT32(db_stencil_refmask_bf, CpPipelineState),
+        VMSTATE_UINT32(db_shader_control, CpPipelineState),
+        VMSTATE_UINT32(db_z_info, CpPipelineState),
+        VMSTATE_UINT32(db_stencil_info, CpPipelineState),
+        VMSTATE_UINT64(db_z_read_base, CpPipelineState),
+        VMSTATE_UINT64(db_z_write_base, CpPipelineState),
+        VMSTATE_UINT64(db_stencil_read_base, CpPipelineState),
+        VMSTATE_UINT64(db_stencil_write_base, CpPipelineState),
+        VMSTATE_UINT64(db_htile_base, CpPipelineState),
+        VMSTATE_UINT32(db_depth_size_xy, CpPipelineState),
+        VMSTATE_UINT32(db_depth_clear, CpPipelineState),
+        VMSTATE_UINT32(db_stencil_clear, CpPipelineState),
+        VMSTATE_UINT32(screen_scissor_tl, CpPipelineState),
+        VMSTATE_UINT32(screen_scissor_br, CpPipelineState),
+        VMSTATE_UINT32(scissor_tl, CpPipelineState),
+        VMSTATE_UINT32(scissor_br, CpPipelineState),
+        VMSTATE_UINT32(generic_scissor_tl, CpPipelineState),
+        VMSTATE_UINT32(generic_scissor_br, CpPipelineState),
+        VMSTATE_UINT32(vport_scissor_tl, CpPipelineState),
+        VMSTATE_UINT32(vport_scissor_br, CpPipelineState),
+        VMSTATE_UINT32_ARRAY(vport, CpPipelineState, 6),
+        VMSTATE_UINT32(pa_su_sc_mode_cntl, CpPipelineState),
+        VMSTATE_UINT32(pa_cl_clip_cntl, CpPipelineState),
+        VMSTATE_UINT32(pa_cl_vte_cntl, CpPipelineState),
+        VMSTATE_UINT32(spi_ps_input_ena, CpPipelineState),
+        VMSTATE_UINT32(spi_ps_input_addr, CpPipelineState),
+        VMSTATE_UINT32_ARRAY(spi_ps_input_cntl, CpPipelineState, 32),
+        VMSTATE_UINT32(spi_ps_in_control, CpPipelineState),
+        VMSTATE_UINT32(spi_shader_col_format, CpPipelineState),
+        VMSTATE_UINT32(spi_vs_out_config, CpPipelineState),
+        VMSTATE_UINT32(vgt_shader_stages_en, CpPipelineState),
+        VMSTATE_UINT32(vgt_ls_hs_config, CpPipelineState),
+        VMSTATE_UINT32(vgt_tf_param, CpPipelineState),
+        VMSTATE_UINT64(vgt_tf_memory_base, CpPipelineState),
+        VMSTATE_UINT32(vgt_prim_type, CpPipelineState),
+        VMSTATE_UINT32(vgt_index_type, CpPipelineState),
+        VMSTATE_UINT64(index_base, CpPipelineState),
+        VMSTATE_UINT32(index_buffer_size, CpPipelineState),
+        VMSTATE_UINT32(num_instances, CpPipelineState),
+        VMSTATE_UINT32(draw_base_vertex, CpPipelineState),
+        VMSTATE_UINT32(draw_start_instance, CpPipelineState),
+        VMSTATE_UINT64(pred_addr, CpPipelineState),
+        VMSTATE_UINT32(pred_ctl, CpPipelineState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_cp_ib = {
+    .name = "prospero-gpu-cp/ib",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(base, CpIb),
+        VMSTATE_UINT32(size, CpIb),
+        VMSTATE_UINT32(rp, CpIb),
+        VMSTATE_UINT8(vmid, CpIb),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static int cp_queue_post_load(void *opaque, int version_id)
+{
+    CpQueue *q = opaque;
+
+    if (q->ib_depth > CP_IB_LEVELS ||
+        (q->waiting && (q->wait_interval < CP_POLL_MIN_NS ||
+                        q->wait_interval > CP_POLL_MAX_NS))) {
+        return -EINVAL;
+    }
+    for (unsigned i = 0; i < q->ib_depth; i++) {
+        const CpIb *ib = &q->ib[i];
+
+        if (!ib->size || ib->size > MAX_IB_DWORDS || ib->rp > ib->size ||
+            ib->vmid > 15 || (ib->base & 3u)) {
+            return -EINVAL;
+        }
+    }
+    q->last_err[sizeof(q->last_err) - 1] = '\0';
+    return 0;
+}
+
+static const VMStateDescription vmstate_cp_queue = {
+    .name = "prospero-gpu-cp/queue",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = cp_queue_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(blocked, CpQueue),
+        VMSTATE_BOOL(waiting, CpQueue),
+        VMSTATE_BOOL(wait_logged, CpQueue),
+        VMSTATE_UINT32_ARRAY(regs, CpQueue, 0x40),
+        VMSTATE_UINT32(ib_depth, CpQueue),
+        VMSTATE_STRUCT_ARRAY(ib, CpQueue, CP_IB_LEVELS, 1, vmstate_cp_ib, CpIb),
+        VMSTATE_INT64(wait_since, CpQueue),
+        VMSTATE_INT64(wait_interval, CpQueue),
+        VMSTATE_BUFFER_UNSAFE(last_err, CpQueue, 0, sizeof_field(CpQueue, last_err)),
+        VMSTATE_STRUCT(st, CpQueue, 1, vmstate_cp_pipeline, CpPipelineState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool cp_pre_save(void *opaque, Error **errp)
+{
+    ProsperoGpuCp *cp = opaque;
+    unsigned n;
+    CpQueue *q;
+
+    cp->checkpoint_vulkan = cp->configured && cp->backend->prepare_checkpoint;
+    cp->checkpoint_threaded = cp->configured && cp->threaded;
+    if (((cp->checkpoint_vulkan || cp->checkpoint_threaded) &&
+         !cp->checkpoint_prepared) || !cp_at_packet_boundary(cp)) {
+        error_setg(errp, "prospero-gpu-cp: checkpoint requires preparation "
+                   "at a paused packet boundary before the RAM scan");
+        return false;
+    }
+    cp->checkpoint_wake = cp->checkpoint_threaded && cp->kick_pending;
+    cp->lock_slot = 0;
+    for (n = 0; (q = cp_queue_by_index(cp, n)) != NULL; n++) {
+        if (cp->gfx_lock == q) {
+            cp->lock_slot = n + 1;
+        }
+    }
+    return true;
+}
+
+static bool cp_post_load(void *opaque, int version_id, Error **errp)
+{
+    ProsperoGpuCp *cp = opaque;
+
+    cp->draw_completed = cp->draw_skipped = cp->draw_failed = 0;
+
+    if (cp->lock_slot > GFX_N_PIPES * GFX_N_QUEUES ||
+        (!cp->configured && (cp->lock_slot || timer_pending(cp->poll_timer))) ||
+        (cp->checkpoint_wake && !cp->checkpoint_threaded) ||
+        cp->checkpoint_threaded != (cp->configured && cp->threaded) ||
+        cp->checkpoint_vulkan != (cp->configured && cp->backend->prepare_checkpoint)) {
+        error_setg(errp, "prospero-gpu-cp: invalid or incompatible checkpoint state");
+        return false;
+    }
+    cp->gfx_lock = cp->lock_slot ? cp_queue_by_index(cp, cp->lock_slot - 1) : NULL;
+    if (cp->checkpoint_wake) {
+        /* Dispatch the migrated wake after the incoming VM starts. */
+        cp_arm_timer(cp, 0);
+    }
+    cp->last_blocker[sizeof(cp->last_blocker) - 1] = '\0';
+    return true;
+}
+
+static bool cp_checkpoint_config_needed(void *opaque)
+{
+    ProsperoGpuCp *cp = opaque;
+
+    return cp->checkpoint_vulkan || cp->checkpoint_threaded;
+}
+
+static const VMStateDescription vmstate_cp_checkpoint_config = {
+    .name = "prospero-gpu-cp/checkpoint-config",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cp_checkpoint_config_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(checkpoint_vulkan, ProsperoGpuCp),
+        VMSTATE_BOOL(checkpoint_threaded, ProsperoGpuCp),
+        VMSTATE_BOOL(checkpoint_wake, ProsperoGpuCp),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+const VMStateDescription vmstate_prospero_gpu_cp = {
+    .name = "prospero-gpu-cp",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save_errp = cp_pre_save,
+    .post_load_errp = cp_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(configured, ProsperoGpuCp),
+        VMSTATE_UINT8(lock_slot, ProsperoGpuCp),
+        VMSTATE_STRUCT_2DARRAY(gfx, ProsperoGpuCp, GFX_N_PIPES, GFX_N_QUEUES,
+                               1, vmstate_cp_queue, CpQueue),
+        VMSTATE_STRUCT_2DARRAY(mec, ProsperoGpuCp, MEC_N_MES * MEC_N_PIPES,
+                               MEC_N_QUEUES, 1, vmstate_cp_queue, CpQueue),
+        VMSTATE_TIMER_PTR(poll_timer, ProsperoGpuCp),
+        VMSTATE_BUFFER(gds, ProsperoGpuCp),
+        VMSTATE_BUFFER(ce_ram, ProsperoGpuCp),
+        VMSTATE_UINT64(zpass, ProsperoGpuCp),
+        VMSTATE_UINT64(packets, ProsperoGpuCp),
+        VMSTATE_UINT64(draws, ProsperoGpuCp),
+        VMSTATE_UINT64(dispatches, ProsperoGpuCp),
+        VMSTATE_UINT64(dma_ops, ProsperoGpuCp),
+        VMSTATE_UINT64(eop_irqs, ProsperoGpuCp),
+        VMSTATE_UINT64_ARRAY(vmid_draws, ProsperoGpuCp, 32),
+        VMSTATE_UINT64_ARRAY(vmid_dispatches, ProsperoGpuCp, 32),
+        VMSTATE_BUFFER_UNSAFE(last_blocker, ProsperoGpuCp, 0,
+                              sizeof_field(ProsperoGpuCp, last_blocker)),
+        VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const[]) {
+        &vmstate_cp_checkpoint_config,
+        NULL
+    },
+};

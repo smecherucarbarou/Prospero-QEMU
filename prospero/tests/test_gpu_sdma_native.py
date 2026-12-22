@@ -5,9 +5,8 @@ Drives SDMA0's PAGE queue (register block at dword 0x1260 + 0xe0) with VMID 0
 and independently constructed packets.  The synthetic engine subset covered by
 test_gpu_engine.py is not enabled.
 
-Not yet executed.  Run with:
-    PROSPERO_QEMU=build/prospero-qemu/out/qemu-system-x86_64.exe \
-        python -m unittest prospero.tests.test_gpu_sdma_native -v
+Run with:
+    python scripts/run-tests.py test_gpu_sdma_native
 """
 import struct
 import unittest
@@ -34,6 +33,11 @@ def write_packet(addr, data):
 
 def fence_packet(addr, seq):
     return [5, addr & 0xffffffff, addr >> 32, seq]
+
+
+def poll_packet(addr, value, retries, interval):
+    """Wait for memory == value; interval is in units of 100 ns."""
+    return [0xb0000008, addr & 0xffffffff, addr >> 32, value, 0xffffffff, retries << 16 | interval]
 
 
 class TestNativeSdma(display.TestProsperoGpuDcn):
@@ -68,6 +72,31 @@ class TestNativeSdma(display.TestProsperoGpuDcn):
         self.submit([0xff] + fence_packet(FENCE, 0xcafef00d))
         self.assertEqual(self.qt.read_mem(FENCE, 4), bytes(4))
         self.assertEqual(self.reg(RPTR), 0)
+
+    def test_doorbell_while_waiting_does_not_consume_poll_retries(self):
+        self.qt.write_mem(FENCE, bytes(4))
+        self.qt.write_mem(DST, bytes(4))
+        words = poll_packet(DST, 7, retries=3, interval=1000) + fence_packet(FENCE, 0xcafef00d)
+        end = self.submit(words)
+        for _ in range(2):                      # no virtual time passes here
+            self.reg(WPTR, end)
+        self.qt.clock_step(100000)              # first of the three retries
+        self.assertEqual(self.reg(RPTR), 0)
+        self.qt.write_mem(DST, pack([7]))
+        self.qt.clock_step(100000)              # second
+        self.assertEqual(self.reg(RPTR), end)
+        self.assertEqual(self.qt.read_mem(FENCE, 4), pack([0xcafef00d]))
+
+    def test_poll_retry_budget_still_expires(self):
+        self.qt.write_mem(FENCE, bytes(4))
+        self.qt.write_mem(DST, bytes(4))
+        self.submit(poll_packet(DST, 7, retries=3, interval=1000) + fence_packet(FENCE, 0xcafef00d))
+        for _ in range(4):
+            self.qt.clock_step(100000)
+        self.qt.write_mem(DST, pack([7]))
+        self.qt.clock_step(1000000)
+        self.assertEqual(self.reg(RPTR), 0)
+        self.assertEqual(self.qt.read_mem(FENCE, 4), bytes(4))
 
 
 if __name__ == '__main__':

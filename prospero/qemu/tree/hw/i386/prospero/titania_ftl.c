@@ -12,7 +12,10 @@
 #include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qapi/error.h"
+#include "crypto/hash.h"
+#include "migration/vmstate.h"
 #include "system/block-backend.h"
+#include "system/runstate.h"
 #include "titania_ftl.h"
 #include "dma.h"
 #include <zlib.h>
@@ -265,6 +268,7 @@ void titania_ftl_realize(TitaniaFtl *s, NvmeCtrl *n, Error **errp)
     if (!s->metadata) {
         return;
     }
+    s->migration_has_media = 1;
     s->data = n->namespace.blkconf.blk;
     if (blk_set_perm(s->metadata, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
                      BLK_PERM_CONSISTENT_READ, errp) < 0) {
@@ -275,7 +279,9 @@ void titania_ftl_realize(TitaniaFtl *s, NvmeCtrl *n, Error **errp)
         error_setg(errp, "Titania native FTL requires valid provisioned data and metadata drives");
         return;
     }
-    if (ldl_le_p(s->image + FTL_DIRTY)) {
+    /* A checkpoint can carry an open medium. Its VMState must match the
+     * committed slot before the destination is allowed to use that medium. */
+    if (ldl_le_p(s->image + FTL_DIRTY) && !runstate_check(RUN_STATE_INMIGRATE)) {
         error_setg(errp, "Titania native FTL: dirty media recovery is unsupported");
     }
 }
@@ -574,11 +580,63 @@ void titania_ftl_reset(TitaniaFtl *s)
     }
 }
 
-bool titania_ftl_pre_save(TitaniaFtl *s, Error **errp)
+static bool titania_ftl_fingerprint(TitaniaFtl *s, uint8_t hash[32], Error **errp)
 {
-    if (s->metadata) {
-        error_setg(errp, "Titania native FTL migration is not implemented");
+    size_t bytes = 32;
+
+    return qcrypto_hash_bytes(QCRYPTO_HASH_ALGO_SHA256, s->image,
+                              TITANIA_FTL_SLOT, &hash, &bytes, errp) == 0;
+}
+
+static bool titania_ftl_pre_save(void *opaque, Error **errp)
+{
+    TitaniaFtl *s = opaque;
+
+    if (!s->metadata) {
+        return true;
+    }
+    if (s->committing || s->transition || s->failed || !s->image ||
+        ldl_le_p(s->image + FTL_DIRTY) != s->opened) {
+        error_setg(errp, "Titania native FTL checkpoint requires a committed, healthy slot");
+        return false;
+    }
+    /* Block inactivation has already flushed the backend by this point. */
+    return titania_ftl_fingerprint(s, s->migration_fingerprint, errp);
+}
+
+static bool titania_ftl_post_load(void *opaque, int version_id, Error **errp)
+{
+    TitaniaFtl *s = opaque;
+    uint8_t hash[sizeof(s->migration_fingerprint)];
+
+    if (!s->metadata && !s->opened) {
+        return true;
+    }
+    if (!s->image || ldl_le_p(s->image + FTL_DIRTY) != s->opened) {
+        error_setg(errp, "Titania native FTL checkpoint does not match media open state");
+        return false;
+    }
+    if (!titania_ftl_fingerprint(s, hash, errp)) {
+        return false;
+    }
+    if (memcmp(hash, s->migration_fingerprint, sizeof(hash))) {
+        error_setg(errp, "Titania native FTL checkpoint metadata slot differs from media");
         return false;
     }
     return true;
 }
+
+const VMStateDescription vmstate_titania_native_ftl = {
+    .name = "prospero-titania/native-ftl",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save_errp = titania_ftl_pre_save,
+    .post_load_errp = titania_ftl_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_EQUAL(migration_has_media, TitaniaFtl,
+                            "Titania native FTL media configuration"),
+        VMSTATE_BOOL(opened, TitaniaFtl),
+        VMSTATE_BUFFER(migration_fingerprint, TitaniaFtl),
+        VMSTATE_END_OF_LIST()
+    },
+};

@@ -350,6 +350,7 @@ static const VMStateDescription vmstate_hv_iommu = {
     .name = "prospero-hv-iommu",
     .version_id = 1,
     .minimum_version_id = 1,
+    .priority = MIG_PRI_IOMMU,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT_ARRAY(slots, HvIommuState, HVIOMMU_SLOTS, 1,
                              vmstate_hv_iommu_slot, HvIommuSlot),

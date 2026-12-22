@@ -1,0 +1,2492 @@
+whpx: run the Prospero (AMD family 17h) guest on any WHPX host
+
+Accelerator-side support for -M prospero -cpu EPYC under WHPX, kept
+accelerator-agnostic at the board level:
+- a named CPU model keeps its vendor (only -cpu host/max take the host
+  identity); CPUID exits present the QEMU model (AMD on an Intel host);
+- MSR exits and #GP exits (MSRs Hyper-V refuses to forward) go to the
+  shared ps5lab model; [WHPX-MSR] logs the first access to each MSR;
+- VMMCALL (#UD on Intel) is taken as an #UD exit and given to the board's
+  hypercall handler, as the TCG translator does;
+- the guest TSC runs at x-tsc-khz on QEMU's virtual clock (RDTSC exits when
+  the host cannot set the partition clock), partition time is suspended
+  while the VM is stopped;
+- MMIO: SSE/VEX moves and BMI1/BMI2, MOVBE, POPCNT/LZCNT/TZCNT/BSF/BSR,
+  CMOVcc, CLFLUSH by fast paths; the shared emulator no longer skips
+  instructions it cannot execute (it pauses the VM with a report);
+- gdb: hardware breakpoints/watchpoints in DR0-DR3, unlimited hbreak by
+  physical INT1 breakpoints pinned through the inserting CR3, working
+  single-step (gdbstub step flags, no interrupt injection while stepping,
+  InterruptState read-modify-write), exception error codes reinjected as
+  delivered.
+x-ps5lab-sony-msr-experiment and x-ps5lab-amd-lbr accept WHPX.
+
+diff --git a/accel/whpx/whpx-accel-ops.c b/accel/whpx/whpx-accel-ops.c
+index b8f4154..ef27d31 100644
+--- a/accel/whpx/whpx-accel-ops.c
++++ b/accel/whpx/whpx-accel-ops.c
+@@ -97,6 +97,9 @@ static void whpx_accel_ops_class_init(ObjectClass *oc, const void *data)
+     ops->cpu_thread_is_idle = whpx_vcpu_thread_is_idle;
+     ops->handle_interrupt = generic_handle_interrupt;
+     ops->supports_guest_debug = whpx_supports_guest_debug;
++    ops->insert_breakpoint = whpx_arch_insert_breakpoint;
++    ops->remove_breakpoint = whpx_arch_remove_breakpoint;
++    ops->remove_all_breakpoints = whpx_arch_remove_all_breakpoints;
+ 
+     ops->synchronize_post_reset = whpx_cpu_synchronize_post_reset;
+     ops->synchronize_post_init = whpx_cpu_synchronize_post_init;
+diff --git a/accel/whpx/whpx-common.c b/accel/whpx/whpx-common.c
+index b813a5d..d6f39bb 100644
+--- a/accel/whpx/whpx-common.c
++++ b/accel/whpx/whpx-common.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "gdbstub/enums.h"
+ #include "cpu.h"
+ #include "system/address-spaces.h"
+ #include "system/ioport.h"
+@@ -23,6 +24,7 @@
+ #include "qapi/error.h"
+ #include "qapi/qapi-types-common.h"
+ #include "qapi/qapi-visit-common.h"
++#include "qapi/visitor.h"
+ #include "migration/blocker.h"
+ #include "accel/accel-cpu-target.h"
+ #include <winerror.h>
+@@ -145,7 +147,7 @@ int whpx_first_vcpu_starting(CPUState *cpu)
+     }
+     HRESULT hr;
+     uint64_t exception_mask;
+-    if (whpx->step_pending ||
++    if (whpx->step_pending || whpx_arch_has_hw_breakpoints() ||
+         (whpx->breakpoints.breakpoints &&
+          whpx->breakpoints.breakpoints->used)) {
+         /*
+@@ -505,6 +507,36 @@ static void whpx_set_hyperv(Object *obj, Visitor *v,
+     }
+ }
+ 
++static void whpx_set_tsc_khz(Object *obj, Visitor *v, const char *name,
++                             void *opaque, Error **errp)
++{
++    uint32_t value;
++
++    if (!visit_type_uint32(v, name, &value, errp)) {
++        return;
++    }
++    whpx_global.tsc_khz = value;
++}
++
++static void whpx_get_tsc_khz(Object *obj, Visitor *v, const char *name,
++                             void *opaque, Error **errp)
++{
++    uint32_t value = whpx_global.tsc_khz;
++
++    visit_type_uint32(v, name, &value, errp);
++}
++
++static void whpx_set_rdtsc_exit(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    OnOffAuto mode;
++
++    if (!visit_type_OnOffAuto(v, name, &mode, errp)) {
++        return;
++    }
++    whpx_global.rdtsc_exit_opt = mode;
++}
++
+ static void whpx_cpu_accel_class_init(ObjectClass *oc, const void *data)
+ {
+     AccelCPUClass *acc = ACCEL_CPU_CLASS(oc);
+@@ -520,12 +552,24 @@ static const TypeInfo whpx_cpu_accel_type = {
+     .abstract = true,
+ };
+ 
++/*
++ * Without this the gdbstub masks every single-step request to 0 and "stepi"
++ * (also gdb's step over a breakpoint) resumes the vCPU freely.  Stepping
++ * sets RFLAGS.TF with an interrupt shadow (whpx_vcpu_configure_single_
++ * stepping), i.e. interrupts are not taken during the step.
++ */
++static int whpx_gdbstub_sstep_flags(AccelState *as)
++{
++    return SSTEP_ENABLE | SSTEP_NOIRQ;
++}
++
+ static void whpx_accel_class_init(ObjectClass *oc, const void *data)
+ {
+     AccelClass *ac = ACCEL_CLASS(oc);
+     ac->name = "WHPX";
+     ac->init_machine = whpx_accel_init;
+     ac->pre_resume_vm = whpx_pre_resume_vm;
++    ac->gdbstub_supported_sstep_flags = whpx_gdbstub_sstep_flags;
+     ac->allowed = &whpx_allowed;
+ 
+     object_class_property_add(oc, "kernel-irqchip", "on|off|split",
+@@ -538,6 +582,15 @@ static void whpx_accel_class_init(ObjectClass *oc, const void *data)
+         NULL, NULL);
+     object_class_property_set_description(oc, "hyperv",
+         "Configure Hyper-V enlightenments");
++    object_class_property_add(oc, "x-tsc-khz", "uint32",
++        whpx_get_tsc_khz, whpx_set_tsc_khz, NULL, NULL);
++    object_class_property_set_description(oc, "x-tsc-khz",
++        "Guest TSC rate in kHz (0 = host rate); needs host TSC scaling");
++    object_class_property_add(oc, "x-rdtsc-exit", "OnOffAuto",
++        NULL, whpx_set_rdtsc_exit, NULL, NULL);
++    object_class_property_set_description(oc, "x-rdtsc-exit",
++        "RDTSC/RDTSCP/TSC MSR answered by QEMU from the virtual clock "
++        "(auto: only when x-tsc-khz cannot be applied)");
+ }
+ 
+ static void whpx_accel_instance_init(Object *obj)
+diff --git a/include/system/whpx-all.h b/include/system/whpx-all.h
+index 2cbea71..d654d35 100644
+--- a/include/system/whpx-all.h
++++ b/include/system/whpx-all.h
+@@ -23,5 +23,9 @@ void whpx_arch_destroy_vcpu(CPUState *cpu);
+ 
+ /* called by whpx-accel-ops */
+ bool whpx_arch_supports_guest_debug(void);
++int whpx_arch_insert_breakpoint(CPUState *cs, int type, vaddr addr, vaddr len);
++int whpx_arch_remove_breakpoint(CPUState *cs, int type, vaddr addr, vaddr len);
++void whpx_arch_remove_all_breakpoints(CPUState *cs);
++bool whpx_arch_has_hw_breakpoints(void);
+ 
+ #endif
+diff --git a/include/system/whpx-common.h b/include/system/whpx-common.h
+index 04289af..418d0a2 100644
+--- a/include/system/whpx-common.h
++++ b/include/system/whpx-common.h
+@@ -9,6 +9,9 @@ struct AccelCPUState {
+     uint64_t tpr;
+     uint64_t apic_base;
+     bool interruption_pending;
++    unsigned hw_bp_gen;     /* debug-register slot table loaded (x86) */
++    bool pbp_step;          /* single-stepping over a physical breakpoint */
++    uint64_t pbp_step_gpa;
+     /* Must be the last field as it may have a tail */
+     WHV_RUN_VP_EXIT_CONTEXT exit_ctx;
+ };
+diff --git a/include/system/whpx-internal.h b/include/system/whpx-internal.h
+index 8482901..6273912 100644
+--- a/include/system/whpx-internal.h
++++ b/include/system/whpx-internal.h
+@@ -46,6 +46,22 @@ struct whpx_state {
+     bool hyperv_enlightenments_allowed;
+     bool hyperv_enlightenments_required;
+ 
++    /*
++     * Prospero / ps5lab: TSC rate of every vCPU in kHz (0 = host rate),
++     * applied through the partition's ProcessorClockFrequency.
++     */
++    uint32_t tsc_khz;
++    /*
++     * RDTSC/RDTSCP and the TSC MSR exit to QEMU, which answers from the
++     * virtual clock as TCG does (ps5lab cpu_get_tsc).  x-rdtsc-exit=on|off|
++     * auto; auto = only if the partition TSC rate cannot be set.
++     */
++    OnOffAuto rdtsc_exit_opt;
++    bool rdtsc_exit;
++    /* Exit statistics (all vCPUs), read through "info whpx-exits". */
++    uint64_t stat_cpuid, stat_msr, stat_msr_unhandled, stat_ud,
++             stat_hypercall, stat_ud_reinjected, stat_amd_emulated,
++             stat_rdtsc, stat_mmio_simd, stat_mmio_gpr, stat_gp, stat_msr_gp_fixed;
+ };
+ 
+ extern struct whpx_state whpx_global;
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index f99df77..a473ace 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -26,6 +26,7 @@
+ #include "tcg/helper-tcg.h"
+ #include "exec/translation-block.h"
+ #include "system/hvf.h"
++#include "system/whpx.h"
+ #include "hvf/hvf-i386.h"
+ #include "kvm/kvm_i386.h"
+ #include "kvm/tdx.h"
+@@ -9908,16 +9909,18 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
+     unsigned requested_lbr_fmt;
+ 
+     if (cpu->ps5lab_sony_msr &&
+-        (!tcg_enabled() || !cpu->ps5lab_strict_msr || !IS_AMD_CPU(env) ||
++        (!(tcg_enabled() || whpx_enabled()) || !cpu->ps5lab_strict_msr ||
++         !IS_AMD_CPU(env) ||
+          x86_cpu_family(env->cpuid_version) != 0x17)) {
+-        error_setg(errp, "x-ps5lab-sony-msr-experiment requires TCG, strict MSR and AMD Family 17h");
++        error_setg(errp, "x-ps5lab-sony-msr-experiment requires TCG or WHPX, strict MSR and AMD Family 17h");
+         return;
+     }
+ 
+     if (cpu->ps5lab_amd_lbr &&
+-        (!tcg_enabled() || !cpu->ps5lab_strict_msr || !IS_AMD_CPU(env) ||
++        (!(tcg_enabled() || whpx_enabled()) || !cpu->ps5lab_strict_msr ||
++         !IS_AMD_CPU(env) ||
+          x86_cpu_family(env->cpuid_version) != 0x17)) {
+-        error_setg(errp, "x-ps5lab-amd-lbr requires TCG, strict MSR and AMD Family 17h");
++        error_setg(errp, "x-ps5lab-amd-lbr requires TCG or WHPX, strict MSR and AMD Family 17h");
+         return;
+     }
+ 
+diff --git a/target/i386/emulate/panic.h b/target/i386/emulate/panic.h
+index 71c2487..957bcb1 100644
+--- a/target/i386/emulate/panic.h
++++ b/target/i386/emulate/panic.h
+@@ -18,27 +18,35 @@
+ #ifndef X86_EMU_PANIC_H
+ #define X86_EMU_PANIC_H
+ 
++/*
++ * Emulator failure: returns to the innermost x86_emul_guarded() caller,
++ * or aborts as before when there is none.
++ */
++G_NORETURN void x86_emul_panic(void);
++/* Run fn(opaque); false if the emulator panicked inside it. */
++bool x86_emul_guarded(void (*fn)(void *), void *opaque);
++
+ #define VM_PANIC(x) {\
+     printf("%s\n", x); \
+-    abort(); \
++    x86_emul_panic(); \
+ }
+ 
+ #define VM_PANIC_ON(x) {\
+     if (x) { \
+         printf("%s\n", #x); \
+-        abort(); \
++        x86_emul_panic(); \
+     } \
+ }
+ 
+ #define VM_PANIC_EX(...) {\
+     printf(__VA_ARGS__); \
+-    abort(); \
++    x86_emul_panic(); \
+ }
+ 
+ #define VM_PANIC_ON_EX(x, ...) {\
+     if (x) { \
+         printf(__VA_ARGS__); \
+-        abort(); \
++        x86_emul_panic(); \
+     } \
+ }
+ 
+diff --git a/target/i386/emulate/x86_emu.c b/target/i386/emulate/x86_emu.c
+index 55b1a68..f9028ec 100644
+--- a/target/i386/emulate/x86_emu.c
++++ b/target/i386/emulate/x86_emu.c
+@@ -1399,12 +1399,15 @@ static void init_cmd_handler(void)
+ bool exec_instruction(CPUX86State *env, struct x86_decode *ins)
+ {
+     if (!_cmd_handler[ins->cmd].handler) {
+-        printf("Unimplemented handler (" TARGET_FMT_lx ") for %d (%x %x)\n",
+-                env->eip,
+-                ins->cmd, ins->opcode[0],
++        /*
++         * Skipping the instruction (upstream behaviour) silently loses the
++         * access and leaves the destination stale; fail instead so the
++         * accelerator can report it (prospero/WHPX pauses the VM).
++         */
++        fprintf(stderr, "x86 emulator: no handler (" TARGET_FMT_lx
++                ") for %d (%x %x)\n", env->eip, ins->cmd, ins->opcode[0],
+                 ins->opcode_len > 1 ? ins->opcode[1] : 0);
+-        env->eip += ins->len;
+-        return true;
++        x86_emul_panic();
+     }
+ 
+     _cmd_handler[ins->cmd].handler(env, ins);
+@@ -1416,3 +1419,29 @@ void init_emu(const struct x86_emul_ops *o)
+     emul_ops = o;
+     init_cmd_handler();
+ }
++
++/* Recoverable emulator failure (see panic.h). */
++static __thread sigjmp_buf *x86_emul_guard;
++
++void x86_emul_panic(void)
++{
++    if (x86_emul_guard) {
++        siglongjmp(*x86_emul_guard, 1);
++    }
++    abort();
++}
++
++bool x86_emul_guarded(void (*fn)(void *), void *opaque)
++{
++    sigjmp_buf jb;
++    sigjmp_buf *prev = x86_emul_guard;
++
++    if (sigsetjmp(jb, 0)) {
++        x86_emul_guard = prev;
++        return false;
++    }
++    x86_emul_guard = &jb;
++    fn(opaque);
++    x86_emul_guard = prev;
++    return true;
++}
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index e56ae2b..5967225 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -13,17 +13,20 @@
+ #include "system/address-spaces.h"
+ #include "system/ioport.h"
+ #include "gdbstub/helpers.h"
++#include "gdbstub/enums.h"
+ #include "qemu/accel.h"
+ #include "accel/accel-ops.h"
+ #include "system/memory.h"
+ #include "system/whpx.h"
+ #include "system/cpus.h"
++#include "system/hw_accel.h"
+ #include "system/runstate.h"
+ #include "qemu/main-loop.h"
+ #include "hw/core/boards.h"
+ #include "hw/intc/ioapic.h"
+ #include "hw/i386/apic_internal.h"
+ #include "qemu/error-report.h"
++#include "qemu/log.h"
+ #include "qapi/error.h"
+ #include "qapi/qapi-types-common.h"
+ #include "qapi/qapi-visit-common.h"
+@@ -41,6 +44,7 @@
+ #include "emulate/x86_emu.h"
+ #include "emulate/x86_flags.h"
+ #include "emulate/x86_mmu.h"
++#include "emulate/panic.h"
+ #include "trace.h"
+ 
+ #include <winhvplatform.h>
+@@ -839,16 +843,628 @@ void whpx_get_registers(CPUState *cpu, WHPXStateLevel level)
+     x86_update_hflags(env);
+ }
+ 
++/*
++ * MMIO by SSE moves and MOVNTI, which the shared x86 emulator cannot decode
++ * (its decoder aborts QEMU).  Recognised: legacy-encoded 0f 10/11 (movups,
++ * movupd, movss, movsd), 0f 28/29 (movaps/movapd), 0f 2b (movntps/pd),
++ * 66/f3 0f 6f/7f (movdqa/movdqu), 66 0f e7 (movntdq), 66 0f d6 (movq store),
++ * f3 0f 7e (movq load), 66 0f 6e/7e (movd/movq), 66 0f 38 2a (movntdqa),
++ * 0f c3 (movnti), and the VEX.128 forms of the xmm moves.  The access goes
++ * to the exit's GPA; RIP advances by the decoded length.
++ * Returns 1 if done, 0 if the instruction is not one of these.
++ */
++static int whpx_mmio_simd(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
++{
++    WHV_MEMORY_ACCESS_CONTEXT *ctx = &exit_ctx->MemoryAccess;
++    const uint8_t *b = ctx->InstructionBytes;
++    unsigned n = ctx->InstructionByteCount, i = 0;
++    unsigned pp = 0, rexw = 0, rexr = 0, map38 = 0, vex = 0, op, modrm, len;
++    unsigned mod, rm, reg, size = 0;
++    bool store = false, gpr = false, zero_upper = false;
++    WHV_REGISTER_VALUE v, rip;
++    uint8_t buf[16] = {};
++
++    while (i < n && (b[i] == 0x66 || b[i] == 0xf2 || b[i] == 0xf3 ||
++                     b[i] == 0x2e || b[i] == 0x36 || b[i] == 0x3e ||
++                     b[i] == 0x26 || b[i] == 0x64 || b[i] == 0x65 ||
++                     b[i] == 0x67)) {
++        pp = b[i] == 0x66 ? (pp ? pp : 1) : b[i] == 0xf3 ? 2 :
++             b[i] == 0xf2 ? 3 : pp;
++        i++;
++    }
++    if (i + 3 > n) {
++        return 0;
++    }
++    if (b[i] == 0xc5) {                         /* 2-byte VEX */
++        rexr = !(b[i + 1] & 0x80);
++        if (b[i + 1] & 4) {
++            return 0;                           /* VEX.256: YMM not handled */
++        }
++        pp = b[i + 1] & 3;
++        vex = 1;
++        i += 2;
++    } else if (b[i] == 0xc4) {                  /* 3-byte VEX */
++        if (i + 4 > n) {
++            return 0;
++        }
++        rexr = !(b[i + 1] & 0x80);
++        if ((b[i + 1] & 0x1f) == 2) {
++            map38 = 1;
++        } else if ((b[i + 1] & 0x1f) != 1) {
++            return 0;
++        }
++        rexw = !!(b[i + 2] & 0x80);
++        if (b[i + 2] & 4) {
++            return 0;
++        }
++        pp = b[i + 2] & 3;
++        vex = 1;
++        i += 3;
++    } else {
++        if ((b[i] & 0xf0) == 0x40) {
++            rexw = !!(b[i] & 8);
++            rexr = !!(b[i] & 4);
++            i++;
++        }
++        if (i + 2 > n || b[i] != 0x0f) {
++            return 0;
++        }
++        i++;
++        if (b[i] == 0x38) {
++            map38 = 1;
++            i++;
++        }
++    }
++    if (i + 2 > n) {
++        return 0;
++    }
++    op = b[i++];
++    modrm = b[i++];
++    mod = modrm >> 6;
++    rm = modrm & 7;
++    reg = ((modrm >> 3) & 7) | (rexr << 3);
++    if (mod == 3) {
++        return 0;
++    }
++    len = i;
++    if (rm == 4) {
++        if (len >= n) {
++            return 0;
++        }
++        if (mod == 0 && (b[len] & 7) == 5) {
++            len += 4;
++        }
++        len++;
++    }
++    if (mod == 0 && rm == 5) {
++        len += 4;
++    } else if (mod == 1) {
++        len += 1;
++    } else if (mod == 2) {
++        len += 4;
++    }
++    if (len > n) {
++        return 0;
++    }
++
++    if (map38) {
++        if (op == 0x2a && pp == 1) {                    /* movntdqa */
++            size = 16;
++        }
++    } else {
++        switch (op) {
++        case 0x10: case 0x11:
++            size = pp == 2 ? 4 : pp == 3 ? 8 : 16;
++            store = op == 0x11;
++            zero_upper = !store && size < 16;
++            break;
++        case 0x28: case 0x29:
++            size = pp <= 1 ? 16 : 0;
++            store = op == 0x29;
++            break;
++        case 0x2b:
++            size = pp <= 1 ? 16 : 0;
++            store = true;
++            break;
++        case 0x6f: case 0x7f:
++            size = (pp == 1 || pp == 2) ? 16 : 0;
++            store = op == 0x7f;
++            break;
++        case 0xe7:
++            size = pp == 1 ? 16 : 0;
++            store = true;
++            break;
++        case 0xd6:
++            size = pp == 1 ? 8 : 0;
++            store = true;
++            break;
++        case 0x7e:
++            if (pp == 2) {
++                size = 8;
++                zero_upper = true;
++            } else if (pp == 1) {
++                size = rexw ? 8 : 4;
++                store = true;
++            }
++            break;
++        case 0x6e:
++            if (pp == 1) {
++                size = rexw ? 8 : 4;
++                zero_upper = true;
++            }
++            break;
++        case 0xc3:
++            if (!vex && pp == 0) {
++                size = rexw ? 8 : 4;
++                store = true;
++                gpr = true;
++            }
++            break;
++        }
++    }
++    if (!size) {
++        return 0;
++    }
++
++    if (store) {
++        whpx_get_reg(cpu, gpr ? (WHV_REGISTER_NAME)(WHvX64RegisterRax + reg)
++                              : (WHV_REGISTER_NAME)(WHvX64RegisterXmm0 + reg), &v);
++        if (gpr) {
++            memcpy(buf, &v.Reg64, 8);
++        } else {
++            memcpy(buf, &v.Reg128.Low64, 8);
++            memcpy(buf + 8, &v.Reg128.High64, 8);
++        }
++        address_space_write(&address_space_memory, ctx->Gpa,
++                            MEMTXATTRS_UNSPECIFIED, buf, size);
++    } else {
++        address_space_read(&address_space_memory, ctx->Gpa,
++                           MEMTXATTRS_UNSPECIFIED, buf, size);
++        whpx_get_reg(cpu, (WHV_REGISTER_NAME)(WHvX64RegisterXmm0 + reg), &v);
++        if (zero_upper || size == 16) {
++            v.Reg128.Low64 = 0;
++            v.Reg128.High64 = 0;
++        }
++        memcpy(&v.Reg128.Low64, buf, MIN(size, 8));
++        if (size == 16) {
++            memcpy(&v.Reg128.High64, buf + 8, 8);
++        }
++        whpx_set_reg(cpu, (WHV_REGISTER_NAME)(WHvX64RegisterXmm0 + reg), v);
++    }
++    rip.Reg64 = exit_ctx->VpContext.Rip + len;
++    whpx_set_reg(cpu, WHvX64RegisterRip, rip);
++    qatomic_inc(&whpx_global.stat_mmio_simd);
++    return 1;
++}
++
++/*
++ * MMIO by integer instructions the shared x86 emulator does not implement
++ * (it decodes VEX as legacy opcodes and silently skipped unknown ones).
++ * The 13.20 kernel is built for Zen 2 and uses BMI1/BMI2 with memory
++ * operands (bextr 258 sites, sarx 232, shrx 144, andn 127, shlx 122,
++ * bzhi 65, rorx 43, mulx 500, blsr 3); bextr reads the local APIC version
++ * register (k+0x57424d).  Handled here, memory operand = the exit's GPA:
++ *   VEX.LZ 0F38: andn, blsr/blsmsk/blsi, bzhi, pdep, pext, mulx, bextr,
++ *                shlx, sarx, shrx;   VEX.LZ 0F3A F0: rorx
++ *   0F38 F0/F1 movbe; F3 0F B8 popcnt, F3 0F BC tzcnt, F3 0F BD lzcnt,
++ *   0F BC bsf, 0F BD bsr, 0F 4x cmovcc, 0F AE /7 clflush(opt),
++ *   66 0F AE /6 clwb, 0F 18 / 0F 0D prefetch (no-ops).
++ * Returns 1 if done, 0 if the instruction is not one of these.
++ */
++typedef struct WhpxInsn {
++    unsigned pp, map, op, reg, mod, rm, len;
++    unsigned W, vvvv, L;
++    bool vex, rexw, p66;
++} WhpxInsn;
++
++static bool whpx_decode_insn(const uint8_t *b, unsigned n, WhpxInsn *d)
++{
++    unsigned i = 0, rexr = 0, len;
++
++    memset(d, 0, sizeof(*d));
++    while (i < n && (b[i] == 0x66 || b[i] == 0xf2 || b[i] == 0xf3 ||
++                     b[i] == 0x2e || b[i] == 0x36 || b[i] == 0x3e ||
++                     b[i] == 0x26 || b[i] == 0x64 || b[i] == 0x65 ||
++                     b[i] == 0x67 || b[i] == 0xf0)) {
++        if (b[i] == 0x66) {
++            d->p66 = true;
++        } else if (b[i] == 0xf3) {
++            d->pp = 2;
++        } else if (b[i] == 0xf2) {
++            d->pp = 3;
++        }
++        i++;
++    }
++    if (!d->pp && d->p66) {
++        d->pp = 1;
++    }
++    if (i + 2 > n) {
++        return false;
++    }
++    if (b[i] == 0xc4 || b[i] == 0xc5) {
++        if (b[i] == 0xc4) {
++            if (i + 4 > n) {
++                return false;
++            }
++            rexr = !(b[i + 1] & 0x80);
++            d->map = b[i + 1] & 0x1f;
++            d->W = b[i + 2] >> 7;
++            d->vvvv = (~b[i + 2] >> 3) & 0xf;
++            d->L = (b[i + 2] >> 2) & 1;
++            d->pp = b[i + 2] & 3;
++            i += 3;
++        } else {
++            rexr = !(b[i + 1] & 0x80);
++            d->map = 1;
++            d->vvvv = (~b[i + 1] >> 3) & 0xf;
++            d->L = (b[i + 1] >> 2) & 1;
++            d->pp = b[i + 1] & 3;
++            i += 2;
++        }
++        d->vex = true;
++        d->rexw = d->W;
++    } else {
++        if ((b[i] & 0xf0) == 0x40) {
++            d->rexw = !!(b[i] & 8);
++            rexr = !!(b[i] & 4);
++            i++;
++        }
++        if (i < n && b[i] == 0x0f) {
++            d->map = 1;
++            i++;
++            if (i < n && (b[i] == 0x38 || b[i] == 0x3a)) {
++                d->map = b[i] == 0x38 ? 2 : 3;
++                i++;
++            }
++        }
++    }
++    if (i + 2 > n) {
++        return false;
++    }
++    d->op = b[i++];
++    d->mod = b[i] >> 6;
++    d->rm = b[i] & 7;
++    d->reg = ((b[i] >> 3) & 7) | (rexr << 3);
++    i++;
++    len = i;
++    if (d->mod != 3 && d->rm == 4) {
++        if (len >= n) {
++            return false;
++        }
++        if (d->mod == 0 && (b[len] & 7) == 5) {
++            len += 4;
++        }
++        len++;
++    }
++    if (d->mod == 0 && d->rm == 5) {
++        len += 4;
++    } else if (d->mod == 1) {
++        len += 1;
++    } else if (d->mod == 2) {
++        len += 4;
++    }
++    d->len = len;
++    return len <= n;
++}
++
++static uint64_t whpx_gpr_get(CPUState *cpu, unsigned r)
++{
++    WHV_REGISTER_VALUE v;
++
++    whpx_get_reg(cpu, (WHV_REGISTER_NAME)(WHvX64RegisterRax + r), &v);
++    return v.Reg64;
++}
++
++/* Write a GPR as an instruction of operand size sz does (32 zero-extends). */
++static void whpx_gpr_put(CPUState *cpu, unsigned r, unsigned sz, uint64_t val)
++{
++    WHV_REGISTER_VALUE v;
++
++    if (sz == 2) {
++        val = (whpx_gpr_get(cpu, r) & ~0xffffULL) | (val & 0xffff);
++    } else if (sz == 4) {
++        val = (uint32_t)val;
++    }
++    v.Reg64 = val;
++    whpx_set_reg(cpu, (WHV_REGISTER_NAME)(WHvX64RegisterRax + r), v);
++}
++
++#define WHPX_CF 0x001
++#define WHPX_PF 0x004
++#define WHPX_AF 0x010
++#define WHPX_ZF 0x040
++#define WHPX_SF 0x080
++#define WHPX_OF 0x800
++#define WHPX_ARITH (WHPX_CF | WHPX_PF | WHPX_AF | WHPX_ZF | WHPX_SF | WHPX_OF)
++
++static void whpx_flags_put(CPUState *cpu, uint64_t clear, uint64_t set)
++{
++    WHV_REGISTER_VALUE v;
++
++    whpx_get_reg(cpu, WHvX64RegisterRflags, &v);
++    v.Reg64 = (v.Reg64 & ~clear) | set;
++    whpx_set_reg(cpu, WHvX64RegisterRflags, v);
++}
++
++static bool whpx_cond(uint64_t f, unsigned cc)
++{
++    bool cf = f & WHPX_CF, zf = f & WHPX_ZF, sf = f & WHPX_SF;
++    bool of = f & WHPX_OF, pf = f & WHPX_PF, r;
++
++    switch (cc >> 1) {
++    case 0: r = of; break;
++    case 1: r = cf; break;
++    case 2: r = zf; break;
++    case 3: r = cf || zf; break;
++    case 4: r = sf; break;
++    case 5: r = pf; break;
++    case 6: r = sf != of; break;
++    default: r = zf || sf != of; break;
++    }
++    return (cc & 1) ? !r : r;
++}
++
++static uint64_t whpx_sext_mask(unsigned sz)
++{
++    return sz == 8 ? ~0ULL : (1ULL << (sz * 8)) - 1;
++}
++
++static int whpx_mmio_gpr(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
++{
++    WHV_MEMORY_ACCESS_CONTEXT *ctx = &exit_ctx->MemoryAccess;
++    const uint8_t *b = ctx->InstructionBytes;
++    WhpxInsn d;
++    WHV_REGISTER_VALUE rip, fl;
++    uint64_t m = 0, src, res, mask, flags = 0;
++    unsigned sz, bits, len, cnt;
++    bool flagsdef = false;
++
++    if (!whpx_decode_insn(b, ctx->InstructionByteCount, &d) || d.mod == 3) {
++        return 0;
++    }
++    len = d.len;
++    if (d.vex) {
++        if (d.L || (d.map != 2 && d.map != 3)) {
++            return 0;
++        }
++        sz = d.W ? 8 : 4;
++    } else {
++        sz = d.rexw ? 8 : d.p66 ? 2 : 4;
++    }
++    bits = sz * 8;
++    mask = whpx_sext_mask(sz);
++
++    /* no-ops: cache line flush / write-back / prefetch of MMIO */
++    if (!d.vex && d.map == 1 &&
++        ((d.op == 0xae && ((d.reg & 7) == 7 || ((d.reg & 7) == 6 && d.p66))) ||
++         (d.op == 0x18 && (d.reg & 7) <= 3) || d.op == 0x0d)) {
++        goto done;
++    }
++
++    /* MOVBE store */
++    if (!d.vex && d.map == 2 && d.op == 0xf1 && d.pp != 3 && d.pp != 2) {
++        uint64_t r = whpx_gpr_get(cpu, d.reg);
++        uint8_t buf[8];
++
++        r = sz == 8 ? bswap64(r) : sz == 4 ? bswap32(r) : bswap16(r);
++        memcpy(buf, &r, 8);
++        address_space_write(&address_space_memory, ctx->Gpa,
++                            MEMTXATTRS_UNSPECIFIED, buf, sz);
++        goto done;
++    }
++
++    if (d.vex) {
++        switch ((d.map << 8) | d.op) {
++        case 0x2f2: case 0x2f3: case 0x2f5: case 0x2f6: case 0x2f7:
++        case 0x3f0:
++            break;
++        default:
++            return 0;
++        }
++    } else if (d.map == 2 && d.op == 0xf0 && d.pp != 3 && d.pp != 2) {
++        /* movbe load */
++    } else if (d.map == 1 && (d.op == 0xb8 || d.op == 0xbc || d.op == 0xbd) &&
++               (d.pp == 2 || (d.op != 0xb8 && d.pp != 3))) {
++        /* popcnt / tzcnt / lzcnt / bsf / bsr */
++    } else if (d.map == 1 && (d.op & 0xf0) == 0x40) {
++        /* cmovcc */
++    } else {
++        return 0;
++    }
++    if (ctx->AccessInfo.AccessType == WHvMemoryAccessWrite) {
++        return 0;
++    }
++    address_space_read(&address_space_memory, ctx->Gpa,
++                       MEMTXATTRS_UNSPECIFIED, &m, sz);
++    m &= mask;
++
++    if (!d.vex) {
++        if (d.map == 2) {                                  /* movbe */
++            res = sz == 8 ? bswap64(m) : sz == 4 ? bswap32(m) : bswap16(m);
++            whpx_gpr_put(cpu, d.reg, sz, res);
++        } else if ((d.op & 0xf0) == 0x40) {                /* cmovcc */
++            whpx_get_reg(cpu, WHvX64RegisterRflags, &fl);
++            if (whpx_cond(fl.Reg64, d.op & 0xf)) {
++                whpx_gpr_put(cpu, d.reg, sz, m);
++            } else if (sz == 4) {
++                whpx_gpr_put(cpu, d.reg, 4, whpx_gpr_get(cpu, d.reg));
++            }
++        } else if (d.op == 0xb8) {                         /* popcnt */
++            res = ctpop64(m);
++            whpx_gpr_put(cpu, d.reg, sz, res);
++            whpx_flags_put(cpu, WHPX_ARITH, m ? 0 : WHPX_ZF);
++        } else if (d.pp == 2) {                            /* tzcnt / lzcnt */
++            res = !m ? bits : d.op == 0xbc ? ctz64(m) : clz64(m) - (64 - bits);
++            whpx_gpr_put(cpu, d.reg, sz, res);
++            whpx_flags_put(cpu, WHPX_CF | WHPX_ZF,
++                           (m ? 0 : WHPX_CF) | (res ? 0 : WHPX_ZF));
++        } else {                                           /* bsf / bsr */
++            if (m) {
++                res = d.op == 0xbc ? ctz64(m) : 63 - clz64(m);
++                whpx_gpr_put(cpu, d.reg, sz, res);
++            }
++            whpx_flags_put(cpu, WHPX_ZF, m ? 0 : WHPX_ZF);
++        }
++        goto done;
++    }
++
++    src = whpx_gpr_get(cpu, d.vvvv) & mask;
++    switch ((d.map << 8) | d.op) {
++    case 0x2f2:                                            /* andn */
++        if (d.pp) {
++            return 0;
++        }
++        res = ~src & m & mask;
++        whpx_gpr_put(cpu, d.reg, sz, res);
++        flags = (res ? 0 : WHPX_ZF) | ((res >> (bits - 1)) & 1 ? WHPX_SF : 0);
++        flagsdef = true;
++        break;
++    case 0x2f3:                                            /* blsr/blsmsk/blsi */
++        if (d.pp) {
++            return 0;
++        }
++        switch (d.reg & 7) {
++        case 1: res = m & (m - 1); flags = m ? 0 : WHPX_CF; break;
++        case 2: res = m ^ (m - 1); flags = m ? 0 : WHPX_CF; break;
++        case 3: res = m & -m;      flags = m ? WHPX_CF : 0; break;
++        default: return 0;
++        }
++        res &= mask;
++        whpx_gpr_put(cpu, d.vvvv, sz, res);
++        flags |= (res ? 0 : WHPX_ZF) | ((res >> (bits - 1)) & 1 ? WHPX_SF : 0);
++        flagsdef = true;
++        break;
++    case 0x2f5:
++        if (d.pp == 0) {                                   /* bzhi */
++            cnt = src & 0xff;
++            res = cnt < bits ? m & ((1ULL << cnt) - 1) : m;
++            whpx_gpr_put(cpu, d.reg, sz, res);
++            flags = (cnt > bits - 1 ? WHPX_CF : 0) | (res ? 0 : WHPX_ZF) |
++                    ((res >> (bits - 1)) & 1 ? WHPX_SF : 0);
++            flagsdef = true;
++        } else if (d.pp == 3 || d.pp == 2) {               /* pdep / pext */
++            uint64_t k = 1, sel = m;
++            res = 0;
++            if (d.pp == 3) {
++                for (; sel; sel &= sel - 1, k <<= 1) {
++                    if (src & k) {
++                        res |= sel & -sel;
++                    }
++                }
++            } else {
++                for (; sel; sel &= sel - 1, k <<= 1) {
++                    if (src & (sel & -sel)) {
++                        res |= k;
++                    }
++                }
++            }
++            whpx_gpr_put(cpu, d.reg, sz, res);
++        } else {
++            return 0;
++        }
++        break;
++    case 0x2f6: {                                          /* mulx */
++        uint64_t rdx = whpx_gpr_get(cpu, R_EDX) & mask, lo, hi;
++        if (d.pp != 3) {
++            return 0;
++        }
++        if (sz == 8) {
++            mulu64(&lo, &hi, rdx, m);
++        } else {
++            uint64_t p = rdx * m;
++            lo = (uint32_t)p;
++            hi = p >> 32;
++        }
++        whpx_gpr_put(cpu, d.vvvv, sz, lo);
++        whpx_gpr_put(cpu, d.reg, sz, hi);                  /* hi wins */
++        break;
++    }
++    case 0x2f7:
++        if (d.pp == 0) {                                   /* bextr */
++            unsigned start = src & 0xff, l = (src >> 8) & 0xff;
++            res = start >= bits ? 0 : m >> start;
++            if (l < 64) {
++                res &= (1ULL << l) - 1;
++            }
++            res &= mask;
++            whpx_gpr_put(cpu, d.reg, sz, res);
++            flags = res ? 0 : WHPX_ZF;
++            flagsdef = true;
++        } else {                                           /* shlx/sarx/shrx */
++            cnt = src & (bits - 1);
++            if (d.pp == 1) {
++                res = m << cnt;
++            } else if (d.pp == 3) {
++                res = m >> cnt;
++            } else {
++                res = sz == 8 ? (uint64_t)((int64_t)m >> cnt)
++                              : (uint64_t)(uint32_t)((int32_t)m >> cnt);
++            }
++            whpx_gpr_put(cpu, d.reg, sz, res & mask);
++        }
++        break;
++    case 0x3f0:                                            /* rorx */
++        if (d.pp != 3 || len >= ctx->InstructionByteCount) {
++            return 0;
++        }
++        cnt = b[len++] & (bits - 1);
++        res = cnt ? ((m >> cnt) | (m << (bits - cnt))) & mask : m;
++        whpx_gpr_put(cpu, d.reg, sz, res);
++        break;
++    default:
++        return 0;
++    }
++    if (flagsdef) {
++        whpx_flags_put(cpu, WHPX_ARITH, flags);
++    }
++done:
++    rip.Reg64 = exit_ctx->VpContext.Rip + len;
++    whpx_set_reg(cpu, WHvX64RegisterRip, rip);
++    qatomic_inc(&whpx_global.stat_mmio_gpr);
++    return 1;
++}
++
++/* VEX/EVEX encodings, which the shared emulator would decode as legacy. */
++static bool whpx_insn_is_vex(const uint8_t *b, unsigned n)
++{
++    unsigned i = 0;
++
++    while (i < n && (b[i] == 0x66 || b[i] == 0xf2 || b[i] == 0xf3 ||
++                     b[i] == 0x2e || b[i] == 0x36 || b[i] == 0x3e ||
++                     b[i] == 0x26 || b[i] == 0x64 || b[i] == 0x65 ||
++                     b[i] == 0x67 || b[i] == 0xf0)) {
++        i++;
++    }
++    return i < n && (b[i] == 0xc4 || b[i] == 0xc5 || b[i] == 0x62);
++}
++
++typedef struct WhpxEmul {
++    CPUX86State *env;
++    struct x86_decode *decode;
++    x86_insn_stream *stream;
++} WhpxEmul;
++
++static void whpx_emul_run(void *opaque)
++{
++    WhpxEmul *e = opaque;
++
++    decode_instruction_stream(e->env, e->decode, e->stream);
++    exec_instruction(e->env, e->decode);
++}
++
+ static int emulate_instruction(CPUState *cpu, const uint8_t *insn_bytes, size_t insn_len)
+ {
+     X86CPU *x86_cpu = X86_CPU(cpu);
+     CPUX86State *env = &x86_cpu->env;
+     struct x86_decode decode = { 0 };
+     x86_insn_stream stream = { .bytes = insn_bytes, .len = insn_len };
++    WhpxEmul e = { env, &decode, &stream };
+ 
+     whpx_get_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
+-    decode_instruction_stream(env, &decode, &stream);
+-    exec_instruction(env, &decode);
++    /* The shared emulator panics on what it cannot decode: catch it. */
++    if (!x86_emul_guarded(whpx_emul_run, &e)) {
++        return -1;
++    }
+     whpx_set_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
+ 
+     return 0;
+@@ -859,10 +1475,34 @@ static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
+     WHV_MEMORY_ACCESS_CONTEXT *ctx = &exit_ctx->MemoryAccess;
+     int ret;
+ 
+-    ret = emulate_instruction(cpu, ctx->InstructionBytes, ctx->InstructionByteCount);
++    if (whpx_mmio_simd(cpu, exit_ctx) || whpx_mmio_gpr(cpu, exit_ctx)) {
++        return 0;
++    }
++    ret = whpx_insn_is_vex(ctx->InstructionBytes, ctx->InstructionByteCount) ?
++          -1 : emulate_instruction(cpu, ctx->InstructionBytes,
++                                   ctx->InstructionByteCount);
+     if (ret < 0) {
+-        error_report("failed to emulate mmio");
+-        return -1;
++        /*
++         * Not emulatable: stop the VM with the evidence instead of letting
++         * the emulator abort QEMU (gdb and QMP stay usable).
++         */
++        const uint8_t *ib = ctx->InstructionBytes;
++
++        error_report("WHPX: cannot emulate MMIO instruction cpu %d rip 0x%"
++                     PRIx64 " gpa 0x%" PRIx64 " %s bytes %02x %02x %02x %02x "
++                     "%02x %02x %02x %02x %02x %02x", cpu->cpu_index,
++                     (uint64_t)exit_ctx->VpContext.Rip, (uint64_t)ctx->Gpa,
++                     ctx->AccessInfo.AccessType == WHvMemoryAccessWrite ?
++                     "write" : "read", ib[0], ib[1], ib[2], ib[3], ib[4],
++                     ib[5], ib[6], ib[7], ib[8], ib[9]);
++        qemu_log("[WHPX-MMIO] not emulated cpu %d rip 0x%" PRIx64 " gpa 0x%"
++                 PRIx64 "\n", cpu->cpu_index,
++                 (uint64_t)exit_ctx->VpContext.Rip, (uint64_t)ctx->Gpa);
++        qemu_system_vmstop_request_prepare();
++        qemu_system_vmstop_request(RUN_STATE_PAUSED);
++        cpu->halted = 1;
++        cpu->exception_index = EXCP_HLT;
++        return 1;
+     }
+ 
+     return 0;
+@@ -1069,22 +1709,32 @@ static void whpx_init_emu(void)
+  * The 'exceptions' argument accepts a bitmask, e.g:
+  * (1 << WHvX64ExceptionTypeDebugTrapOrFault) | (...)
+  */
++/* Extended exits this partition always uses (prospero: see below). */
++static void whpx_fill_extended_exits(WHV_PARTITION_PROPERTY *prop)
++{
++    prop->ExtendedVmExits.X64MsrExit = 1;
++    prop->ExtendedVmExits.X64CpuidExit = 1;
++    prop->ExtendedVmExits.ExceptionExit = 1;
++    prop->ExtendedVmExits.X64RdtscExit = whpx_global.rdtsc_exit;
++}
++
+ HRESULT whpx_set_exception_exit_bitmap(UINT64 exceptions)
+ {
+     struct whpx_state *whpx = &whpx_global;
+     WHV_PARTITION_PROPERTY prop;
+     HRESULT hr;
+ 
++    /* #UD always exits: VMMCALL and AMD-only instructions (whpx_handle_ud).
++     * #GP always exits: MSRs Hyper-V refuses go to the model (whpx_handle_gp). */
++    exceptions |= 1ULL << WHvX64ExceptionTypeInvalidOpcodeFault;
++    exceptions |= 1ULL << WHvX64ExceptionTypeGeneralProtectionFault;
+     if (exceptions == whpx->exception_exit_bitmap) {
+         return S_OK;
+     }
+ 
+     /* Register for MSR and CPUID exits */
+     memset(&prop, 0, sizeof(WHV_PARTITION_PROPERTY));
+-    prop.ExtendedVmExits.X64MsrExit = 1;
+-    if (exceptions != 0) {
+-        prop.ExtendedVmExits.ExceptionExit = 1;
+-    }
++    whpx_fill_extended_exits(&prop);
+ 
+     hr = whp_dispatch.WHvSetPartitionProperty(
+             whpx->partition,
+@@ -1173,10 +1823,22 @@ static HRESULT whpx_vcpu_configure_single_stepping(CPUState *cpu,
+         return hr;
+     }
+ 
++    /*
++     * Suspend delivery of hardware interrupts during single-stepping.
++     * Read-modify-write: writing the whole register as 0 also cleared
++     * NmiMasked, which Hyper-V refuses (HV_STATUS_INVALID_VP_STATE).
++     */
++    if (!whpx_irqchip_in_kernel()) {
++        /* QEMU's APIC: whpx_vcpu_pre_run injects nothing while stepping */
++        goto shadow_done;
++    }
+     reg_name = WHvRegisterInterruptState;
+-    reg_value.Reg64 = 0;
+-
+-    /* Suspend delivery of hardware interrupts during single-stepping. */
++    hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
++        whpx->partition, cpu->cpu_index, &reg_name, 1, &reg_value);
++    if (FAILED(hr)) {
++        error_report("WHPX: Failed to get InterruptState, hr=%08lx", hr);
++        return hr;
++    }
+     reg_value.InterruptState.InterruptShadow = set != 0;
+ 
+     hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
+@@ -1193,6 +1855,7 @@ static HRESULT whpx_vcpu_configure_single_stepping(CPUState *cpu,
+         return hr;
+     }
+ 
++shadow_done:
+     if (!set) {
+         /*
+          * We have just finished stepping over a single instruction,
+@@ -1536,13 +2199,20 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
+     WHV_REGISTER_VALUE reg_values[3];
+     WHV_REGISTER_NAME reg_names[3];
+ 
++    /*
++     * gdb single-step (SSTEP_NOIRQ) and the transparent step over a
++     * physical breakpoint run one instruction without new interrupts: with
++     * the userspace APIC every interrupt comes through this injection.
++     */
++    bool no_irq = (cpu->singlestep_enabled & SSTEP_NOIRQ) || vcpu->pbp_step;
++
+     memset(&new_int, 0, sizeof(new_int));
+     memset(reg_values, 0, sizeof(reg_values));
+ 
+     bql_lock();
+ 
+     /* Inject NMI */
+-    if (!vcpu->interruption_pending &&
++    if (!no_irq && !vcpu->interruption_pending &&
+         cpu_test_interrupt(cpu, CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI)) {
+         if (cpu_test_interrupt(cpu, CPU_INTERRUPT_NMI)) {
+             cpu_reset_interrupt(cpu, CPU_INTERRUPT_NMI);
+@@ -1572,7 +2242,7 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
+ 
+     /* Get pending hard interruption or replay one that was overwritten */
+     if (!whpx_irqchip_in_kernel()) {
+-        if (!vcpu->interruption_pending &&
++        if (!no_irq && !vcpu->interruption_pending &&
+             vcpu->interruptable && (env->eflags & IF_MASK)) {
+             assert(!new_int.InterruptionPending);
+             if (cpu_test_interrupt(cpu, CPU_INTERRUPT_HARD)) {
+@@ -1592,7 +2262,7 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
+             reg_names[reg_count] = WHvRegisterPendingInterruption;
+             reg_count += 1;
+         }
+-    } else if (vcpu->ready_for_pic_interrupt &&
++    } else if (!no_irq && vcpu->ready_for_pic_interrupt &&
+                cpu_test_interrupt(cpu, CPU_INTERRUPT_HARD)) {
+         cpu_reset_interrupt(cpu, CPU_INTERRUPT_HARD);
+         irq = cpu_get_pic_interrupt(env);
+@@ -1629,8 +2299,12 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
+         reg_count += 1;
+     }
+ 
+-    /* Update the state of the interrupt delivery notification */
+-    if (!vcpu->window_registered &&
++    /*
++     * Update the state of the interrupt delivery notification.  Not while
++     * stepping without interrupts: the window exit would come before the
++     * instruction, every time.
++     */
++    if (!no_irq && !vcpu->window_registered &&
+         cpu_test_interrupt(cpu, CPU_INTERRUPT_HARD)) {
+         reg_values[reg_count].DeliverabilityNotifications =
+             (WHV_X64_DELIVERABILITY_NOTIFICATIONS_REGISTER) {
+@@ -1727,7 +2401,7 @@ static void whpx_inject_exceptions(CPUState* cpu)
+         WHV_REGISTER_VALUE reg = {};
+         reg.ExceptionEvent.EventPending = 1;
+         reg.ExceptionEvent.EventType = WHvX64PendingEventException;
+-        reg.ExceptionEvent.DeliverErrorCode = 1;
++        reg.ExceptionEvent.DeliverErrorCode = env->has_error_code;
+         reg.ExceptionEvent.Vector = env->exception_nr;
+         reg.ExceptionEvent.ErrorCode = env->error_code;
+         if (env->exception_nr == EXCP0E_PAGE) {
+@@ -1737,41 +2411,1034 @@ static void whpx_inject_exceptions(CPUState* cpu)
+     }
+ }
+ 
+-int whpx_vcpu_run(CPUState *cpu)
+-{
+-    HRESULT hr;
+-    struct whpx_state *whpx = &whpx_global;
+-    AccelCPUState *vcpu = cpu->accel;
+-    struct whpx_breakpoint *stepped_over_bp = NULL;
+-    WhpxStepMode exclusive_step_mode = WHPX_STEP_NONE;
+-    int ret;
++/*
++ * gdbstub breakpoints for WHPX.
++ *
++ * Software breakpoints keep the existing mechanism (cpu->breakpoints, INT1
++ * patched in at the first vCPU start).  Hardware breakpoints and data
++ * watchpoints (gdb hbreak/thbreak/watch/awatch) use the guest debug
++ * registers: up to four slots shared by all vCPUs, loaded into DR0-DR3/DR7
++ * before a vCPU enters after the slot table changed, and reported through
++ * the #DB exception exit (DR6 B0-B3).  The guest's own use of DR0-DR3/DR7 is
++ * overridden while gdb has hardware breakpoints set.
++ */
++typedef struct WhpxHwBp {
++    vaddr addr;
++    vaddr len;
++    int type;
++} WhpxHwBp;
+ 
+-    g_assert(bql_locked());
++static WhpxHwBp whpx_hw_bp[4];
++static int whpx_hw_bp_count;
++static unsigned whpx_hw_bp_gen;
++static CPUWatchpoint whpx_hw_wp_hit[4];
+ 
+-    if (whpx->running_cpus++ == 0) {
+-        /* Insert breakpoints into memory, update exception exit bitmap. */
+-        ret = whpx_first_vcpu_starting(cpu);
+-        if (ret != 0) {
+-            return ret;
++/*
++ * Physical breakpoints: gdb hardware breakpoints beyond the four debug
++ * registers.
++ *
++ * TCG has no limit on hbreak; the run scripts (run124.gdb) keep up to ten
++ * armed at once, most in one user process and guarded by "if $cr3 == X".
++ * Beyond the debug registers a breakpoint is pinned to the guest-physical
++ * byte its address maps to: the address is translated through the page
++ * tables of the CR3 that was current when gdb first inserted it (remembered
++ * per address, because gdb removes and re-inserts every breakpoint at each
++ * stop, possibly while another process is current) and an INT1 (0xF1) is
++ * written there.  Restoring is by physical address and only if the byte is
++ * still INT1, so a page later reused by the guest is never corrupted.
++ *
++ * - An address that is not mapped yet gets a debug register if one is free;
++ *   otherwise it stays pending and is armed as soon as the remembered page
++ *   tables map it (checked at every exit).
++ * - A hit is reported to gdb when RIP equals the breakpoint address (gdb then
++ *   evaluates its condition, as with TCG).  The same physical byte reached
++ *   through another virtual address is stepped over transparently.
++ * - Guest reads of the patched byte see 0xF1 (not the case under TCG).
++ */
++typedef struct WhpxPhysBp {
++    vaddr va;
++    uint64_t root;      /* page-table root the address is translated with */
++    uint64_t gpa;       /* valid when armed */
++    uint8_t orig;
++    bool armed;
++    bool stepping;      /* temporarily lifted for a transparent step */
++} WhpxPhysBp;
++
++#define WHPX_PBP_MAX     64
++#define WHPX_PT_ADDR     0x000ffffffffff000ULL
++#define WHPX_INT1        0xF1
++
++static WhpxPhysBp whpx_pbp[WHPX_PBP_MAX];
++static int whpx_pbp_count;
++static int whpx_pbp_pending;
++static GMutex whpx_pbp_lock;
++static GHashTable *whpx_pbp_roots;  /* va -> root of the first insertion */
++
++/* 4-level walk of the guest page tables; -1 if not present. */
++static uint64_t whpx_pbp_walk(uint64_t root, vaddr va)
++{
++    uint64_t table = root & WHPX_PT_ADDR;
++    int shift;
++
++    for (shift = 39; shift >= 12; shift -= 9) {
++        MemTxResult res;
++        uint64_t e = address_space_ldq_le(&address_space_memory,
++                                          table + ((va >> shift) & 0x1ff) * 8,
++                                          MEMTXATTRS_UNSPECIFIED, &res);
++        if (res != MEMTX_OK || !(e & 1)) {
++            return -1;
++        }
++        if (shift == 12) {
++            return (e & WHPX_PT_ADDR) | (va & 0xfff);
+         }
++        if ((shift == 30 || shift == 21) && (e & 0x80)) {
++            uint64_t mask = (1ULL << shift) - 1;
++            return (e & WHPX_PT_ADDR & ~mask) | (va & mask);
++        }
++        table = e & WHPX_PT_ADDR;
+     }
++    return -1;
++}
+ 
+-    if (whpx->breakpoints.breakpoints &&
+-        whpx->breakpoints.breakpoints->used > 0)
+-    {
+-        uint64_t pc = whpx_vcpu_get_pc(cpu, true);
+-        stepped_over_bp = whpx_lookup_breakpoint_by_addr(pc);
+-        if (stepped_over_bp && stepped_over_bp->state != WHPX_BP_SET) {
+-            stepped_over_bp = NULL;
++static uint8_t whpx_pbp_peek(uint64_t gpa)
++{
++    uint8_t b = 0;
++
++    address_space_read(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED,
++                       &b, 1);
++    return b;
++}
++
++static void whpx_pbp_poke(uint64_t gpa, uint8_t b)
++{
++    address_space_write(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED,
++                        &b, 1);
++}
++
++/* Another armed (or lifted) entry shares this physical byte. */
++static WhpxPhysBp *whpx_pbp_other_at(uint64_t gpa, WhpxPhysBp *self)
++{
++    int i;
++
++    for (i = 0; i < whpx_pbp_count; i++) {
++        WhpxPhysBp *b = &whpx_pbp[i];
++        if (b != self && (b->armed || b->stepping) && b->gpa == gpa) {
++            return b;
+         }
++    }
++    return NULL;
++}
+ 
+-        if (stepped_over_bp) {
+-            /*
+-             * We are trying to run the instruction overwritten by an active
+-             * breakpoint. We will temporarily disable the breakpoint, suspend
+-             * other CPUs, and step over the instruction.
+-             */
+-            exclusive_step_mode = WHPX_STEP_EXCLUSIVE;
++/* Called with whpx_pbp_lock held. */
++static void whpx_pbp_arm(WhpxPhysBp *b, uint64_t gpa)
++{
++    WhpxPhysBp *o = whpx_pbp_other_at(gpa, b);
++
++    b->gpa = gpa;
++    if (o) {
++        b->orig = o->orig;
++    } else {
++        b->orig = whpx_pbp_peek(gpa);
++        if (b->orig == WHPX_INT1) {
++            warn_report("WHPX: guest byte at gpa 0x%" PRIx64 " (va 0x%" VADDR_PRIx
++                        ") already INT1", gpa, b->va);
++        }
++        whpx_pbp_poke(gpa, WHPX_INT1);
++    }
++    b->armed = true;
++    qemu_log_mask(LOG_UNIMP, "[WHPX-PBP] armed va=0x%" VADDR_PRIx " gpa=0x%" PRIx64
++                  " root=0x%" PRIx64 "\n", b->va, gpa, b->root);
++}
++
++/* Called with whpx_pbp_lock held. */
++static void whpx_pbp_disarm(WhpxPhysBp *b)
++{
++    if ((b->armed || b->stepping) && !whpx_pbp_other_at(b->gpa, b) &&
++        whpx_pbp_peek(b->gpa) == WHPX_INT1) {
++        whpx_pbp_poke(b->gpa, b->orig);
++    }
++    b->armed = false;
++    b->stepping = false;
++}
++
++static int whpx_pbp_find(vaddr va)
++{
++    int i;
++
++    for (i = 0; i < whpx_pbp_count; i++) {
++        if (whpx_pbp[i].va == va) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++static int whpx_find_hw_bp(vaddr addr, vaddr len, int type);
++
++/*
++ * gdb hbreak: 0 when taken as a physical breakpoint, -EAGAIN to use a debug
++ * register instead, -ENOBUFS when neither is possible.
++ */
++static int whpx_pbp_insert(CPUState *cs, vaddr va, bool dr_free)
++{
++    CPUX86State *env = cpu_env(cs);
++    gpointer key = GSIZE_TO_POINTER(va);
++    uint64_t root, gpa;
++    WhpxPhysBp *b;
++
++    cpu_synchronize_state(cs);
++    if (!(env->cr[0] & CR0_PG_MASK) || !(env->hflags & HF_LMA_MASK)) {
++        /* no 4-level paging to translate through (firmware, early boot) */
++        return dr_free ? -EAGAIN : -ENOBUFS;
++    }
++    if (!whpx_pbp_roots) {
++        whpx_pbp_roots = g_hash_table_new(g_direct_hash, g_direct_equal);
++    }
++    root = (uint64_t)(uintptr_t)g_hash_table_lookup(whpx_pbp_roots, key);
++    if (!root) {
++        root = env->cr[3] & WHPX_PT_ADDR;
++    }
++    gpa = whpx_pbp_walk(root, va);
++    if (gpa == (uint64_t)-1 && dr_free) {
++        return -EAGAIN;
++    }
++    if (whpx_pbp_count == WHPX_PBP_MAX) {
++        return dr_free ? -EAGAIN : -ENOBUFS;
++    }
++    g_hash_table_insert(whpx_pbp_roots, key, (gpointer)(uintptr_t)root);
++
++    g_mutex_lock(&whpx_pbp_lock);
++    b = &whpx_pbp[whpx_pbp_count++];
++    *b = (WhpxPhysBp) { .va = va, .root = root };
++    if (gpa != (uint64_t)-1) {
++        whpx_pbp_arm(b, gpa);
++    } else {
++        qatomic_inc(&whpx_pbp_pending);
++        warn_report("WHPX: hbreak 0x%" VADDR_PRIx " is not mapped yet and all "
++                    "debug registers are in use: armed when it gets mapped, "
++                    "a hit before the next VM exit can be missed", va);
++    }
++    g_mutex_unlock(&whpx_pbp_lock);
++    return 0;
++}
++
++static int whpx_pbp_remove(vaddr va)
++{
++    int n = whpx_pbp_find(va);
++
++    if (n < 0) {
++        return -ENOENT;
++    }
++    g_mutex_lock(&whpx_pbp_lock);
++    if (!whpx_pbp[n].armed && !whpx_pbp[n].stepping) {
++        qatomic_dec(&whpx_pbp_pending);
++    }
++    whpx_pbp_disarm(&whpx_pbp[n]);
++    whpx_pbp[n] = whpx_pbp[--whpx_pbp_count];
++    g_mutex_unlock(&whpx_pbp_lock);
++    return 0;
++}
++
++static void whpx_pbp_remove_all(void)
++{
++    g_mutex_lock(&whpx_pbp_lock);
++    while (whpx_pbp_count) {
++        whpx_pbp_disarm(&whpx_pbp[--whpx_pbp_count]);
++    }
++    qatomic_set(&whpx_pbp_pending, 0);
++    g_mutex_unlock(&whpx_pbp_lock);
++    if (whpx_pbp_roots) {
++        g_hash_table_remove_all(whpx_pbp_roots);
++    }
++}
++
++/* Before each entry: arm pending breakpoints whose page got mapped. */
++static void whpx_pbp_retry(void)
++{
++    int i;
++
++    if (!qatomic_read(&whpx_pbp_pending)) {
++        return;
++    }
++    g_mutex_lock(&whpx_pbp_lock);
++    for (i = 0; i < whpx_pbp_count; i++) {
++        WhpxPhysBp *b = &whpx_pbp[i];
++        if (!b->armed && !b->stepping) {
++            uint64_t gpa = whpx_pbp_walk(b->root, b->va);
++            if (gpa != (uint64_t)-1) {
++                whpx_pbp_arm(b, gpa);
++                qatomic_dec(&whpx_pbp_pending);
++            }
++        }
++    }
++    g_mutex_unlock(&whpx_pbp_lock);
++}
++
++/*
++ * #DB exit on an INT1: 1 = a gdb breakpoint hit (EXCP_DEBUG), 0 = consumed
++ * (stepping over the byte transparently), -1 = not a physical breakpoint.
++ */
++static int whpx_pbp_handle_hit(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *ctx)
++{
++    AccelCPUState *vcpu = cpu->accel;
++    CPUX86State *env = cpu_env(cpu);
++    uint64_t gpa;
++    WhpxPhysBp *hit = NULL;
++    int i, ret;
++
++    if (!whpx_pbp_count || ctx->VpException.InstructionByteCount < 1 ||
++        ctx->VpException.InstructionBytes[0] != WHPX_INT1) {
++        return -1;
++    }
++    whpx_get_registers(cpu, WHPX_LEVEL_FULL_STATE);
++    if (!(env->hflags & HF_LMA_MASK)) {
++        return -1;
++    }
++    gpa = whpx_pbp_walk(env->cr[3], env->eip);
++    if (gpa == (uint64_t)-1) {
++        return -1;
++    }
++    g_mutex_lock(&whpx_pbp_lock);
++    for (i = 0; i < whpx_pbp_count; i++) {
++        if (whpx_pbp[i].armed && whpx_pbp[i].gpa == gpa) {
++            hit = &whpx_pbp[i];
++            if (hit->va == env->eip) {
++                break;
++            }
++        }
++    }
++    if (!hit) {
++        ret = -1;
++    } else if (hit->va == env->eip) {
++        cpu->exception_index = EXCP_DEBUG;
++        ret = 1;
++    } else {
++        /* same physical byte through another mapping: step over it */
++        for (i = 0; i < whpx_pbp_count; i++) {
++            WhpxPhysBp *b = &whpx_pbp[i];
++            if (b->armed && b->gpa == gpa) {
++                b->armed = false;
++                b->stepping = true;
++            }
++        }
++        whpx_pbp_poke(gpa, hit->orig);
++        vcpu->pbp_step = true;
++        vcpu->pbp_step_gpa = gpa;
++        ret = 0;
++    }
++    g_mutex_unlock(&whpx_pbp_lock);
++    return ret;
++}
++
++/* The transparent step is over: put the INT1 back. */
++static void whpx_pbp_step_done(CPUState *cpu)
++{
++    AccelCPUState *vcpu = cpu->accel;
++    bool any = false;
++    int i;
++
++    g_mutex_lock(&whpx_pbp_lock);
++    for (i = 0; i < whpx_pbp_count; i++) {
++        WhpxPhysBp *b = &whpx_pbp[i];
++        if (b->stepping && b->gpa == vcpu->pbp_step_gpa) {
++            b->stepping = false;
++            b->armed = true;
++            any = true;
++        }
++    }
++    if (any) {
++        whpx_pbp_poke(vcpu->pbp_step_gpa, WHPX_INT1);
++    }
++    g_mutex_unlock(&whpx_pbp_lock);
++    vcpu->pbp_step = false;
++}
++
++static int whpx_find_hw_bp(vaddr addr, vaddr len, int type)
++{
++    int i;
++
++    for (i = 0; i < whpx_hw_bp_count; i++) {
++        if (whpx_hw_bp[i].addr == addr && whpx_hw_bp[i].type == type &&
++            (whpx_hw_bp[i].len == len || len == (vaddr)-1)) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++bool whpx_arch_has_hw_breakpoints(void)
++{
++    return whpx_hw_bp_count > 0 || whpx_pbp_count > 0;
++}
++
++int whpx_arch_insert_breakpoint(CPUState *cs, int type, vaddr addr, vaddr len)
++{
++    CPUState *cpu;
++    int err = 0;
++
++    switch (type) {
++    case GDB_BREAKPOINT_SW:
++        CPU_FOREACH(cpu) {
++            err = cpu_breakpoint_insert(cpu, addr, BP_GDB, NULL);
++            if (err) {
++                break;
++            }
++        }
++        return err;
++    case GDB_BREAKPOINT_HW: {
++        int r;
++
++        if (whpx_find_hw_bp(addr, 1, type) >= 0 || whpx_pbp_find(addr) >= 0) {
++            return -EEXIST;
++        }
++        /*
++         * Mapped addresses become physical breakpoints, which keeps the
++         * debug registers for addresses that are not mapped yet and for
++         * watchpoints.
++         */
++        r = whpx_pbp_insert(cs, addr, whpx_hw_bp_count < 4);
++        if (r != -EAGAIN) {
++            return r;
++        }
++        len = 1;
++        break;
++    }
++    case GDB_WATCHPOINT_WRITE:
++    case GDB_WATCHPOINT_ACCESS:
++        if (len != 1 && len != 2 && len != 4 && len != 8) {
++            return -EINVAL;
++        }
++        if (addr & (len - 1)) {
++            return -EINVAL;
++        }
++        break;
++    default:
++        return -ENOSYS;   /* x86 debug registers have no read-only watch */
++    }
++    if (whpx_hw_bp_count == 4) {
++        return -ENOBUFS;
++    }
++    if (whpx_find_hw_bp(addr, len, type) >= 0) {
++        return -EEXIST;
++    }
++    whpx_hw_bp[whpx_hw_bp_count++] = (WhpxHwBp) { addr, len, type };
++    whpx_hw_bp_gen++;
++    return 0;
++}
++
++int whpx_arch_remove_breakpoint(CPUState *cs, int type, vaddr addr, vaddr len)
++{
++    CPUState *cpu;
++    int err = 0, n;
++
++    switch (type) {
++    case GDB_BREAKPOINT_SW:
++        CPU_FOREACH(cpu) {
++            err = cpu_breakpoint_remove(cpu, addr, BP_GDB);
++            if (err) {
++                break;
++            }
++        }
++        return err;
++    case GDB_BREAKPOINT_HW:
++        if (whpx_pbp_find(addr) >= 0) {
++            return whpx_pbp_remove(addr);
++        }
++        len = 1;
++        break;
++    case GDB_WATCHPOINT_WRITE:
++    case GDB_WATCHPOINT_ACCESS:
++        break;
++    default:
++        return -ENOSYS;
++    }
++    n = whpx_find_hw_bp(addr, len, type);
++    if (n < 0) {
++        return -ENOENT;
++    }
++    whpx_hw_bp[n] = whpx_hw_bp[--whpx_hw_bp_count];
++    whpx_hw_bp_gen++;
++    return 0;
++}
++
++void whpx_arch_remove_all_breakpoints(CPUState *cs)
++{
++    CPUState *cpu;
++
++    CPU_FOREACH(cpu) {
++        cpu_breakpoint_remove_all(cpu, BP_GDB);
++    }
++    if (whpx_hw_bp_count) {
++        whpx_hw_bp_count = 0;
++        whpx_hw_bp_gen++;
++    }
++    whpx_pbp_remove_all();
++}
++
++/* Load the slot table into this vCPU's debug registers if it changed. */
++static void whpx_apply_hw_breakpoints(CPUState *cpu)
++{
++    AccelCPUState *vcpu = cpu->accel;
++    WHV_REGISTER_NAME names[6] = { WHvX64RegisterDr0, WHvX64RegisterDr1,
++                                   WHvX64RegisterDr2, WHvX64RegisterDr3,
++                                   WHvX64RegisterDr6, WHvX64RegisterDr7 };
++    WHV_REGISTER_VALUE values[6] = {};
++    static const uint8_t len_code[9] = { 0, 0, 1, 0, 3, 0, 0, 0, 2 };
++    uint64_t dr7 = 0x400;           /* bit 10 reads as 1 */
++    HRESULT hr;
++    int i;
++
++    if (vcpu->hw_bp_gen == whpx_hw_bp_gen) {
++        return;
++    }
++    for (i = 0; i < whpx_hw_bp_count; i++) {
++        uint64_t rw = whpx_hw_bp[i].type == GDB_BREAKPOINT_HW ? 0 :
++                      whpx_hw_bp[i].type == GDB_WATCHPOINT_WRITE ? 1 : 3;
++        uint64_t ln = whpx_hw_bp[i].type == GDB_BREAKPOINT_HW ? 0 :
++                      len_code[whpx_hw_bp[i].len];
++
++        values[i].Reg64 = whpx_hw_bp[i].addr;
++        dr7 |= (2ULL << (i * 2)) | (rw << (16 + i * 4)) | (ln << (18 + i * 4));
++    }
++    if (whpx_hw_bp_count) {
++        dr7 |= 1 << 9;              /* GE: exact data breakpoints */
++    }
++    values[4].Reg64 = 0xffff0ff0;
++    values[5].Reg64 = dr7;
++    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
++        whpx_global.partition, cpu->cpu_index, names, 6, values);
++    if (FAILED(hr)) {
++        error_report("WHPX: Failed to set debug registers, hr=%08lx", hr);
++        return;
++    }
++    vcpu->hw_bp_gen = whpx_hw_bp_gen;
++}
++
++/*
++ * #DB exit: if a gdb debug-register slot fired, stop for gdb (EXCP_DEBUG)
++ * and return true.  Instruction breakpoints are faults: RF is set so the
++ * instruction runs once when gdb resumes.  Data watchpoints are traps and
++ * are reported with their address like TCG watchpoints.
++ */
++static bool whpx_handle_hw_breakpoint(CPUState *cpu)
++{
++    CPUX86State *env = cpu_env(cpu);
++    WHV_REGISTER_VALUE dr6, clear = { .Reg64 = 0xffff0ff0 };
++    int i;
++
++    if (!whpx_hw_bp_count) {
++        return false;
++    }
++    whpx_get_reg(cpu, WHvX64RegisterDr6, &dr6);
++    for (i = 0; i < whpx_hw_bp_count; i++) {
++        if (dr6.Reg64 & (1ULL << i)) {
++            break;
++        }
++    }
++    if (i == whpx_hw_bp_count) {
++        return false;
++    }
++    whpx_set_reg(cpu, WHvX64RegisterDr6, clear);
++    whpx_get_registers(cpu, WHPX_LEVEL_FULL_STATE);
++    if (whpx_hw_bp[i].type == GDB_BREAKPOINT_HW) {
++        env->eflags |= RF_MASK;
++        cpu->vcpu_dirty = true;
++    } else {
++        whpx_hw_wp_hit[i].vaddr = whpx_hw_bp[i].addr;
++        whpx_hw_wp_hit[i].len = whpx_hw_bp[i].len;
++        whpx_hw_wp_hit[i].flags = whpx_hw_bp[i].type == GDB_WATCHPOINT_WRITE ?
++                                  BP_MEM_WRITE : BP_MEM_ACCESS;
++        cpu->watchpoint_hit = &whpx_hw_wp_hit[i];
++    }
++    cpu->exception_index = EXCP_DEBUG;
++    return true;
++}
++
++/*
++ * Prospero / ps5lab: an AMD (family 17h) guest on any host CPU.
++ *
++ * The CPU model QEMU was given (e.g. -cpu EPYC) is presented through CPUID
++ * exits instead of the host's identity; MSRs the hypervisor leaves to the
++ * VMM go to the accelerator-agnostic model in target/i386/ps5lab-msr.c;
++ * VMMCALL, which is #UD on Intel hosts, is taken as an #UD exit and handed
++ * to the board's hypercall model (x86_hypercall_handler), exactly as the
++ * TCG translator does.  Every #UD not consumed here is reinjected.
++ */
++
++/* Leaves answered by QEMU's CPU model; all others keep the host default. */
++static const uint32_t whpx_cpuid_exit_leaves[] = {
++    0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9, 0xa, 0xb, 0xd,
++    0xf, 0x10, 0x12, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
++    0x1d, 0x1e, 0x1f, 0x20, 0x24,
++    0x40000000, 0x40000001, 0x40000002, 0x40000003, 0x40000004,
++    0x40000005, 0x40000006, 0x40000007, 0x40000008, 0x40000009,
++    0x4000000a, 0x40000010,
++    0x80000000, 0x80000001, 0x80000002, 0x80000003, 0x80000004,
++    0x80000005, 0x80000006, 0x80000007, 0x80000008, 0x8000000a,
++    0x80000019, 0x8000001a, 0x8000001b, 0x8000001c, 0x8000001d,
++    0x8000001e, 0x8000001f, 0x80000020, 0x80000021, 0x80000022,
++    0x80000026,
++};
++
++/* Feature bits taken from QEMU's model even if the host lacks them:
++ * they describe QEMU-side devices or topology, not host instructions. */
++#define WHPX_CPUID1_ECX_KEEP  (CPUID_EXT_HYPERVISOR | CPUID_EXT_X2APIC | \
++                               CPUID_EXT_TSC_DEADLINE_TIMER)
++#define WHPX_EXT3_ECX_KEEP    (CPUID_EXT3_CMP_LEG | CPUID_EXT3_TOPOEXT)
++/* 0x80000001 EDX bits that AMD mirrors from leaf 1 EDX (Intel reports 0). */
++#define WHPX_EXT2_AMD_MIRROR  0x0183f3ffu
++
++#define WHPX_SEEN_MAX 512
++static QemuSpin whpx_seen_lock;
++static uint64_t whpx_seen[WHPX_SEEN_MAX];
++static unsigned whpx_seen_count;
++
++/* True the first time @key is seen (bounded; later keys report false). */
++static bool whpx_first_seen(uint64_t key)
++{
++    bool first = true;
++    unsigned i;
++
++    qemu_spin_lock(&whpx_seen_lock);
++    for (i = 0; i < whpx_seen_count; i++) {
++        if (whpx_seen[i] == key) {
++            first = false;
++            break;
++        }
++    }
++    if (first) {
++        if (whpx_seen_count < WHPX_SEEN_MAX) {
++            whpx_seen[whpx_seen_count++] = key;
++        } else {
++            first = false;
++        }
++    }
++    qemu_spin_unlock(&whpx_seen_lock);
++    return first;
++}
++
++static void whpx_prospero_cpuid(CPUState *cpu, uint32_t leaf, uint32_t sub,
++                                const uint32_t host[4], uint32_t out[4])
++{
++    CPUX86State *env = cpu_env(cpu);
++    uint32_t *a = &out[0], *b = &out[1], *c = &out[2], *d = &out[3];
++    uint32_t l1edx, t[4];
++
++    cpu_x86_cpuid(env, leaf, sub, a, b, c, d);
++
++    switch (leaf) {
++    case 1:
++        *c = (*c & (host[2] | WHPX_CPUID1_ECX_KEEP) & ~CPUID_EXT_OSXSAVE) |
++             (host[2] & CPUID_EXT_OSXSAVE);      /* reflects live CR4 */
++        /*
++         * QEMU's APIC would compare a TSC deadline with cpu_get_tsc()
++         * (virtual clock), not the partition TSC, and the TCG helpers have
++         * no IA32_TSC_DEADLINE MSR either: with the userspace APIC the
++         * guest gets one-shot/periodic APIC timers only, as under TCG.
++         */
++        if (!whpx_irqchip_in_kernel()) {
++            *c &= ~CPUID_EXT_TSC_DEADLINE_TIMER;
++        }
++        *d &= host[3];
++        break;
++    case 6:
++        *a &= host[0];
++        *c &= host[2];
++        break;
++    case 7:
++        *a = sub ? (*a & host[0]) : *a;
++        *b &= host[1];
++        *c = (*c & host[2] & ~CPUID_7_0_ECX_OSPKE) |
++             (host[2] & CPUID_7_0_ECX_OSPKE);
++        *d &= host[3];
++        break;
++    case 0xd:
++        /* Sizes follow the live XCR0/XSS: the host knows them. */
++        if (sub == 0) {
++            *a &= host[0];
++            *d &= host[3];
++            *b = host[1];
++            *c = host[2];
++        } else if (sub == 1) {
++            *a &= host[0];
++            *b = host[1];
++            *c &= host[2];
++            *d &= host[3];
++        } else {
++            *a = host[0]; *b = host[1]; *c = host[2]; *d = host[3];
++        }
++        break;
++    case 0x80000001:
++        /* AMD repeats leaf-1 EDX bits here; an Intel host reports 0. */
++        cpu_x86_cpuid(env, 1, 0, &t[0], &t[1], &t[2], &l1edx);
++        *c &= host[2] | WHPX_EXT3_ECX_KEEP;
++        *d &= host[3] | (WHPX_EXT2_AMD_MIRROR & l1edx);
++        break;
++    case 0x80000008:
++        *a = (*a & ~0xffu) | MIN(*a & 0xff, host[0] & 0xff);
++        *b &= host[1];
++        break;
++    case 0x8000000a:
++        cpu_x86_cpuid(env, 0x80000001, 0, &t[0], &t[1], &t[2], &t[3]);
++        if (!(t[2] & host[2] & CPUID_EXT3_SVM) || !(host[2] & CPUID_EXT3_SVM)) {
++            *a = *b = *c = *d = 0;
++        }
++        break;
++    }
++}
++
++static int whpx_handle_cpuid(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *ctx)
++{
++    struct whpx_state *whpx = &whpx_global;
++    WHV_X64_CPUID_ACCESS_CONTEXT *ca = &ctx->CpuidAccess;
++    uint32_t leaf = ca->Rax, sub = ca->Rcx;
++    uint32_t host[4] = { ca->DefaultResultRax, ca->DefaultResultRbx,
++                         ca->DefaultResultRcx, ca->DefaultResultRdx };
++    uint32_t out[4];
++    WHV_REGISTER_NAME names[5] = { WHvX64RegisterRip, WHvX64RegisterRax,
++                                   WHvX64RegisterRbx, WHvX64RegisterRcx,
++                                   WHvX64RegisterRdx };
++    WHV_REGISTER_VALUE values[5] = {};
++    HRESULT hr;
++
++    qatomic_inc(&whpx->stat_cpuid);
++    whpx_prospero_cpuid(cpu, leaf, sub, host, out);
++    if (qemu_loglevel_mask(LOG_UNIMP) &&
++        whpx_first_seen((1ULL << 63) | ((uint64_t)leaf << 32) | sub)) {
++        qemu_log("[WHPX-CPUID] leaf 0x%08x.%u -> %08x %08x %08x %08x "
++                 "(host %08x %08x %08x %08x) cpu %d rip 0x%" PRIx64 "\n",
++                 leaf, sub, out[0], out[1], out[2], out[3], host[0], host[1],
++                 host[2], host[3], cpu->cpu_index,
++                 (uint64_t)ctx->VpContext.Rip);
++    }
++    values[0].Reg64 = ctx->VpContext.Rip + ctx->VpContext.InstructionLength;
++    values[1].Reg64 = out[0];
++    values[2].Reg64 = out[1];
++    values[3].Reg64 = out[2];
++    values[4].Reg64 = out[3];
++    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
++        whpx->partition, cpu->cpu_index, names, 5, values);
++    if (FAILED(hr)) {
++        error_report("WHPX: Failed to set CPUID result registers, hr=%08lx", hr);
++        return -1;
++    }
++    return 0;
++}
++
++/* Queue a hardware exception for the next entry (RIP not advanced). */
++static void whpx_queue_exception(CPUState *cpu, int vector, bool has_error,
++                                 uint32_t error_code)
++{
++    CPUX86State *env = cpu_env(cpu);
++
++    env->exception_injected = 1;
++    env->exception_nr = vector;
++    env->has_error_code = has_error;
++    env->error_code = error_code;
++}
++
++/* The TSC the guest sees in x-rdtsc-exit mode: as the TCG helpers. */
++static uint64_t whpx_qemu_tsc(CPUX86State *env)
++{
++    return cpu_get_tsc(env) + env->tsc_offset + env->ps5lab_tsc_offset;
++}
++
++static int whpx_handle_rdtsc(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *ctx)
++{
++    struct whpx_state *whpx = &whpx_global;
++    uint64_t tsc = whpx_qemu_tsc(cpu_env(cpu));
++    WHV_REGISTER_NAME names[4] = { WHvX64RegisterRip, WHvX64RegisterRax,
++                                   WHvX64RegisterRdx, WHvX64RegisterRcx };
++    WHV_REGISTER_VALUE values[4] = {};
++    HRESULT hr;
++
++    qatomic_inc(&whpx->stat_rdtsc);
++    values[0].Reg64 = ctx->VpContext.Rip + ctx->VpContext.InstructionLength;
++    values[1].Reg64 = (uint32_t)tsc;
++    values[2].Reg64 = tsc >> 32;
++    values[3].Reg64 = (uint32_t)ctx->ReadTsc.TscAux;
++    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
++        whpx->partition, cpu->cpu_index, names,
++        ctx->ReadTsc.RdtscInfo.IsRdtscp ? 4 : 3, values);
++    if (FAILED(hr)) {
++        error_report("WHPX: Failed to set RDTSC result, hr=%08lx", hr);
++        return -1;
++    }
++    return 0;
++}
++
++static int whpx_handle_msr(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *ctx)
++{
++    struct whpx_state *whpx = &whpx_global;
++    X86CPU *x86_cpu = X86_CPU(cpu);
++    uint32_t idx = ctx->MsrAccess.MsrNumber;
++    bool write = ctx->MsrAccess.AccessInfo.IsWrite;
++    uint64_t val = write ? ((uint32_t)ctx->MsrAccess.Rax |
++                            ((uint64_t)(uint32_t)ctx->MsrAccess.Rdx << 32)) : 0;
++    WHV_REGISTER_NAME names[3] = { WHvX64RegisterRip, WHvX64RegisterRax,
++                                   WHvX64RegisterRdx };
++    WHV_REGISTER_VALUE values[3] = {};
++    const char *how;
++    X86MsrResult r;
++    HRESULT hr;
++
++    qatomic_inc(&whpx->stat_msr);
++    if (idx == HV_X64_MSR_APIC_FREQUENCY && !write && !whpx_irqchip_in_kernel()) {
++        val = (uint32_t)x86_cpu->env.apic_bus_freq;
++        r = X86_MSR_OK;
++    } else if (idx == MSR_IA32_APICBASE && write && !whpx_irqchip_in_kernel()) {
++        /*
++         * Keep QEMU's APIC (enable, x2APIC mode, base) in step with the
++         * guest's APIC_BASE, as the TCG helper does, then let Hyper-V's copy
++         * follow.  Without this an x2APIC switch is invisible to QEMU until
++         * the next full register sync and x2APIC MSRs fault.
++         */
++        WHV_REGISTER_VALUE ab = { .Reg64 = val };
++        int rc = -1;
++
++        if (!(val & MSR_IA32_APICBASE_RESERVED)) {
++            bql_lock();
++            rc = cpu_set_apic_base(x86_cpu->apic_state, val);
++            bql_unlock();
++        }
++        if (rc < 0) {
++            r = X86_MSR_GP;
++        } else {
++            AccelCPUState *vcpu = cpu->accel;
++
++            vcpu->apic_base = val;
++            whpx_set_reg(cpu, WHvX64RegisterApicBase, ab);
++            r = X86_MSR_OK;
++        }
++    } else if (idx == MSR_IA32_TSC && whpx->rdtsc_exit) {
++        CPUX86State *env = &x86_cpu->env;
++
++        if (write) {
++            env->ps5lab_tsc_offset = val - cpu_get_tsc(env) - env->tsc_offset;
++        } else {
++            val = whpx_qemu_tsc(env);
++        }
++        r = X86_MSR_OK;
++    } else if (write) {
++        r = x86_accel_wrmsr(x86_cpu, idx, val);
++    } else {
++        r = x86_accel_rdmsr(x86_cpu, idx, &val);
++    }
++    how = r == X86_MSR_OK ? "model" : "model-gp";
++    if (r == X86_MSR_NOT_MINE) {
++        /* Same policy as the TCG helpers' unhandled path. */
++        qatomic_inc(&whpx->stat_msr_unhandled);
++        trace_whpx_unsupported_msr_access(idx, write);
++        r = x86_cpu->ps5lab_strict_msr ? X86_MSR_GP : X86_MSR_OK;
++        how = r == X86_MSR_GP ? "unhandled-gp" : (write ? "unhandled-ignore"
++                                                        : "unhandled-zero");
++        val = write ? val : 0;
++    }
++    if (qemu_loglevel_mask(LOG_UNIMP) &&
++        whpx_first_seen(((uint64_t)write << 32) | idx)) {
++        qemu_log("[WHPX-MSR] %s 0x%08x val 0x%016" PRIx64 " %s cpu %d "
++                 "rip 0x%" PRIx64 "\n", write ? "wrmsr" : "rdmsr", idx, val,
++                 how, cpu->cpu_index, (uint64_t)ctx->VpContext.Rip);
++    }
++    if (r == X86_MSR_GP) {
++        whpx_queue_exception(cpu, EXCP0D_GPF, true, 0);
++        return 0;
++    }
++    values[0].Reg64 = ctx->VpContext.Rip + ctx->VpContext.InstructionLength;
++    values[1].Reg64 = (uint32_t)val;
++    values[2].Reg64 = (uint32_t)(val >> 32);
++    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
++        whpx->partition, cpu->cpu_index, names, write ? 1 : 3, values);
++    if (FAILED(hr)) {
++        error_report("WHPX: Failed to set MsrAccess state registers, hr=%08lx",
++                     hr);
++    }
++    return 0;
++}
++
++/*
++ * #UD exit.  VMMCALL (0f 01 d9) goes to the board's hypercall model with
++ * the same contract as the TCG helper: HANDLED skips the instruction,
++ * STOP halts the vCPU at it, UNHANDLED delivers #UD.
++ */
++static int whpx_handle_ud(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *ctx)
++{
++    struct whpx_state *whpx = &whpx_global;
++    const WHV_VP_EXCEPTION_CONTEXT *e = &ctx->VpException;
++    X86CPU *x86_cpu = X86_CPU(cpu);
++    CPUX86State *env = &x86_cpu->env;
++    uint8_t insn[16] = {};
++    unsigned n = MIN(e->InstructionByteCount, sizeof(insn));
++
++    qatomic_inc(&whpx->stat_ud);
++    whpx_get_registers(cpu, WHPX_LEVEL_FULL_STATE);
++    x86_update_hflags(env);
++    memcpy(insn, e->InstructionBytes, n);
++    if (n < 3) {
++        n = cpu_memory_rw_debug(cpu, env->eip + env->segs[R_CS].base, insn,
++                                sizeof(insn), false) ? 0 : sizeof(insn);
++    }
++
++    if (n >= 3 && insn[0] == 0x0f && insn[1] == 0x01 && insn[2] == 0xd9 &&
++        x86_hypercall_handler && !(env->hflags & HF_GUEST_MASK)) {
++        qatomic_inc(&whpx->stat_hypercall);
++        switch (x86_hypercall_handler(x86_cpu)) {
++        case X86_HYPERCALL_HANDLED:
++            env->eip += 3;
++            cpu->vcpu_dirty = true;
++            return 0;
++        case X86_HYPERCALL_STOP:
++            cpu->vcpu_dirty = true;
++            cpu->halted = 1;
++            cpu->exception_index = EXCP_HLT;
++            return 1;
++        case X86_HYPERCALL_UNHANDLED:
++            break;
++        }
++    }
++
++    qatomic_inc(&whpx->stat_ud_reinjected);
++    if (qemu_loglevel_mask(LOG_GUEST_ERROR) &&
++        whpx_first_seen((2ULL << 62) | (env->eip & 0x3fffffffffffffffULL))) {
++        qemu_log("[WHPX-UD] #UD reinjected cpu %d rip 0x%" PRIx64 " cpl %d "
++                 "bytes %02x %02x %02x %02x %02x %02x %02x %02x\n",
++                 cpu->cpu_index, (uint64_t)env->eip,
++                 (int)(env->hflags & HF_CPL_MASK), insn[0], insn[1], insn[2],
++                 insn[3], insn[4], insn[5], insn[6], insn[7]);
++    }
++    whpx_queue_exception(cpu, EXCP06_ILLOP, false, 0);
++    return 0;
++}
++
++/*
++ * #GP exit.  RDMSR/WRMSR at CPL 0 that Hyper-V rejected (it implements the
++ * index with Intel semantics and refuses an override) are retried against
++ * the ps5lab model; e.g. MPERF/APERF, which the kernel writes without
++ * checking CPUID 6.  Anything else, or an index the model does not own,
++ * gets the original #GP back.
++ */
++static int whpx_handle_gp(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *ctx)
++{
++    struct whpx_state *whpx = &whpx_global;
++    const WHV_VP_EXCEPTION_CONTEXT *e = &ctx->VpException;
++    X86CPU *x86_cpu = X86_CPU(cpu);
++    CPUX86State *env = &x86_cpu->env;
++    uint32_t error = e->ExceptionInfo.ErrorCodeValid ? e->ErrorCode : 0;
++
++    qatomic_inc(&whpx->stat_gp);
++    if (e->InstructionByteCount >= 2 && e->InstructionBytes[0] == 0x0f &&
++        (e->InstructionBytes[1] == 0x30 || e->InstructionBytes[1] == 0x32)) {
++        bool write = e->InstructionBytes[1] == 0x30;
++        X86MsrResult r;
++        uint32_t idx;
++        uint64_t val;
++
++        whpx_get_registers(cpu, WHPX_LEVEL_FULL_STATE);
++        x86_update_hflags(env);
++        idx = env->regs[R_ECX];
++        val = (uint32_t)env->regs[R_EAX] |
++              ((uint64_t)(uint32_t)env->regs[R_EDX] << 32);
++        if ((env->hflags & HF_CPL_MASK) == 0) {
++            r = write ? x86_ps5lab_wrmsr(x86_cpu, idx, val)
++                      : x86_ps5lab_rdmsr(x86_cpu, idx, &val);
++            if (qemu_loglevel_mask(LOG_UNIMP) &&
++                whpx_first_seen((3ULL << 62) | ((uint64_t)write << 32) | idx)) {
++                qemu_log("[WHPX-MSR] %s 0x%08x refused by host: %s cpu %d "
++                         "rip 0x%" PRIx64 "\n", write ? "wrmsr" : "rdmsr", idx,
++                         r == X86_MSR_OK ? "model" : r == X86_MSR_GP ?
++                         "model-gp" : "#GP (not modelled)", cpu->cpu_index,
++                         (uint64_t)env->eip);
++            }
++            if (r == X86_MSR_OK) {
++                qatomic_inc(&whpx->stat_msr_gp_fixed);
++                if (!write) {
++                    env->regs[R_EAX] = (uint32_t)val;
++                    env->regs[R_EDX] = (uint32_t)(val >> 32);
++                }
++                env->eip += 2;
++                cpu->vcpu_dirty = true;
++                return 0;
++            }
++        }
++    }
++    whpx_queue_exception(cpu, EXCP0D_GPF, true, error);
++    return 0;
++}
++
++/*
++ * Stop the partition's time (TSC, reference time) while the VM is stopped,
++ * e.g. at a gdb breakpoint, as QEMU stops its virtual clock (APIC timer,
++ * HPET).  The partition resumes when the first vCPU runs again.
++ */
++static void whpx_partition_time_state(void *opaque, bool running,
++                                      RunState state)
++{
++    if (!running && whp_dispatch.WHvSuspendPartitionTime &&
++        whpx_global.partition) {
++        HRESULT hr = whp_dispatch.WHvSuspendPartitionTime(whpx_global.partition);
++
++        if (FAILED(hr)) {
++            warn_report("WHPX: Failed to suspend partition time, hr=%08lx", hr);
++        }
++    }
++}
++
++static void whpx_prospero_stats(GString *buf)
++{
++    struct whpx_state *whpx = &whpx_global;
++
++    g_string_append_printf(buf,
++        "{\"cpuid\":%" PRIu64 ",\"msr\":%" PRIu64 ",\"msr_unhandled\":%" PRIu64
++        ",\"ud\":%" PRIu64 ",\"hypercall\":%" PRIu64 ",\"ud_reinjected\":%"
++        PRIu64 ",\"amd_emulated\":%" PRIu64 ",\"rdtsc\":%" PRIu64
++        ",\"rdtsc_exit\":%s,\"gp\":%" PRIu64 ",\"msr_gp_fixed\":%" PRIu64
++        ",\"mmio_simd\":%" PRIu64 ",\"mmio_gpr\":%" PRIu64 "}",
++        qatomic_read(&whpx->stat_cpuid), qatomic_read(&whpx->stat_msr),
++        qatomic_read(&whpx->stat_msr_unhandled), qatomic_read(&whpx->stat_ud),
++        qatomic_read(&whpx->stat_hypercall),
++        qatomic_read(&whpx->stat_ud_reinjected),
++        qatomic_read(&whpx->stat_amd_emulated),
++        qatomic_read(&whpx->stat_rdtsc), whpx->rdtsc_exit ? "true" : "false",
++        qatomic_read(&whpx->stat_gp), qatomic_read(&whpx->stat_msr_gp_fixed),
++        qatomic_read(&whpx->stat_mmio_simd),
++        qatomic_read(&whpx->stat_mmio_gpr));
++}
++
++int whpx_vcpu_run(CPUState *cpu)
++{
++    HRESULT hr;
++    struct whpx_state *whpx = &whpx_global;
++    AccelCPUState *vcpu = cpu->accel;
++    struct whpx_breakpoint *stepped_over_bp = NULL;
++    WhpxStepMode exclusive_step_mode = WHPX_STEP_NONE;
++    int ret;
++
++    g_assert(bql_locked());
++
++    if (whpx->running_cpus++ == 0) {
++        /* Insert breakpoints into memory, update exception exit bitmap. */
++        ret = whpx_first_vcpu_starting(cpu);
++        if (ret != 0) {
++            return ret;
++        }
++    }
++
++    if (whpx->breakpoints.breakpoints &&
++        whpx->breakpoints.breakpoints->used > 0)
++    {
++        uint64_t pc = whpx_vcpu_get_pc(cpu, true);
++        stepped_over_bp = whpx_lookup_breakpoint_by_addr(pc);
++        if (stepped_over_bp && stepped_over_bp->state != WHPX_BP_SET) {
++            stepped_over_bp = NULL;
++        }
++
++        if (stepped_over_bp) {
++            /*
++             * We are trying to run the instruction overwritten by an active
++             * breakpoint. We will temporarily disable the breakpoint, suspend
++             * other CPUs, and step over the instruction.
++             */
++            exclusive_step_mode = WHPX_STEP_EXCLUSIVE;
+         }
+     }
+ 
+@@ -1817,6 +3484,8 @@ int whpx_vcpu_run(CPUState *cpu)
+             whpx_set_registers(cpu, WHPX_LEVEL_RUNTIME_STATE);
+             cpu->vcpu_dirty = false;
+         }
++        whpx_apply_hw_breakpoints(cpu);
++        whpx_pbp_retry();
+ 
+         if (exclusive_step_mode == WHPX_STEP_NONE) {
+             whpx_vcpu_pre_run(cpu);
+@@ -1827,7 +3496,8 @@ int whpx_vcpu_run(CPUState *cpu)
+             }
+         }
+ 
+-        if (exclusive_step_mode != WHPX_STEP_NONE || cpu->singlestep_enabled) {
++        if (exclusive_step_mode != WHPX_STEP_NONE || cpu->singlestep_enabled ||
++            vcpu->pbp_step) {
+             whpx_vcpu_configure_single_stepping(cpu, true, NULL);
+         }
+ 
+@@ -1844,7 +3514,8 @@ int whpx_vcpu_run(CPUState *cpu)
+             break;
+         }
+ 
+-        if (exclusive_step_mode != WHPX_STEP_NONE || cpu->singlestep_enabled) {
++        if (exclusive_step_mode != WHPX_STEP_NONE || cpu->singlestep_enabled ||
++            vcpu->pbp_step) {
+             whpx_vcpu_configure_single_stepping(cpu,
+                 false,
+                 &vcpu->exit_ctx.VpContext.Rflags);
+@@ -1893,53 +3564,49 @@ int whpx_vcpu_run(CPUState *cpu)
+                 ret = 1;
+             }
+             break;
+-        case WHvRunVpExitReasonX64MsrAccess: {
+-            WHV_REGISTER_VALUE reg_values[3] = {0};
+-            WHV_REGISTER_NAME reg_names[3];
+-            UINT32 reg_count;
+-            bool is_known_msr = 0; 
+-
+-            reg_names[0] = WHvX64RegisterRip;
+-            reg_names[1] = WHvX64RegisterRax;
+-            reg_names[2] = WHvX64RegisterRdx;
+-
+-            reg_values[0].Reg64 =
+-                vcpu->exit_ctx.VpContext.Rip +
+-                vcpu->exit_ctx.VpContext.InstructionLength;
+-
+-            if (vcpu->exit_ctx.MsrAccess.MsrNumber == HV_X64_MSR_APIC_FREQUENCY
+-                && !vcpu->exit_ctx.MsrAccess.AccessInfo.IsWrite
+-                && !whpx_irqchip_in_kernel()) {
+-                is_known_msr = 1;
+-                reg_values[1].Reg32 = (uint32_t)X86_CPU(cpu)->env.apic_bus_freq;
++        case WHvRunVpExitReasonX64MsrAccess:
++            ret = whpx_handle_msr(cpu, &vcpu->exit_ctx);
++            break;
++        case WHvRunVpExitReasonX64Cpuid:
++            ret = whpx_handle_cpuid(cpu, &vcpu->exit_ctx);
++            break;
++        case WHvRunVpExitReasonX64Rdtsc:
++            ret = whpx_handle_rdtsc(cpu, &vcpu->exit_ctx);
++            break;
++        case WHvRunVpExitReasonException:
++            if (vcpu->exit_ctx.VpException.ExceptionType ==
++                WHvX64ExceptionTypeInvalidOpcodeFault) {
++                ret = whpx_handle_ud(cpu, &vcpu->exit_ctx);
++                break;
+             }
+-            /*
+-             * For all unsupported MSR access we:
+-             *     ignore writes
+-             *     return 0 on read.
+-             */
+-            reg_count = vcpu->exit_ctx.MsrAccess.AccessInfo.IsWrite ?
+-                        1 : 3;
+-
+-            if (!is_known_msr) {
+-                trace_whpx_unsupported_msr_access(vcpu->exit_ctx.MsrAccess.MsrNumber,
+-                    vcpu->exit_ctx.MsrAccess.AccessInfo.IsWrite);
++            if (vcpu->exit_ctx.VpException.ExceptionType ==
++                WHvX64ExceptionTypeGeneralProtectionFault) {
++                ret = whpx_handle_gp(cpu, &vcpu->exit_ctx);
++                break;
+             }
+-
+-            hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
+-                whpx->partition,
+-                cpu->cpu_index,
+-                reg_names, reg_count,
+-                reg_values);
+-
+-            if (FAILED(hr)) {
+-                error_report("WHPX: Failed to set MsrAccess state "
+-                             " registers, hr=%08lx", hr);
++            if (vcpu->exit_ctx.VpException.ExceptionType ==
++                    WHvX64ExceptionTypeDebugTrapOrFault &&
++                whpx_handle_hw_breakpoint(cpu)) {
++                ret = 1;
++                break;
++            }
++            if (vcpu->exit_ctx.VpException.ExceptionType ==
++                WHvX64ExceptionTypeDebugTrapOrFault) {
++                int r;
++
++                if (vcpu->pbp_step && !cpu->singlestep_enabled &&
++                    exclusive_step_mode == WHPX_STEP_NONE) {
++                    /* the transparent step over a physical breakpoint */
++                    whpx_pbp_step_done(cpu);
++                    ret = 0;
++                    break;
++                }
++                r = whpx_pbp_handle_hit(cpu, &vcpu->exit_ctx);
++                if (r >= 0) {
++                    ret = r;
++                    break;
++                }
+             }
+-            ret = 0;
+-            break;
+-        }
+-        case WHvRunVpExitReasonException:
+             whpx_get_registers(cpu, WHPX_LEVEL_FULL_STATE);
+ 
+             if ((vcpu->exit_ctx.VpException.ExceptionType ==
+@@ -2116,8 +3783,16 @@ error:
+ void whpx_cpu_instance_init(CPUState *cs)
+ {
+     X86CPU *cpu = X86_CPU(cs);
++    X86CPUClass *xcc = X86_CPU_GET_CLASS(cpu);
+ 
+-    host_cpu_instance_init(cpu);
++    /*
++     * Only -cpu host/max take the host identity.  A named model (prospero:
++     * -cpu EPYC, AMD family 17h) keeps its vendor; the guest sees it through
++     * the CPUID exits in whpx_prospero_cpuid().
++     */
++    if (xcc->max_features) {
++        host_cpu_instance_init(cpu);
++    }
+ }
+ 
+ /*
+@@ -2351,9 +4026,94 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+         goto error;
+     }
+ 
++    /*
++     * Guest TSC (ps5lab: the kernel assumes a fixed 1.6 GHz TSC).  Preferred:
++     * the partition runs its TSC at x-tsc-khz (host TSC scaling).  Fallback
++     * (x-rdtsc-exit): RDTSC/RDTSCP/TSC MSR exit and are answered from the
++     * virtual clock, exactly like TCG; slower but also pauses with the VM.
++     */
++    whpx->rdtsc_exit = whpx->rdtsc_exit_opt == ON_OFF_AUTO_ON;
++    if (whpx->tsc_khz && !whpx->rdtsc_exit) {
++        memset(&prop, 0, sizeof(WHV_PARTITION_PROPERTY));
++        prop.ProcessorClockFrequency = (UINT64)whpx->tsc_khz * 1000;
++        hr = whp_dispatch.WHvSetPartitionProperty(
++                whpx->partition,
++                WHvPartitionPropertyCodeProcessorClockFrequency,
++                &prop,
++                sizeof(WHV_PARTITION_PROPERTY));
++        if (FAILED(hr)) {
++            if (whpx->rdtsc_exit_opt == ON_OFF_AUTO_OFF) {
++                error_report("WHPX: Failed to set the TSC rate to %u kHz "
++                             "(host TSC scaling?), hr=%08lx", whpx->tsc_khz, hr);
++                ret = -EINVAL;
++                goto error;
++            }
++            warn_report("WHPX: TSC rate %u kHz not settable (hr=%08lx): "
++                        "RDTSC exits to QEMU", whpx->tsc_khz, hr);
++            whpx->rdtsc_exit = true;
++        } else {
++            info_report("WHPX: partition TSC rate %u kHz", whpx->tsc_khz);
++        }
++    }
++    memset(&prop, 0, sizeof(WHV_PARTITION_PROPERTY));
++    prop.X64MsrExitBitmap.UnhandledMsrs = 1;
++    prop.X64MsrExitBitmap.ApicBaseMsrWrite = !whpx_irqchip_in_kernel();
++    prop.X64MsrExitBitmap.TscMsrRead = whpx->rdtsc_exit;
++    prop.X64MsrExitBitmap.TscMsrWrite = whpx->rdtsc_exit;
++    hr = whp_dispatch.WHvSetPartitionProperty(
++            whpx->partition,
++            WHvPartitionPropertyCodeX64MsrExitBitmap,
++            &prop,
++            sizeof(WHV_PARTITION_PROPERTY));
++    if (FAILED(hr)) {
++        error_report("WHPX: Failed to set the MSR exit bitmap, hr=%08lx", hr);
++        ret = -EINVAL;
++        goto error;
++    }
++
++    /*
++     * ps5lab model MSRs and unusual indices the 13.20 kernel touches:
++     * always exit to QEMU so the TCG semantics apply even if Hyper-V would
++     * answer them.  Only indices Hyper-V does not implement itself are
++     * accepted: on Windows 26300 / Comet Lake, listing any of 0xe7-0xe8,
++     * 0x1d9-0x1de, 0x3a, 0x179-0x17b, 0x198-0x19a, 0x1a0, 0x400-0x41f,
++     * 0x480-0x490, 0x6e0 or 0x1203 makes WHvSetupPartition fail with
++     * c0350006 (bisected 2026-12-19).  Those reach the model through the
++     * #GP exit instead when Hyper-V refuses them (whpx_handle_gp).
++     */
++    {
++        static const uint32_t ranges[][2] = {
++            { 0xc000010f, 0xc0000117 }, { 0xc0010055, 0xc0010055 },
++            { 0xc0010064, 0xc001006b }, { 0xc0010114, 0xc0010114 },
++            { 0xc0010117, 0xc0010117 }, { 0xc0011030, 0xc001103a },
++            { 0xc00110ad, 0xc00110ad },
++            { 0x1, 0x1 }, { 0x52c, 0x52c }, { 0x539, 0x539 },
++            { 0x1107, 0x1107 }, { 0x110b, 0x110b },
++        };
++        WHV_MSR_ACTION_ENTRY act[160];
++        unsigned n = 0, i;
++        uint32_t m;
++
++        for (i = 0; i < ARRAY_SIZE(ranges); i++) {
++            for (m = ranges[i][0]; m <= ranges[i][1] && n < ARRAY_SIZE(act); m++) {
++                act[n++] = (WHV_MSR_ACTION_ENTRY) {
++                    .Index = m, .ReadAction = WHvMsrActionExit,
++                    .WriteAction = WHvMsrActionExit,
++                };
++            }
++        }
++        hr = whp_dispatch.WHvSetPartitionProperty(
++                whpx->partition, WHvPartitionPropertyCodeMsrActionList,
++                act, n * sizeof(act[0]));
++        if (FAILED(hr)) {
++            warn_report("WHPX: MSR action list not accepted (hr=%08lx): "
++                        "ps5lab MSRs the host implements stay with Hyper-V", hr);
++        }
++    }
++
+     /* Register for MSR and CPUID exits */
+     memset(&prop, 0, sizeof(WHV_PARTITION_PROPERTY));
+-    prop.ExtendedVmExits.X64MsrExit = 1;
++    whpx_fill_extended_exits(&prop);
+ 
+     hr = whp_dispatch.WHvSetPartitionProperty(
+             whpx->partition,
+@@ -2366,6 +4126,21 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+         goto error;
+     }
+ 
++    /* CPUID leaves answered from QEMU's CPU model (whpx_handle_cpuid). */
++    hr = whp_dispatch.WHvSetPartitionProperty(
++            whpx->partition,
++            WHvPartitionPropertyCodeCpuidExitList,
++            whpx_cpuid_exit_leaves,
++            sizeof(whpx_cpuid_exit_leaves));
++    if (FAILED(hr)) {
++        error_report("WHPX: Failed to set CPUID exit list, hr=%08lx", hr);
++        ret = -EINVAL;
++        goto error;
++    }
++
++    x86_accel_stats = whpx_prospero_stats;
++    qemu_add_vm_change_state_handler(whpx_partition_time_state, NULL);
++
+     /*
+      * We do not want to intercept any exceptions from the guest,
+      * until we actually start debugging with gdb.

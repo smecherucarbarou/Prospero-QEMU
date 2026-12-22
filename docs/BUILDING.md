@@ -11,7 +11,6 @@ build or to run the synthetic tests.
 | QEMU v11.0.0 source with commit `98b060d` | Emulator |
 | Python 3.10 or newer | Everything |
 | GCC, Ninja, `patch`, pkg-config, GLib and pixman development files | Emulator |
-| Vulkan headers (distribution package or Vulkan SDK) | GPU Vulkan backend |
 | `clang`, `ld.lld`, `llvm-objcopy`, `llvm-ar` | Guest programs and guest-based tests |
 | `pip install capstone` | Some tests under `tests/` |
 
@@ -25,11 +24,11 @@ Install the toolchain from an MSYS2 UCRT64 shell:
 ```bash
 pacman -S --needed git patch mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-ninja \
   mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-glib2 mingw-w64-ucrt-x86_64-pixman \
-  mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-nasm
+  mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-SDL2
 ```
 
-For the Vulkan backend, install the Vulkan SDK so that `VULKAN_SDK` is set, or
-install `mingw-w64-ucrt-x86_64-vulkan-headers`. The Windows build disables SDL.
+The Vulkan backend is compiled against its own declarations; set
+`PROSPERO_VULKAN_SDK` to use an SDK instead. SDL is enabled when it is installed.
 
 ## Fetch QEMU
 
@@ -59,6 +58,12 @@ With the emulator built, add the device tests:
 
 ```bash
 PROSPERO_QEMU="$PWD/build/prospero-qemu/out/qemu-system-x86_64" python scripts/run-tests.py --suite prospero
+```
+
+The C unit tests run separately:
+
+```bash
+python scripts/run-unit-tests.py --build build/prospero-qemu/out
 ```
 
 On Windows, keep the UCRT64 `bin` directory on `PATH` so the executable finds

@@ -60,7 +60,7 @@ class NativeIhGpuVm(unittest.TestCase):
         self.reg(0x4480, 0x403203a1)  # Exact original 7.00 ring0 configuration.
         self.reg(display.OTG_V_TOTAL_0, 999)
         self.reg(0x14098, 200)
-        self.reg(0x1409c, 0x1100100)
+        self.reg(0x1409c, 0x100100)  # level type: one sticky vector
 
     def fire(self):
         self.reg(display.OTG_CONTROL_0, 1)

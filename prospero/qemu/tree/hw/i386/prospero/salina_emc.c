@@ -29,6 +29,14 @@
  *   The interrupt is MSI vector 12 of the glue function (the kernel masks
  *   vectors per child: vector = child index, 805550c8).
  *
+ * Front buttons (13.20 kernel "icc_button" 8ab3ccd0..8ab3cf20, dispatch
+ * 8ad2fbd0, receive 8ab89670): service 8.  The host sends message 1 with
+ * +0xc = button (0 power, 1 eject, 2 reset) and +0xd = enable; the EMC then
+ * notifies with msg_type 0x8000 | state, state 0x11 power pressed, 0x10
+ * power released, and u16 +0xc = how long, in 100 ms units.  The QEMU
+ * powerdown request (HMP system_powerdown) holds the power button for
+ * PROSPERO_POWER_HOLD_MS (default 7000) guest milliseconds.
+ *
  * EXPERIMENTAL HLE: there is no EMC firmware.  Every query is answered
  * with a reply carrying the same header and a zeroed payload of the
  * query's length, i.e. "success, no data", unless a handler below knows
@@ -38,6 +46,9 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/bswap.h"
+#include "qemu/cutils.h"
+#include "qemu/timer.h"
+#include "system/runstate.h"
 #include "hw/pci/pci_device.h"
 #include "hw/i386/prospero.h"
 
@@ -46,6 +57,7 @@
 #define EMC_STS     (EMC_D + 0x14)
 #define EMC_IEN     (EMC_D + 0x24)
 #define EMC_SHADOW  (EMC_D + 0xf0)  /* model-private: status before W1C */
+#define EMC_BUTTONS (EMC_D + 0xf4)  /* model-private: enabled buttons */
 #define W_SOW       0x7f0
 #define W_SOR       0x7f4
 #define W_IN        0x800
@@ -54,11 +66,21 @@
 #define MSG_MAX     0x7f0
 #define EMC_VECTOR  12
 #define EMC_LOG_MAX 128
+#define EMC_SVC_BUTTON  8
+#define BTN_POWER_DOWN  0x11
+#define BTN_POWER_UP    0x10
+#define POWER_HOLD_MS   7000
 
 typedef struct SalinaEmc {
     PCIDevice *glue;
     uint8_t *bar2, *bar4;
     unsigned logged;
+    Notifier powerdown;
+    QEMUTimer *button_timer;
+    unsigned hold_ms;
+    /* Button notifications waiting for the message window. */
+    struct { uint8_t state; uint16_t time; } note[4];
+    unsigned nnotes;
 } SalinaEmc;
 
 static SalinaEmc the_emc;
@@ -125,6 +147,12 @@ static void emc_answer(SalinaEmc *e)
                       major, minor, seq, len, q[0x20], q[0x21], q[0x22],
                       q[0x23], q[0x24], q[0x25], q[0x26], q[0x27]);
     }
+    if (major == EMC_SVC_BUTTON && minor == 1 && q[0xc] < 3) {
+        uint32_t on = ldl_le_p(e->bar2 + EMC_BUTTONS);
+
+        stl_le_p(e->bar2 + EMC_BUTTONS,
+                 deposit32(on, q[0xc], 1, q[0xd] != 0));
+    }
     rlen = len;
     memset(r, 0, MSG_MAX);
     r[0] = 0x42;
@@ -137,6 +165,72 @@ static void emc_answer(SalinaEmc *e)
     stw_le_p(r + 0xa, emc_cksum(r, rlen));
     stw_le_p(e->bar4 + W_EMW, 1);
     ST_SET(e, ST(e) | 1);
+}
+
+/* The window holds one message: wait until the host has taken the last one. */
+static bool emc_window_busy(SalinaEmc *e)
+{
+    return lduw_le_p(e->bar4 + W_EMW) != 0;
+}
+
+static void emc_send_note(SalinaEmc *e)
+{
+    uint8_t *r = e->bar4 + W_IN;
+
+    if (!e->nnotes || emc_window_busy(e)) {
+        return;
+    }
+    memset(r, 0, MSG_MAX);
+    r[0] = 0x42;
+    r[1] = EMC_SVC_BUTTON;
+    stw_le_p(r + 2, 0x8000 | e->note[0].state);
+    stw_le_p(r + 4, 3);
+    stw_le_p(r + 8, 0x20);
+    stw_le_p(r + 0xc, e->note[0].time);
+    stw_le_p(r + 0xa, emc_cksum(r, 0x20));
+    stw_le_p(e->bar4 + W_EMW, 1);
+    ST_SET(e, ST(e) | 1);
+    e->nnotes--;
+    memmove(&e->note[0], &e->note[1], e->nnotes * sizeof(e->note[0]));
+}
+
+static bool emc_button(SalinaEmc *e, uint8_t state, unsigned ms)
+{
+    if (!(ldl_le_p(e->bar2 + EMC_BUTTONS) & 1)) {
+        qemu_log_mask(LOG_UNIMP, "prospero-emc: power button ignored, "
+                      "notifications are off\n");
+        return false;
+    }
+    if (e->nnotes == ARRAY_SIZE(e->note)) {
+        return false;
+    }
+    qemu_log_mask(LOG_UNIMP, "prospero-emc: power button %s (%u ms)\n",
+                  state & 1 ? "pressed" : "released", ms);
+    e->note[e->nnotes].state = state;
+    e->note[e->nnotes++].time = MIN(ms / 100, UINT16_MAX);
+    emc_send_note(e);
+    emc_update_irq(e);
+    return true;
+}
+
+static void emc_button_release(void *opaque)
+{
+    SalinaEmc *e = opaque;
+
+    emc_button(e, BTN_POWER_UP, e->hold_ms);
+}
+
+static void emc_powerdown_req(Notifier *n, void *opaque)
+{
+    SalinaEmc *e = container_of(n, SalinaEmc, powerdown);
+
+    if (timer_pending(e->button_timer)) {       /* still held */
+        return;
+    }
+    if (emc_button(e, BTN_POWER_DOWN, 0)) {
+        timer_mod(e->button_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + e->hold_ms);
+    }
 }
 
 static void emc_hook(void *opaque, int bar, uint64_t offset, uint64_t value,
@@ -167,15 +261,20 @@ static void emc_hook(void *opaque, int bar, uint64_t offset, uint64_t value,
         stw_le_p(e->bar4 + W_EMR, 0);
         ST_SET(e, ST(e) | 0x40);
     }
-    if ((value & 1) && lduw_le_p(e->bar4 + W_SOW)) {
+    if (value & 2) {                    /* host consumed our message */
+        stw_le_p(e->bar4 + W_EMR, 0);
+    }
+    /*
+     * A host message that crossed a notification stays in its window until
+     * the host has taken the notification; its answer needs our window.
+     */
+    if ((value & 3) && lduw_le_p(e->bar4 + W_SOW) && !emc_window_busy(e)) {
         stw_le_p(e->bar4 + W_SOW, 0);   /* consumed */
         stw_le_p(e->bar4 + W_SOR, 1);
         ST_SET(e, ST(e) | 2);
         emc_answer(e);
     }
-    if (value & 2) {                    /* host consumed our message */
-        stw_le_p(e->bar4 + W_EMR, 0);
-    }
+    emc_send_note(e);
     emc_update_irq(e);
 }
 
@@ -189,10 +288,23 @@ static void emc_reset(void *opaque)
     stw_le_p(e->bar4 + W_EMR, 0);
     ST_SET(e, 0);
     stl_le_p(e->bar2 + EMC_STS, 0);
+    stl_le_p(e->bar2 + EMC_BUTTONS, 0);
+    e->nnotes = 0;
+    timer_del(e->button_timer);
 }
 
 void prospero_salina_emc_attach(PCIDevice *glue)
 {
+    const char *hold = getenv("PROSPERO_POWER_HOLD_MS");
+
+    the_emc.hold_ms = POWER_HOLD_MS;
+    if (hold && qemu_strtoui(hold, NULL, 0, &the_emc.hold_ms) < 0) {
+        the_emc.hold_ms = POWER_HOLD_MS;
+    }
+    the_emc.button_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                        emc_button_release, &the_emc);
+    the_emc.powerdown.notify = emc_powerdown_req;
+    qemu_register_powerdown_notifier(&the_emc.powerdown);
     the_emc.glue = glue;
     the_emc.bar2 = prospero_regfn_store(glue, 2);
     the_emc.bar4 = prospero_regfn_store(glue, 4);

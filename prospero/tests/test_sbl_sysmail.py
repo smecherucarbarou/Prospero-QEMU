@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Focused qtest regression suite for the Prospero SBL SysMail transport.
 
-The AuthMgr HLE file (prospero/qemu/tree/hw/i386/prospero/sbl_hle.c) also owns
+The SBL front end (prospero/qemu/tree/hw/i386/prospero/sbl_hle.c) also owns
 the narrow channel-A SysMail configuration subset the kernel issues before and
 around AuthMgr traffic.  The AuthMgr per-context suite exercises channel-A
 command 6 (secure-module requests); this module exercises the sibling surface
@@ -43,6 +43,8 @@ PSP_CMDRESP = SBL_MBOX + 0x570
 PSP_CMDRESP_LO = PSP_CMDRESP + 4
 PSP_CMDRESP_HI = PSP_CMDRESP + 8
 PSP_READY = 0x80000000
+GPU_BAR5 = 0xf0000000
+FB_OFFSET = GPU_BAR5 + 0xe554
 
 
 class TestSblSysMail(SblMachineTestCase):
@@ -215,6 +217,15 @@ class TestSblSysMail(SblMachineTestCase):
         self.qt.memwrite(MSG_PA, scan)
         self.assertEqual(self._c2p_0x79(MSG_PA), PSP_READY)
         self.assertEqual(struct.unpack('<i', self.qt.memread(MSG_PA + 0x10, 4))[0], 0)
+
+    def test_c2p_0x79_status_never_reaches_device_registers(self):
+        # A message address in MMIO is refused as a request; the -5 status
+        # must not be stored there either: DCN_VM_FB_OFFSET would show it.
+        self._cfgw(0x20, 0, 0, 0x24, GPU_BAR5)
+        self._cfgw(0x20, 0, 0, 0x04, 0x0006)
+        self.qt.writel(FB_OFFSET, 0x123456)
+        self.assertEqual(self._c2p_0x79(FB_OFFSET - 0x10), PSP_READY)
+        self.assertEqual(self.qt.readl(FB_OFFSET), 0x123456)
 
     # ---- Channel B: secure functions explicitly refused ----------------
     def test_channel_b_secure_functions_refused(self):

@@ -1,0 +1,147 @@
+From: Prospero
+Subject: [PATCH] whpx: log guest stdout and reboot requests (PROSPERO_GUEST_TAP)
+
+Debug-register breakpoints on two 13.20 kernel syscall entries, handled inside
+the accelerator while gdb uses none. Off unless PROSPERO_GUEST_TAP is set.
+
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -1780,6 +1780,8 @@
+     prop->ExtendedVmExits.X64RdtscExit = whpx_global.rdtsc_exit;
+ }
+ 
++static FILE *guest_tap_file(void);
++
+ HRESULT whpx_set_exception_exit_bitmap(UINT64 exceptions)
+ {
+     struct whpx_state *whpx = &whpx_global;
+@@ -1790,6 +1792,9 @@
+      * #GP always exits: MSRs Hyper-V refuses go to the model (whpx_handle_gp). */
+     exceptions |= 1ULL << WHvX64ExceptionTypeInvalidOpcodeFault;
+     exceptions |= 1ULL << WHvX64ExceptionTypeGeneralProtectionFault;
++    if (guest_tap_file()) {
++        exceptions |= 1ULL << WHvX64ExceptionTypeDebugTrapOrFault;
++    }
+     if (exceptions == whpx->exception_exit_bitmap) {
+         return S_OK;
+     }
+@@ -2965,6 +2970,86 @@
+     whpx_pbp_remove_all();
+ }
+ 
++/*
++ * PROSPERO_GUEST_TAP=FILE: log what 13.20 processes write to stdout/stderr
++ * and who asks for a reboot. Uses the debug registers while gdb does not, and
++ * resumes at once: microseconds per hit instead of a stop of the whole VM.
++ */
++#define GUEST_TAP_WRITE  0xffffffff8a3b1388ULL  /* sysent[4].sy_call */
++#define GUEST_TAP_REBOOT 0xffffffff8a3b1440ULL  /* sysent[55].sy_call */
++
++static FILE *guest_tap_file(void)
++{
++    static FILE *f;
++    static gsize once;
++
++    if (g_once_init_enter(&once)) {
++        const char *path = getenv("PROSPERO_GUEST_TAP");
++
++        if (path && *path) {
++            f = fopen(path, "wb");
++        }
++        g_once_init_leave(&once, 1);
++    }
++    return f;
++}
++
++static uint64_t guest_tap_u64(CPUState *cpu, uint64_t va)
++{
++    uint64_t v = 0;
++
++    cpu_memory_rw_debug(cpu, va, &v, sizeof(v), false);
++    return v;
++}
++
++/* Called with the vCPU registers loaded, at sy_call(td, uap). */
++static void guest_tap_hit(CPUState *cpu)
++{
++    CPUX86State *env = cpu_env(cpu);
++    uint64_t td = env->regs[R_EDI], uap = env->regs[R_ESI];
++    uint64_t arg0 = guest_tap_u64(cpu, uap);
++    char head[160], name[33] = "", text[1025];
++    uint32_t pid = 0, tid = 0;
++    int len;
++
++    if (env->eip == GUEST_TAP_WRITE &&
++        ((uint32_t)arg0 < 1 || (uint32_t)arg0 > 2)) {
++        return;
++    }
++    cpu_memory_rw_debug(cpu, guest_tap_u64(cpu, td + 8) + 0xbc, &pid, 4,
++                        false);
++    cpu_memory_rw_debug(cpu, td + 0x9c, &tid, 4, false);
++    cpu_memory_rw_debug(cpu, td + 0x294, name, 32, false);
++    len = snprintf(head, sizeof(head), "%.1f pid=%u tid=%u %s: ",
++                   qemu_clock_get_ms(QEMU_CLOCK_REALTIME) / 1000.0, pid, tid,
++                   name);
++    if (env->eip == GUEST_TAP_WRITE) {
++        uint64_t n = MIN(guest_tap_u64(cpu, uap + 16), sizeof(text) - 1);
++
++        if (cpu_memory_rw_debug(cpu, guest_tap_u64(cpu, uap + 8), text, n,
++                                false)) {
++            return;
++        }
++        text[n] = 0;
++        fprintf(guest_tap_file(), "%.*s%s%s", len, head, text,
++                n && text[n - 1] == '\n' ? "" : "\n");
++    } else {
++        uint64_t tf = guest_tap_u64(cpu, td + 0x460);
++        uint64_t fp = guest_tap_u64(cpu, tf + 0x40);
++        g_autoptr(GString) st = g_string_new(NULL);
++        int i;
++
++        g_string_append_printf(st, " %" PRIx64, guest_tap_u64(cpu, tf + 0xe8));
++        for (i = 0; i < 24 && fp > 0x10000 && fp < 0x800000000000ULL; i++) {
++            g_string_append_printf(st, " %" PRIx64, guest_tap_u64(cpu, fp + 8));
++            fp = guest_tap_u64(cpu, fp);
++        }
++        fprintf(guest_tap_file(), "%.*sREBOOT opt=0x%x stack%s\n", len, head,
++                (uint32_t)arg0, st->str);
++    }
++    fflush(guest_tap_file());
++}
++
+ /* Load the slot table into this vCPU's debug registers if it changed. */
+ static void whpx_apply_hw_breakpoints(CPUState *cpu)
+ {
+@@ -2992,6 +3077,10 @@
+     }
+     if (whpx_hw_bp_count) {
+         dr7 |= 1 << 9;              /* GE: exact data breakpoints */
++    } else if (guest_tap_file()) {
++        values[0].Reg64 = GUEST_TAP_WRITE;
++        values[1].Reg64 = GUEST_TAP_REBOOT;
++        dr7 |= 2 | (2 << 2);
+     }
+     values[4].Reg64 = 0xffff0ff0;
+     values[5].Reg64 = dr7;
+@@ -4126,6 +4215,21 @@
+                 break;
+             }
+             if (vcpu->exit_ctx.VpException.ExceptionType ==
++                    WHvX64ExceptionTypeDebugTrapOrFault &&
++                !whpx_hw_bp_count && guest_tap_file() &&
++                (vcpu->exit_ctx.VpContext.Rip == GUEST_TAP_WRITE ||
++                 vcpu->exit_ctx.VpContext.Rip == GUEST_TAP_REBOOT)) {
++                WHV_REGISTER_VALUE clear = { .Reg64 = 0xffff0ff0 };
++
++                whpx_set_reg(cpu, WHvX64RegisterDr6, clear);
++                whpx_get_registers(cpu, WHPX_LEVEL_FULL_STATE);
++                guest_tap_hit(cpu);
++                cpu_env(cpu)->eflags |= RF_MASK;
++                cpu->vcpu_dirty = true;
++                ret = 0;
++                break;
++            }
++            if (vcpu->exit_ctx.VpException.ExceptionType ==
+                 WHvX64ExceptionTypeDebugTrapOrFault) {
+                 int r;
+ 

@@ -59,6 +59,16 @@ static const Property prospero_hostb_props[] = {
     DEFINE_PROP_UINT16("device-id", ProsperoHostb, device_id, 0x1632),
 };
 
+static const VMStateDescription vmstate_prospero_hostb = {
+    .name = TYPE_PROSPERO_HOSTB,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, ProsperoHostb),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void prospero_hostb_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
@@ -69,6 +79,7 @@ static void prospero_hostb_class_init(ObjectClass *oc, const void *data)
     k->device_id = 0x1632;
     k->class_id = PCI_CLASS_BRIDGE_HOST;
     dc->desc = "Prospero host-bridge function (ID unknown)";
+    dc->vmsd = &vmstate_prospero_hostb;
     dc->user_creatable = false;
     device_class_set_props(dc, prospero_hostb_props);
     set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
@@ -152,6 +163,16 @@ static const Property prospero_pcifn_props[] = {
     DEFINE_PROP_UINT8("ari-next", ProsperoPciFn, ari_next, 0),
 };
 
+static const VMStateDescription vmstate_prospero_pcifn = {
+    .name = TYPE_PROSPERO_PCIFN,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, ProsperoPciFn),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void prospero_pcifn_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
@@ -159,6 +180,7 @@ static void prospero_pcifn_class_init(ObjectClass *oc, const void *data)
 
     k->realize = prospero_pcifn_realize;
     dc->desc = "Prospero PCI function (identity only)";
+    dc->vmsd = &vmstate_prospero_pcifn;
     dc->user_creatable = false;
     device_class_set_props(dc, prospero_pcifn_props);
 }
@@ -195,6 +217,7 @@ static void prospero_pciefn_class_init(ObjectClass *oc, const void *data)
 
     k->realize = prospero_pciefn_realize;
     dc->desc = "Prospero PCIe function (identity, PCIe and ARI only)";
+    dc->vmsd = &vmstate_prospero_pcifn;
     dc->user_creatable = false;
     device_class_set_props(dc, prospero_pcifn_props);
 }

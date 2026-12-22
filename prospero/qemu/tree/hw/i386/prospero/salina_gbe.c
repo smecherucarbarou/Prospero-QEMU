@@ -3,11 +3,12 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * Evidence (07.00 kernel, GBE driver "mts" / SceGbeMtsCtrl):
+ * Evidence (07.00 kernel, GBE driver "mts" / SceGbeMtsCtrl; see
+ * docs/PROSPERO_GBE_MDIO_FRONTIER.md):
  *   smi_cl45_read (ffffffff804feef0) and the sibling data accessor
  *   (ffffffff804fedf0) drive one 32-bit MDIO command/status register at
  *   guest-physical 0xc2800000 (pinned: gva2gpa of the mapped handle in rdx at
- *   the poll read ffffffff804fef92). Per transaction:
+ *   the poll read ffffffff804fef92, runs/gbe-probe-02). Per transaction:
  *     1. write 0x8000                                 ; arm / clear status
  *     2. write (addr & 0xffff0000) | (phy<<8) | op    ; op 0x20 = cl45 set-address,
  *                                                       0x4000 = data read; phy in [12:8]

@@ -57,13 +57,13 @@
 #include "qemu/bswap.h"
 #include "hw/i386/prospero.h"
 #include "crypto/hash.h"
+#include "migration/vmstate.h"
 
 #define SBL_DONE    1u
 #define SBL_ERROR   2u
 #define SBL_LOG_MAX 256
 
 static unsigned sbl_logged;
-static unsigned sbl_spawned;
 
 /* Routing tokens are not process credentials. */
 typedef struct SblService {
@@ -73,13 +73,31 @@ typedef struct SblService {
     bool exited;
 } SblService;
 
-static SblService sbl_services[256];
+#define SBL_SCANOUT_REGIONS 5
+
+typedef struct SblScanout {
+    bool open;
+    uint64_t base, size;
+} SblScanout;
+
+struct ProsperoSblMigration {
+    SblService services[256];
+    SblScanout scanout[SBL_SCANOUT_REGIONS];
+    uint32_t spawned;
+};
+
+static ProsperoSblMigration sbl_state;
+
+ProsperoSblMigration *prospero_sbl_migration(void)
+{
+    return &sbl_state;
+}
 
 static SblService *sbl_service_find(uint64_t handle)
 {
-    for (unsigned i = 0; i < G_N_ELEMENTS(sbl_services); i++) {
-        if (handle && sbl_services[i].handle == handle) {
-            return &sbl_services[i];
+    for (unsigned i = 0; i < G_N_ELEMENTS(sbl_state.services); i++) {
+        if (handle && sbl_state.services[i].handle == handle) {
+            return &sbl_state.services[i];
         }
     }
     return NULL;
@@ -87,27 +105,22 @@ static SblService *sbl_service_find(uint64_t handle)
 
 static bool sbl_ram_range(uint64_t pa, uint64_t length, bool write);
 
-#define SBL_SCANOUT_REGIONS 5
-static struct {
-    bool open;
-    uint64_t base, size;
-} sbl_scanout[SBL_SCANOUT_REGIONS];
-
 bool prospero_sbl_scanout_region(unsigned index, uint64_t *base,
                                  uint64_t *size)
 {
-    if (index >= SBL_SCANOUT_REGIONS || !sbl_scanout[index].open) {
+    if (index >= SBL_SCANOUT_REGIONS || !sbl_state.scanout[index].open) {
         return false;
     }
-    *base = sbl_scanout[index].base;
-    *size = sbl_scanout[index].size;
+    *base = sbl_state.scanout[index].base;
+    *size = sbl_state.scanout[index].size;
     return true;
 }
 
 /*
  * Channel A SysMail requests this file answers; false otherwise.
  * Service 2 commands (payload u16 command at +0x18):
- *   0x0a dcnOpenScanOutRegion (qlen 0x20), recorded;
+ *   0x01 / 0x02 map/unmap a protected memory window, accepted;
+ *   0x0a / 0x0b open/close a display scanout region, recorded;
  *   0x11 / 0x12 sceSblMp1Enable/DisableErrorDetection (sendMp1Cmd
  *        80a89670/80a89720, qlen 8): the PSP asks MP1 to (stop) report
  *        hardware errors; no MP1 error reporting is modelled, accepted.
@@ -169,20 +182,20 @@ static bool sbl_sysmail(uint64_t pa)
          */
         char name[9] = { 0 };
         unsigned slot;
-        for (slot = 0; slot < G_N_ELEMENTS(sbl_services); slot++) {
-            if (!sbl_services[slot].handle) {
+        for (slot = 0; slot < G_N_ELEMENTS(sbl_state.services); slot++) {
+            if (!sbl_state.services[slot].handle) {
                 break;
             }
         }
-        if (slot == G_N_ELEMENTS(sbl_services)) {
+        if (slot == G_N_ELEMENTS(sbl_state.services)) {
             return false;
         }
-        uint64_t handle = 0x1000ULL + sbl_spawned++;
+        uint64_t handle = 0x1000ULL + sbl_state.spawned++;
         uint16_t reply_len = 8;
 
-        sbl_services[slot].handle = handle;
-        sbl_services[slot].sha = !memcmp(m + 0x30, "80021001", 8);
-        sbl_services[slot].srtc = !memcmp(m + 0x30, "8002100D", 8);
+        sbl_state.services[slot].handle = handle;
+        sbl_state.services[slot].sha = !memcmp(m + 0x30, "80021001", 8);
+        sbl_state.services[slot].srtc = !memcmp(m + 0x30, "8002100D", 8);
         memcpy(name, m + 0x30, 8);
         for (int i = 0; i < 8; i++) {
             if (!g_ascii_isprint(name[i])) {
@@ -208,6 +221,40 @@ static bool sbl_sysmail(uint64_t pa)
         return false;
     }
     switch (op) {
+    case 0x01:
+        /*
+         * SecReg(map TMR), 13.20 tmrMap (0xca8faa): service 2, op 1, qlen 0x20
+         * { u16 op=1, pad[6], u32 id, u32 0, u64 base, u64 size }, rlen 0.
+         * Configures a PSP TMR protection window (no crypto/auth/keys), like
+         * case 0x0a (DCN scanout region).
+         */
+        if (qlen != 0x20) {
+            break;
+        }
+        idx = ldl_le_p(m + 0x20);
+        base = ldq_le_p(m + 0x28);
+        size = ldq_le_p(m + 0x30);
+        if (idx >= PROSPERO_TMR_SLOTS || !size || ((base | size) & 0xfff)) {
+            break;
+        }
+        qemu_log_mask(LOG_UNIMP, "prospero-sbl: HLE SecReg map TMR %u: 0x%"
+                      PRIx64 " + 0x%" PRIx64 "\n", idx, base, size);
+        return true;
+    case 0x02:
+        /*
+         * SecReg(unmap TMR), 13.20 tmrUnmap (0xca9110): service 2, op 2,
+         * qlen 0x0c { u16 op=2, pad[6], u32 id }, rlen 0.
+         */
+        if (qlen != 0x0c) {
+            break;
+        }
+        idx = ldl_le_p(m + 0x20);
+        if (idx >= PROSPERO_TMR_SLOTS) {
+            break;
+        }
+        qemu_log_mask(LOG_UNIMP, "prospero-sbl: HLE SecReg unmap TMR %u\n",
+                      idx);
+        return true;
     case 0x0a:
         if (qlen != 0x20) {
             break;
@@ -218,11 +265,25 @@ static bool sbl_sysmail(uint64_t pa)
         if (idx >= SBL_SCANOUT_REGIONS || !size || ((base | size) & 0xfff)) {
             break;
         }
-        sbl_scanout[idx].open = true;
-        sbl_scanout[idx].base = base;
-        sbl_scanout[idx].size = size;
+        sbl_state.scanout[idx].open = true;
+        sbl_state.scanout[idx].base = base;
+        sbl_state.scanout[idx].size = size;
         qemu_log_mask(LOG_UNIMP, "prospero-sbl: HLE DCN scanout region %u: 0x%"
                       PRIx64 " + 0x%" PRIx64 "\n", idx, base, size);
+        return true;
+    case 0x0b:
+        /* sceSblDcnCloseScanOutRegion (kernel file 0xca9ca0): qlen 0x0c,
+         * u16 op, u32 region index (0..5) at +8, no reply payload. */
+        if (qlen != 0x0c) {
+            break;
+        }
+        idx = ldl_le_p(m + 0x20);
+        if (idx >= SBL_SCANOUT_REGIONS) {
+            break;
+        }
+        sbl_state.scanout[idx] = (SblScanout) { 0 };
+        qemu_log_mask(LOG_UNIMP, "prospero-sbl: HLE DCN scanout region %u "
+                      "closed\n", idx);
         return true;
     case 0x16:
         /*
@@ -316,17 +377,91 @@ bool prospero_sbl_sysmail_sync(uint64_t pa)
     sbl_log_message(0, 0x79, pa);
     ok = sbl_sysmail(pa);
     status = ok ? 0 : -5;
-    address_space_write(&address_space_memory, pa + 0x10,
-                        MEMTXATTRS_UNSPECIFIED, &status, 4);
+    /* A refused message may not even be in RAM: never write to a device. */
+    if (sbl_ram_range(pa, 0x14, true)) {
+        address_space_write(&address_space_memory, pa + 0x10,
+                            MEMTXATTRS_UNSPECIFIED, &status, 4);
+    }
     return ok;
 }
 
 void prospero_sbl_reset(void)
 {
-    memset(sbl_services, 0, sizeof(sbl_services));
-    memset(sbl_scanout, 0, sizeof(sbl_scanout));
+    memset(sbl_state.services, 0, sizeof(sbl_state.services));
+    memset(sbl_state.scanout, 0, sizeof(sbl_state.scanout));
     /* Keep the token counter monotonic so pre-reset tokens stay invalid. */
 }
+
+static int sbl_post_load(void *opaque, int version_id)
+{
+    ProsperoSblMigration *s = opaque;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(s->services); i++) {
+        SblService *service = &s->services[i];
+
+        if ((service->sha && service->srtc) ||
+            (!service->handle &&
+             (service->sha || service->srtc || service->exited)) ||
+            (service->handle && (service->handle < 0x1000 ||
+                                 service->handle - 0x1000 >= s->spawned))) {
+            return -EINVAL;
+        }
+        for (unsigned j = 0; service->handle && j < i; j++) {
+            if (s->services[j].handle == service->handle) {
+                return -EINVAL;
+            }
+        }
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(s->scanout); i++) {
+        SblScanout *scanout = &s->scanout[i];
+
+        if (scanout->open && (!scanout->size ||
+                              ((scanout->base | scanout->size) & 0xfff))) {
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_sbl_service = {
+    .name = "prospero-sbl/service",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(handle, SblService),
+        VMSTATE_BOOL(sha, SblService),
+        VMSTATE_BOOL(srtc, SblService),
+        VMSTATE_BOOL(exited, SblService),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_sbl_scanout = {
+    .name = "prospero-sbl/scanout",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(open, SblScanout),
+        VMSTATE_UINT64(base, SblScanout),
+        VMSTATE_UINT64(size, SblScanout),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+const VMStateDescription vmstate_prospero_sbl = {
+    .name = "prospero-sbl",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = sbl_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(spawned, ProsperoSblMigration),
+        VMSTATE_STRUCT_ARRAY(services, ProsperoSblMigration, 256, 1,
+                             vmstate_sbl_service, SblService),
+        VMSTATE_STRUCT_ARRAY(scanout, ProsperoSblMigration, SBL_SCANOUT_REGIONS,
+                             1, vmstate_sbl_scanout, SblScanout),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 /* Service mailboxes must never read or write device MMIO as data. */
 static bool sbl_ram_range(uint64_t pa, uint64_t length, bool write)
@@ -443,8 +578,8 @@ static uint32_t sha_hle_handle(uint64_t pa)
         return 0;
     }
     handle = ldq_le_p(msg + 0x10);
-    for (unsigned i = 0; i < G_N_ELEMENTS(sbl_services); i++) {
-        if (handle && sbl_services[i].handle == handle && sbl_services[i].sha) {
+    for (unsigned i = 0; i < G_N_ELEMENTS(sbl_state.services); i++) {
+        if (handle && sbl_state.services[i].handle == handle && sbl_state.services[i].sha) {
             service = true;
             break;
         }

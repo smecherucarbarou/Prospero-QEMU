@@ -1,0 +1,67 @@
+whpx: hbreak before paging and in the user half
+
+Run 141's gdb script (--boot-entropy) arms seven hbreaks while the vCPUs sit
+at the reset vector, before any paging.  The physical-breakpoint scheme
+(0028) needs page tables to translate through, so the fifth insertion
+failed and gdb aborted the script.  Such breakpoints now stay pending with
+no page-table root: gdb removes and re-inserts every breakpoint at each
+stop, and the re-insertion (paging on) translates them.  Debug registers
+still take the first four, which cover a hit before the first gdb stop.
+
+User-half addresses take a debug register whenever one is free: a debug
+register matches the linear address in every process, as hbreak does under
+TCG.  Translating through the current CR3 pinned run 141's "mini" hbreak
+(0x40008d, mini-syscore) to the loader's identity map at the kernel-entry
+stop, so it never fired.  Physical breakpoints remain for the kernel half
+(global mappings) and for user addresses beyond four.
+
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -2588,8 +2588,36 @@
+ 
+     cpu_synchronize_state(cs);
+     if (!(env->cr[0] & CR0_PG_MASK) || !(env->hflags & HF_LMA_MASK)) {
+-        /* no 4-level paging to translate through (firmware, early boot) */
+-        return dr_free ? -EAGAIN : -ENOBUFS;
++        /*
++         * No 4-level paging to translate through (firmware, early boot).
++         * A debug register matches the linear address once paging is on;
++         * beyond four, keep the breakpoint pending with no page-table root:
++         * gdb removes and re-inserts every breakpoint at each stop, and the
++         * re-insertion translates it.  Only a breakpoint hit before the
++         * first gdb stop needs one of the first four debug registers.
++         */
++        if (dr_free) {
++            return -EAGAIN;
++        }
++        if (whpx_pbp_count == WHPX_PBP_MAX) {
++            return -ENOBUFS;
++        }
++        g_mutex_lock(&whpx_pbp_lock);
++        whpx_pbp[whpx_pbp_count++] = (WhpxPhysBp) { .va = va, .root = 0 };
++        qatomic_inc(&whpx_pbp_pending);
++        g_mutex_unlock(&whpx_pbp_lock);
++        warn_report("WHPX: hbreak 0x%" VADDR_PRIx " inserted before paging and all "
++                    "debug registers are in use: armed at the next gdb stop", va);
++        return 0;
++    }
++    if (!(va >> 63) && dr_free) {
++        /*
++         * User half: a debug register matches the linear address in every
++         * process, as an hbreak does under TCG.  Translating through the
++         * current CR3 would pin the address to whichever process (or loader
++         * identity map) happens to be current when gdb inserts it.
++         */
++        return -EAGAIN;
+     }
+     if (!whpx_pbp_roots) {
+         whpx_pbp_roots = g_hash_table_new(g_direct_hash, g_direct_equal);
+@@ -2663,7 +2691,7 @@
+     g_mutex_lock(&whpx_pbp_lock);
+     for (i = 0; i < whpx_pbp_count; i++) {
+         WhpxPhysBp *b = &whpx_pbp[i];
+-        if (!b->armed && !b->stepping) {
++        if (!b->armed && !b->stepping && b->root) {
+             uint64_t gpa = whpx_pbp_walk(b->root, b->va);
+             if (gpa != (uint64_t)-1) {
+                 whpx_pbp_arm(b, gpa);

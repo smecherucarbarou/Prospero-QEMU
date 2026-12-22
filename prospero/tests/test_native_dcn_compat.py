@@ -15,6 +15,8 @@ FRAME = 1000000000 // 60
 IH = 0x1900000
 WB = 0x1910000
 FLIP_IRQ = 0xeb80
+OTG_MASTER_UPDATE_LOCK_0 = 0x1412c
+OTG_GLOBAL_CONTROL0_0 = 0x14140
 
 
 @unittest.skipUnless(display.QEMU, 'set PROSPERO_QEMU')
@@ -72,6 +74,19 @@ class NativeDcnCompatibility(unittest.TestCase):
             self.assertEqual(self.reg(otg), 0)
             self.assertEqual(self.reg(display.OTG_CONTROL_0 + pipe * 0x200), 0)
 
+    def test_opp_pipe_clock_on_follows_enable(self):
+        # 13.20 DCE attach enables OPP pipes 0/1 and polls CLOCK_ON (bit 1).
+        for pipe in range(4):
+            opp = 0x13530 + pipe * 0x168
+            self.reg(opp, 2)  # guest cannot manufacture the ON status
+            self.assertEqual(self.reg(opp), 0)
+            self.reg(opp, 0x11)  # CLOCK_EN with DIGITAL_BYPASS_EN retained
+            self.assertEqual(self.reg(opp), 0x13)
+            other = 0x13530 + (pipe + 1) % 4 * 0x168
+            self.assertEqual(self.reg(other) & 2, 0)
+            self.reg(opp, 0)
+            self.assertEqual(self.reg(opp), 0)
+
     def reg(self, off, value=None, hw=None):
         hw = hw or self.hw
         if value is None:
@@ -103,8 +118,9 @@ class NativeDcnCompatibility(unittest.TestCase):
         self.reg(display.OTG_V_TOTAL_0, 1124)
         self.reg(0x14090, 300)
         self.reg(0x14098, 200)
-        self.reg(0x14094, 0x1100100)
-        self.reg(0x1409c, 0x1100100)
+        # Level type (INT_TYPE, bit 24, clear): status is sticky until CLEAR.
+        self.reg(0x14094, 0x100100)
+        self.reg(0x1409c, 0x100100)
         self.reg(display.OTG_CONTROL_0, 1)
         first = (200 * FRAME + 1124) // 1125
         second = (300 * FRAME + 1124) // 1125
@@ -123,11 +139,55 @@ class NativeDcnCompatibility(unittest.TestCase):
         self.assertEqual(self.hw.qt.read_mem(WB, 4), struct.pack('<I', 64))
         # Clear and disable INT2; only the acknowledged INT1 can recur.
         self.reg(0x1409c, 1 << 20)
-        self.reg(0x14094, 0x1100100)
+        self.reg(0x14094, 0x100100)
         self.hw.qt.clock_step(FRAME)
         self.assertEqual(self.hw.qt.read_mem(WB, 4), struct.pack('<I', 96))
         iv = struct.unpack('<8I', self.hw.qt.read_mem(IH + 64, 32))
         self.assertEqual(iv[4], 7)
+
+    def test_native_pulse_type_vertical_interrupt_recurs_every_frame(self):
+        # Native 7.00 sets INT_TYPE (bit 24, pulse) on INT1/2 and does not
+        # CLEAR each frame; a pulse source is raised at every line match.
+        self.enable_ih()
+        self.reg(display.OTG_V_TOTAL_0, 1124)
+        self.reg(0x14098, 200)
+        self.reg(0x1409c, 0x1000100)
+        self.reg(display.OTG_CONTROL_0, 1)
+        first = (200 * FRAME + 1124) // 1125
+        self.hw.qt.clock_step(first)
+        self.assertEqual(self.hw.qt.read_mem(WB, 4), struct.pack('<I', 32))
+        self.hw.qt.clock_step(FRAME)
+        self.assertEqual(self.hw.qt.read_mem(WB, 4), struct.pack('<I', 64))
+        iv = struct.unpack('<8I', self.hw.qt.read_mem(IH + 32, 32))
+        self.assertEqual((iv[0], iv[4]), (4 | (0x1e << 8), 8))
+        # Disabling the channel stops it.
+        self.reg(0x1409c, 0)
+        self.hw.qt.clock_step(FRAME * 2)
+        self.assertEqual(self.hw.qt.read_mem(WB, 4), struct.pack('<I', 64))
+
+    def test_vready_source_requires_global_sync_enable(self):
+        # 7.00 dce-ih event 5 "vready": IH source 0x42 + OTG, context 0xff,
+        # enabled by OTG_GLOBAL_SYNC_STATUS bit 18; bit 19 occurred, bit 22
+        # clears it. The guest masks it until its OTG-start request.
+        gss = 0x14128
+        self.enable_ih()
+        self.reg(display.OTG_V_TOTAL_0, 1124)
+        self.reg(0x13fd8, (41 << 16) | 1080)  # V_BLANK_START/END
+        self.reg(display.OTG_CONTROL_0, 1)
+        self.hw.qt.clock_step(FRAME * 2)
+        self.assertEqual(self.hw.qt.read_mem(WB, 4), bytes(4))
+        self.assertEqual(self.reg(gss) & (1 << 19), 0)
+        self.reg(gss, 1 << 18)
+        self.hw.qt.clock_step(FRAME)
+        self.assertEqual(self.hw.qt.read_mem(WB, 4), struct.pack('<I', 32))
+        iv = struct.unpack('<8I', self.hw.qt.read_mem(IH, 32))
+        self.assertEqual((iv[0], iv[4]), (4 | (0x42 << 8), 0xff))
+        self.assertEqual(self.reg(gss), (1 << 18) | (1 << 19))
+        self.reg(gss, (1 << 18) | (1 << 22))
+        self.assertEqual(self.reg(gss), 1 << 18)
+        self.reg(gss, 0)
+        self.hw.qt.clock_step(FRAME * 2)
+        self.assertEqual(self.hw.qt.read_mem(WB, 4), struct.pack('<I', 32))
 
     def test_migration_restores_pending_vertical_channel_selection(self):
         self.enable_ih()
@@ -212,6 +272,33 @@ class NativeDcnCompatibility(unittest.TestCase):
         self.reg(FLIP_IRQ, 3 | (1 << 8) | (15 << 16))
         self.assertEqual(self.reg(FLIP_IRQ), 3)  # Guest cannot forge status/away events.
 
+    def test_otg_master_lock_defers_routed_flip_until_unlock(self):
+        self.surface()
+        self.enable_ih()
+        self.reg(FLIP_IRQ, 3 | (1 << 8))
+        self.reg(display.HUBP_PRI_ADDR_0, display.FB_VM + 65536)
+        # Select OTG1 as the master for OTG0, then hold the pending flip.
+        self.reg(OTG_GLOBAL_CONTROL0_0, 1 << 25)
+        master = OTG_MASTER_UPDATE_LOCK_0 + 0x200
+        self.reg(master, 1)
+        with self.subTest(stage='lock acknowledged'):
+            self.assertEqual(self.reg(master), 0x101)
+        self.hw.qt.clock_step(FRAME * 2)
+        with self.subTest(stage='no retirement while locked'):
+            self.assertEqual(self.hw.qt.read_mem(WB, 4), bytes(4))
+            self.assertEqual(self.reg(display.HUBP_INUSE_0), display.FB_VM)
+            self.assertEqual(self.hw._dump('master-locked')[2], b'\xff\0\0' * 4096)
+        self.reg(master, 1 << 8)  # Clear request while writing the RO status.
+        self.assertEqual(self.reg(master), 0)
+        self.hw.qt.clock_step(16000000 - 1)
+        self.assertEqual(self.hw.qt.read_mem(WB, 4), bytes(4))
+        self.hw.qt.clock_step(1)
+        self.assertEqual(self.hw.qt.read_mem(WB, 4), struct.pack('<I', 32))
+        self.assertEqual(self.reg(display.HUBP_INUSE_0), display.FB_VM + 65536)
+        self.assertEqual(self.hw._dump('master-released')[2], b'\0\0\xff' * 4096)
+        self.hw.qt.clock_step(FRAME)
+        self.assertEqual(self.state()['msi_deliveries'], 1)
+
     def test_vline_interrupts_work_without_sdma_execution(self):
         self.enable_ih()
         self.reg(display.OTG_V_TOTAL_0, 999)
@@ -267,9 +354,17 @@ class NativeDcnCompatibility(unittest.TestCase):
 
     def test_migration_rebuilds_pending_flip_timer_once_and_reset_cancels(self):
         self.surface()
+        self.hw._map_scanout_vmid(1, 64, 0x00ff00)
+        self.hw._map_scanout_vmid(2, 64, 0x0000ff)
+        self.reg(display.HUBP_FLIP_CTL_0, 2)
+        self.reg(display.HUBP_VMID_0, 1)
+        self.reg(display.HUBP_PRI_ADDR_0, display.FB_VM)
+        self.reg(display.HUBP_FLIP_CTL_0, 0)
         self.enable_ih()
         self.reg(FLIP_IRQ, 3 | (1 << 8))
-        self.reg(display.HUBP_PRI_ADDR_0, display.FB_VM + 65536)
+        self.reg(display.HUBP_VMID_0, 2)
+        self.reg(display.HUBP_PRI_ADDR_0, display.FB_VM)
+        self.reg(display.HUBP_VMID_0, 0)
         clock = self.hw.qt.clock_step(1000000)
         target = self.machine(incoming=True)
         uri = f'tcp:127.0.0.1:{display._free_port()}'
@@ -285,8 +380,10 @@ class NativeDcnCompatibility(unittest.TestCase):
             self.assertEqual(result.get('status'), 'completed', result)
         target.qt.cmd(f'clock_set {clock}')
         self.assertEqual(target.qt.read_mem(WB, 4), bytes(4))
+        self.assertEqual(target._dump('restored-active')[2], b'\0\xff\0' * 4096)
         target.qt.clock_step(15000000)
         self.assertEqual(target.qt.read_mem(WB, 4), struct.pack('<I', 32))
+        self.assertEqual(target._dump('restored-pending')[2], b'\0\0\xff' * 4096)
         self.assertEqual(self.state(target)['msi_deliveries'], 1)
         target.qt.clock_step(FRAME * 2)
         self.assertEqual(self.state(target)['msi_deliveries'], 1)
@@ -297,6 +394,26 @@ class NativeDcnCompatibility(unittest.TestCase):
         target.qt.clock_step(FRAME * 2)
         self.assertEqual(self.reg(FLIP_IRQ, hw=target), 0)
         self.assertEqual(self.state(target)['msi_deliveries'], 0)
+
+    def test_vcn_vcpu_report_needs_clock_and_reset_release(self):
+        cntl, reset, status = 0x8058 * 4, 0x8060 * 4, 0x806f * 4
+        self.assertEqual(self.reg(status), 0)
+        self.reg(reset, 8)
+        self.reg(reset, 0)                      # no VCPU clock: no report
+        self.assertEqual(self.reg(status), 0)
+        self.reg(cntl, 0x200)
+        self.assertEqual(self.reg(status), 0)   # clock alone: no report
+        self.reg(reset, 0)                      # no release edge: no report
+        self.assertEqual(self.reg(status), 0)
+        self.reg(reset, 8)
+        self.assertEqual(self.reg(status), 0)
+        self.reg(reset, 0)
+        self.assertEqual(self.reg(status), 2)
+        self.reg(status, 0)                     # the driver clears it before a restart
+        self.assertEqual(self.reg(status), 0)
+        self.hw.qmp.cmd('system_reset')
+        self.hw._init_gpu_pci()
+        self.assertEqual(self.reg(status), 0)
 
     def test_failed_display_irq_does_not_cancel_unrelated_sdma_poll(self):
         from prospero.tests import test_gpu_engine as engine

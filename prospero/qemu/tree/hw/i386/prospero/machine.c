@@ -18,8 +18,10 @@
 #include "qemu/osdep.h"
 #include "system/qtest.h"
 #include "qemu/error-report.h"
+#include "qemu/timer.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "chardev/char.h"
 #include "hw/core/boards.h"
 #include "hw/core/qdev-properties.h"
@@ -28,8 +30,10 @@
 #include "hw/i386/pc.h"
 #include "hw/pci/pci.h"
 #include "system/tcg.h"
+#include "system/whpx.h"
 #include "hw/i386/prospero.h"
 #include "cpu.h"
+#include "gpu_dirty.h"
 
 typedef struct ProsperoMachineState {
     PCMachineState parent_obj;
@@ -134,12 +138,16 @@ static void prospero_init(MachineState *ms)
     Chardev *chr;
 
     /* qtest executes no CPU instructions; it needs the device topology
-     * and a deterministic virtual clock for hardware regression tests. */
-    if (!tcg_enabled() && !qtest_enabled()) {
-        error_report("prospero: the Sony CPU extensions require TCG");
+     * and a deterministic virtual clock for hardware regression tests.
+     * WHPX takes VMMCALL as an #UD exit and the AMD/Sony MSRs as MSR exits
+     * (target/i386/whpx, ps5lab-msr.c); see docs/ACCEL_MIGRATION.md.  KVM
+     * has no hypercall exit to userspace yet, so it is refused. */
+    if (!tcg_enabled() && !qtest_enabled() && !whpx_enabled()) {
+        error_report("prospero: the Sony CPU extensions require TCG or WHPX");
         exit(1);
     }
     pc_i440fx_parent_init(ms);
+    prospero_dirty_init(ms->ram);
 
     hv = qdev_new(TYPE_PROSPERO_HV);
     if (pms->hv_unsupported) {
@@ -328,6 +336,8 @@ static void prospero_init(MachineState *ms)
         prospero_regfn_add_ack(ajm, 0, 0xe04, 0x1, 0xe08, 0x1, 0x0);
         prospero_regfn_add_ack(ajm, 0, 0xe00, 0x100, 0xe00, 0x01000100, 0x0);
         prospero_regfn_add_ack(ajm, 0, 0xcbc, 0x1, 0xcbc, 0xffffffffu, 0x0);
+        /* ACP DSP batch service HLE (ajm_acp.c, ajm_celt.c). */
+        prospero_ajm_acp_attach(ajm);
     }
     /*
      * Salina2 GBE MDIO command/status register at fixed MMIO 0xc2800000
@@ -362,6 +372,15 @@ static void prospero_set_hv(Object *obj, const char *v, Error **errp)
     pms->hv_unsupported = g_strdup(v);
 }
 
+static void prospero_get_virtual_clock_ns(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    int64_t ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    visit_type_int64(v, name, &ns, errp);
+}
+
 static void prospero_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -385,6 +404,10 @@ static void prospero_class_init(ObjectClass *oc, const void *data)
                                   prospero_set_hv);
     object_class_property_set_description(oc, "hv-unsupported",
         "Action for unknown hypervisor calls: stop (default) or ud");
+    object_class_property_add(oc, "virtual-clock-ns", "int64_t",
+                              prospero_get_virtual_clock_ns, NULL, NULL, NULL);
+    object_class_property_set_description(oc, "virtual-clock-ns",
+        "Current QEMU virtual clock in nanoseconds");
 }
 
 static const TypeInfo prospero_machine_info = {

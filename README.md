@@ -11,7 +11,7 @@
 
 </div>
 
-> **Current Project Scope:** Prospero-QEMU is an early-stage systems research and hardware emulation project. **VSH (shell/UI), graphical PS5 OS boot, and commercial game compatibility have NOT been achieved.** No proprietary firmware, decrypted kernels, cryptographic keys, or Sony binaries are included in or distributed by this repository.
+> **Current Project Scope:** Prospero-QEMU is an early-stage systems research and hardware emulation project. **The sources in this repository do not boot the PS5 system software on their own, and no game runs.** In a private environment, with parts that are not published (see [docs/STATUS.md](docs/STATUS.md)), the 13.20 system software reaches its home screen. No proprietary firmware, decrypted kernels, cryptographic keys, or Sony binaries are included in or distributed by this repository.
 
 ---
 
@@ -75,16 +75,20 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | Subsystem | Implementation | Status | Notes |
 | :--- | :--- | :---: | :--- |
 | **Machine & Topology** | `machine.c`, `prospero.h` | **Functional (Experimental)** | Wires `prospero` machine, memory map, PCIe buses, and Zen 2 CPU defaults |
-| **CPU & x86-64 TCG** | `prospero/qemu/patches/0007`–`0014`, `qemu-overlay/patches/` | **Functional (Experimental)** | Family 17h P-state/IBS/SoC timestamp MSRs, fixed TSC/APIC timer, AMD legacy LBR |
+| **CPU & x86-64 TCG** | `prospero/qemu/patches/0007`–`0014`, `0023`–`0027`, `qemu-overlay/patches/` | **Functional (Experimental)** | Family 17h P-state/IBS/SoC timestamp MSRs, fixed TSC/APIC timer, AMD legacy LBR, slowed guest clock |
+| **Hardware acceleration (Windows)** | `prospero/qemu/patches/0028`–`0041` | **Functional (Experimental)** | Zen 2 guest on Hyper-V (WHPX) on an Intel host, APICs in the hypervisor, written-page tracking |
 | **Hypervisor & IOMMU** | `hv.c`, `hv_iommu.c` | **Partial / Experimental** | `VMMCALL` dispatch (`0x01`–`0x08` class probes), IOMMU attach/page-table handling; unsupported calls stop cleanly |
 | **PCIe Root Complex & Fabric** | `rc.c`, `ecam.c`, `fabric.c`, `regfn.c` | **Partial** | ECAM config space, SoC/GPU bus separation, register-file presets & counters |
 | **PSP & SBL Front End** | `psp.c`, `psp_pci.c`, `sbl_hle.c` | **Minimal / Non-Crypto** | Queued replies, module spawn/exit tokens, scanout and TLB configuration, keyless SHA, clock query. No authentication service; other requests fail |
 | **Titania Southbridge** | `titania.c`, `titania_glue.c`, `titania_pcie.c`, `ps5-titania-uart.c` | **Partial** | MMIO UART TX/RX console output and PCIe glue; verified via qtest |
 | **Salina Peripherals** | `salina_ahci.c`, `salina_emc.c`, `salina_sflash.c`, `salina_xhci.c`, `0016-xhci-split-control-td.patch` | **Partial** | AHCI, EMC, SFlash, and xHCI split control TD support; NVMe queue migration (`0015`) |
 | **MP4** | `mp4.c`, `mp4_fw.c` | **Partial** | A53 I/O mailbox command subset |
-| **GPU command processor & shaders** | `gpu_cp.c`, `gpu_shader.c`, `rdna_ir.c`, `gpu_tess.c`, `gpu_surface.c`, `gpu_sdma.c` | **Experimental, unvalidated** | PM4 and SDMA subsets, software RDNA interpreter and rasterizer |
-| **Vulkan backend** | `rdna_spirv.c`, `gpu_vulkan.c`, `gpu_vk_draw.c` | **Experimental, unvalidated** | Translates a shader subset to SPIR-V; falls back to the interpreter |
-| **Display & interrupt ring** | `dcn.c`, `gpu_engine.c` | **Partial** | Scanout, HUBP latching, vertical interrupts and IH vectors. No completed native flip |
+| **Audio coprocessors** | `acv*.c`, `ajm_*.c` | **Partial** | ACV wave programs run in an interpreter; an AJM job subset. No sound output |
+| **Video decoder** | `gpu_vcn*.c` | **Partial** | HEVC Main and Main 10 through Direct3D 11 on Windows. No H.264 |
+| **Controller** | `usb_dualsense.c`, `prospero_pad.c`, `prospero_xinput.c` | **Functional (Experimental)** | USB DualSense driven by the keyboard, a script or an XInput pad |
+| **GPU command processor & shaders** | `gpu_cp.c`, `gpu_shader.c`, `rdna_ir.c`, `gpu_tess.c`, `gpu_surface.c`, `gpu_sdma.c` | **Experimental** | PM4 and SDMA subsets, software RDNA interpreter and rasterizer |
+| **Vulkan backend** | `rdna_spirv.c`, `gpu_vulkan.c`, `gpu_vk_draw.c` | **Experimental** | Translates shaders to SPIR-V, keeps render targets and buffers on the host GPU; falls back to the interpreter |
+| **Display & interrupt ring** | `dcn.c`, `gpu_engine.c` | **Partial** | Scanout, HUBP latching, page flips, vertical interrupts and IH vectors |
 | **Storage** | `titania_pcie.c`, `titania_ftl.c`, `openfw_nand.c` | **Partial** | NVMe vendor commands, virtual FTL, open NAND interface |
 | **Guest programs** | `prospero/native/` | **Experimental** | Authored PID 1, AV control and GPU command-builder replacements |
 | **Observability Plugin** | `contrib/plugins/prospero-mon.c` | **Functional** | Bounded instruction counter, milestone address hit log, and exception summary |
@@ -96,8 +100,8 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | Scope | Milestone |
 | :--- | :--- |
 | **Reproducible from this repository** | Emulator and plugin build; device qtests and authored-guest tests; synthetic CPU, ELF, paging and boot-contract tests |
-| **Private environment only** (needs a local 07.00 kernel and a secure-processor compatibility layer that is not published) | Kernel reaches userland processes; authored AV provider's display mode-set calls succeed; a diagnostic flip is submitted but never completes and the captured frame is black |
-| **Not achieved** | VSH / shell UI, completed native flip, graphical PS5 output, audio, game execution |
+| **Private environment only** (needs local 13.20 system software, a secure-processor compatibility layer and small in-memory guest patches; none of them is published) | The system software completes its initial setup and shows the home screen, settings and control center in 4K at up to 30 frames per second with the guest clock at half speed |
+| **Not achieved** | Sound output, network services, game execution |
 
 Full list: [docs/STATUS.md](docs/STATUS.md).
 
@@ -139,14 +143,14 @@ PROSPERO_QEMU=build/prospero-qemu/out/qemu-system-x86_64 python scripts/run-test
 | Suite | Total Run | Passed | Skipped (No QEMU / Other) | Skipped (Needs Local Artifacts) | Failed |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | `tests` | 623 | **490** | 22 | 111 | **0** |
-| `prospero/tests` with the built emulator | 161 | **158** | 3 *(need a local kernel)* | 0 | **0** |
+| `prospero/tests` with the built emulator | 431 | **403** | 28 | 0 | **0** |
 
 ---
 
 ## Roadmap
 
-1. **Display:** complete a native flip, from the vertical interrupt through the guest's flip queue to a latched surface.
-2. **Graphics:** validate the command processor and shader translation against real workloads; register the GPU unit tests; batch Vulkan submissions.
+1. **Speed:** run the guest clock at full speed; compile large shaders without stalling the guest's queue.
+2. **Media:** sound output, the remaining audio codecs, H.264.
 3. **System bring-up:** model more of the services userland needs.
 4. **Portability:** verify Linux builds of the current sources.
 
@@ -154,9 +158,9 @@ PROSPERO_QEMU=build/prospero-qemu/out/qemu-system-x86_64 python scripts/run-test
 
 ## Current Limitations & Unsupported Features
 
-- **No VSH, no completed native flip, no graphical PS5 output and no game support.**
-- **No secure processor:** no PSP firmware, authentication, decryption or keys. Unmodified guest software that depends on them does not run.
-- **GPU work is unvalidated** against native workloads and hardware, and unoptimized.
+- **No game support, no sound output, no network services.**
+- **No secure processor:** no PSP firmware, authentication, decryption or keys. Unmodified guest software that depends on them does not run, so these sources alone do not reach the system's user interface.
+- **GPU work is not validated against hardware.** Unsupported draws are skipped or run slowly in software.
 - **Artifact-dependent tests** in `tests/` skip when local `evidence/`, `research/` or `third_party/qemu` directories are absent.
 
 ---

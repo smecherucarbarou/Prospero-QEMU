@@ -16,8 +16,24 @@
  *                       register values (comma-separated, e.g. rdi,rsi)
  *                       mem=read/write/rw records actual access values at
  *                       that instruction, bounded by log=N (observation only)
+ *                       peek=REG+OFF[,...] (with reg=) logs the qword at
+ *                       REG+OFF; peek=*REG+OFF logs 16 bytes at that qword
+ *                       (read on logged hits only; observation only)
  *                       sig:<16..128 hex digits> matches translated bytes;
  *                       offset=HEX reports the relocated image base.
+ *                       if=EXPR=TEXT counts only hits where the bytes at
+ *                       EXPR start with TEXT; key=EXPR keeps the last hit
+ *                       per qword at EXPR (summary-last lines). EXPR is
+ *                       REG[+OFF]{>OFF}, ">" following a pointer; peek=$EXPR
+ *                       logs text. after=SECONDS ignores earlier hits.
+ *                       ifv=EXPR=V[|V..][/MASK] (repeatable, ANDed) counts
+ *                       only hits where (qword at EXPR) & MASK is one of V;
+ *                       ifv=%REG=V compares the register value itself.
+ *                       tag=EXPR tagpc=HEX: each hit records the qword at
+ *                       EXPR for the vCPU; @usample samples taken at HEX
+ *                       are then counted under that value (pc=tag|1).
+ *                       A line "@usample SECONDS" histograms user-mode PCs
+ *                       interrupted after SECONDS (summary-upc lines).
  *   interval=<seconds>  progress interval (default 5)
  *   first=<n>           exception edges logged individually (default 64)
  *   maxlines=<n>        hard cap on log lines (default 20000)
@@ -39,6 +55,15 @@ typedef struct Milestone {
     double first_seconds;
     uint64_t log_limit;
     char *reg_name;
+    char *peek;
+    char *cond;                 /* if=EXPR=TEXT */
+    char *vcond[4];             /* ifv=[%]EXPR=VALUE[/MASK], all must hold */
+    char *last_key;             /* key=EXPR: keep the last hit per key */
+    GHashTable *last;           /* key -> formatted hit */
+    GHashTable *last_count;     /* key -> hits with that key */
+    double after;               /* after=SECONDS: ignore earlier hits */
+    char *tag;                  /* tag=EXPR: remember a caller per vCPU */
+    uint64_t tag_pc;            /* tagpc=HEX: samples there use the tag */
     enum qemu_plugin_mem_rw mem_mode;
     uint64_t mem_reads, mem_writes;
     uint8_t signature[64];
@@ -65,6 +90,15 @@ static GPtrArray *milestone_list;
 static GHashTable *signatures;          /* first 8 bytes -> GPtrArray* */
 static uint64_t interrupts, exceptions, hostcalls;
 static Edge recent[32];
+/* Exceptions raised in kernel mode (from >= 2^63), kept apart from the
+ * interrupt-dominated ecent ring: summary-kexc lines. */
+typedef struct KExc {
+    uint64_t from, to, icount;
+    double t;
+    unsigned vcpu;
+} KExc;
+static KExc kexc[256];
+static uint64_t kexc_n;
 static uint64_t recent_n;
 static uint64_t first_edges = 64, max_lines = 20000, lines;
 static double interval = 5.0;
@@ -72,6 +106,28 @@ static gint64 start_us;
 static GThread *ticker;
 static volatile gboolean stopping;
 static GHashTable *reg_handles;          /* name -> handle (per vCPU 0 layout) */
+/*
+ * User-PC sampling: interrupts taken from user mode (canonical low half)
+ * after usample_after seconds, bucketed by 4 KiB page. The first sample of a
+ * page keeps 16 code bytes at its PC so the page can be matched to a module
+ * offline. Observation only.
+ */
+typedef struct USample {
+    uint64_t pc, count;
+    uint8_t code[16];
+    bool code_ok;
+} USample;
+static GHashTable *usample;              /* page -> USample* */
+static double usample_after = -1;
+static uint64_t usample_user, usample_kernel;
+static bool usample_kernel_pcs;
+/*
+ * Attribution of samples taken at one PC (e.g. an interrupt-enable point,
+ * where interrupts held off by a masked section are delivered) to the
+ * caller recorded by a tag= milestone on that vCPU.
+ */
+#define TAG_VCPUS 256
+static uint64_t vcpu_tag[TAG_VCPUS], vcpu_tag_pc[TAG_VCPUS];
 static gboolean want_regs;
 
 static uint64_t total_insns(void)
@@ -116,9 +172,201 @@ static uint64_t read_reg(const char *name)
     return v;
 }
 
+static bool read_u64(uint64_t addr, uint64_t *v)
+{
+    g_autoptr(GByteArray) buf = g_byte_array_new();
+
+    if (!qemu_plugin_read_memory_vaddr(addr, buf, 8)) {
+        return false;
+    }
+    memcpy(v, buf->data, 8);
+    return true;
+}
+
+/*
+ * Address expression "REG[+OFF]{>OFF}": REG+OFF, then for each ">OFF" load
+ * the qword there and add OFF (a pointer chain). OFF may be negative.
+ */
+static bool eval_addr(const char *expr, uint64_t *addr)
+{
+    g_auto(GStrv) parts = g_strsplit(expr, ">", 8);
+    const char *plus = strchr(parts[0], '+');
+    g_autofree char *reg = g_strndup(parts[0], plus ? (gsize)(plus - parts[0])
+                                                    : strlen(parts[0]));
+
+    *addr = read_reg(reg) + (plus ? g_ascii_strtoull(plus + 1, NULL, 0) : 0);
+    for (unsigned i = 1; parts[i]; i++) {
+        uint64_t p;
+
+        if (!read_u64(*addr, &p)) {
+            return false;
+        }
+        *addr = p + g_ascii_strtoull(parts[i], NULL, 0);
+    }
+    return true;
+}
+
+/* "if=EXPR=TEXT": the bytes at EXPR start with TEXT. */
+static bool cond_holds(const char *cond)
+{
+    const char *eq = strrchr(cond, '=');
+    g_autofree char *expr = NULL;
+    g_autoptr(GByteArray) buf = g_byte_array_new();
+    uint64_t addr;
+    size_t len;
+
+    if (!eq) {
+        return false;
+    }
+    expr = g_strndup(cond, eq - cond);
+    len = strlen(eq + 1);
+    return len && eval_addr(expr, &addr) &&
+           qemu_plugin_read_memory_vaddr(addr, buf, len) &&
+           memcmp(buf->data, eq + 1, len) == 0;
+}
+
+/*
+ * "ifv=EXPR=VALUE[/MASK]": (qword at EXPR) & MASK == VALUE; "%REG=VALUE"
+ * compares the register itself. VALUE may list alternatives "A|B|C".
+ */
+static bool vcond_holds(const char *cond)
+{
+    const char *eq = strrchr(cond, '=');
+    g_autofree char *expr = NULL;
+    g_auto(GStrv) alts = NULL;
+    uint64_t v = 0, mask = ~0ULL;
+    const char *slash;
+
+    if (!eq) {
+        return false;
+    }
+    expr = g_strndup(cond, eq - cond);
+    slash = strchr(eq + 1, '/');
+    if (slash) {
+        mask = g_ascii_strtoull(slash + 1, NULL, 0);
+    }
+    if (expr[0] == '%') {
+        v = read_reg(expr + 1);
+    } else {
+        uint64_t addr;
+
+        if (!eval_addr(expr, &addr) || !read_u64(addr, &v)) {
+            return false;
+        }
+    }
+    v &= mask;
+    alts = g_strsplit(eq + 1, "|", 16);
+    for (unsigned i = 0; alts[i]; i++) {
+        if ((g_ascii_strtoull(alts[i], NULL, 0) & mask) == v) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool vconds_hold(Milestone *m)
+{
+    for (unsigned i = 0; i < G_N_ELEMENTS(m->vcond) && m->vcond[i]; i++) {
+        if (!vcond_holds(m->vcond[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* "EXPR" -> qword at EXPR; "*EXPR" -> 16 bytes at that qword. */
+static void append_peeks(GString *values, const char *spec)
+{
+    g_auto(GStrv) items = g_strsplit(spec, ",", 16);
+
+    for (unsigned i = 0; items[i]; i++) {
+        const char *it = items[i];
+        bool indirect = *it == '*';
+        uint64_t addr, ptr = 0;
+        g_autoptr(GByteArray) buf = g_byte_array_new();
+
+        if (*it == '$') {
+            /* "$EXPR": printable text at EXPR (up to 32 bytes). */
+            g_string_append_printf(values, " [%s]=\"", items[i]);
+            if (eval_addr(it + 1, &addr) &&
+                qemu_plugin_read_memory_vaddr(addr, buf, 32)) {
+                for (unsigned b = 0; b < 32 && buf->data[b]; b++) {
+                    char c = buf->data[b];
+                    g_string_append_c(values, g_ascii_isprint(c) && c != '"'
+                                              ? c : '.');
+                }
+            }
+            g_string_append_c(values, '"');
+            continue;
+        }
+        it += indirect;
+        if (!eval_addr(it, &addr) || !qemu_plugin_read_memory_vaddr(addr, buf, 8)) {
+            g_string_append_printf(values, " [%s]=fault", items[i]);
+            continue;
+        }
+        memcpy(&ptr, buf->data, 8);
+        if (!indirect) {
+            g_string_append_printf(values, " [%s]=0x%016" PRIx64, items[i], ptr);
+            continue;
+        }
+        g_string_append_printf(values, " [%s]=0x%016" PRIx64 ":", items[i], ptr);
+        g_byte_array_set_size(buf, 0);
+        if (!qemu_plugin_read_memory_vaddr(ptr, buf, 16)) {
+            g_string_append(values, "fault");
+            continue;
+        }
+        for (unsigned b = 0; b < 16; b++) {
+            g_string_append_printf(values, "%02x", buf->data[b]);
+        }
+    }
+}
+
+static GString *hit_values(Milestone *m)
+{
+    g_auto(GStrv) names = g_strsplit(m->reg_name, ",", 8);
+    GString *values = g_string_new(NULL);
+
+    for (unsigned i = 0; names[i]; i++) {
+        g_string_append_printf(values, "%s%s=0x%016" PRIx64,
+                               i ? " " : "", names[i], read_reg(names[i]));
+    }
+    if (m->peek) {
+        append_peeks(values, m->peek);
+    }
+    return values;
+}
+
 static void record_hit(unsigned int vcpu, Milestone *m, uint64_t pc)
 {
     g_mutex_lock(&lock);
+    if ((m->after > 0 && elapsed() < m->after) ||
+        (m->vcond[0] && !vconds_hold(m)) ||
+        (m->cond && !cond_holds(m->cond))) {
+        g_mutex_unlock(&lock);
+        return;
+    }
+    if (m->last_key && m->reg_name) {
+        uint64_t addr, key = 0;
+        GString *values;
+
+        if (eval_addr(m->last_key, &addr) && read_u64(addr, &key)) {
+            g_autofree char *pfx = g_strdup_printf("t=%.3f vcpu=%u ",
+                                                   elapsed(), vcpu);
+
+            values = hit_values(m);
+            g_string_prepend(values, pfx);
+            uint64_t *count = g_hash_table_lookup(m->last_count, &key);
+
+            if (!count) {
+                count = g_new0(uint64_t, 1);
+                g_hash_table_insert(m->last_count,
+                                    g_memdup2(&key, sizeof(key)), count);
+            }
+            ++*count;
+            g_hash_table_insert(m->last, g_memdup2(&key, sizeof(key)),
+                                g_string_free(values, FALSE));
+        }
+    }
     if (m->signature_len && m->hits < MAX(m->log_limit, 1)) {
         emit("image-hit name=%s addr=0x%016" PRIx64 " base=0x%016"
              PRIx64 " offset=0x%" PRIx64 "\n", m->name, pc,
@@ -126,12 +374,8 @@ static void record_hit(unsigned int vcpu, Milestone *m, uint64_t pc)
     }
     if (m->hits < m->log_limit) {
         if (m->reg_name) {
-            g_auto(GStrv) names = g_strsplit(m->reg_name, ",", 8);
-            g_autoptr(GString) values = g_string_new(NULL);
-            for (unsigned i = 0; names[i]; i++) {
-                g_string_append_printf(values, "%s%s=0x%016" PRIx64,
-                                       i ? " " : "", names[i], read_reg(names[i]));
-            }
+            g_autoptr(GString) values = hit_values(m);
+
             emit("hit name=%s n=%" PRIu64 " t=%.3f icount=%" PRIu64
                  " %s vcpu=%u\n", m->name, m->hits + 1, elapsed(),
                  total_insns(), values->str, vcpu);
@@ -154,6 +398,16 @@ static void record_hit(unsigned int vcpu, Milestone *m, uint64_t pc)
 static void milestone_hit(unsigned int vcpu, void *udata)
 {
     Milestone *m = udata;
+
+    if (m->tag) {
+        uint64_t addr, v = 0;
+
+        if (vcpu < TAG_VCPUS && eval_addr(m->tag, &addr) && read_u64(addr, &v)) {
+            vcpu_tag[vcpu] = v;
+            vcpu_tag_pc[vcpu] = m->tag_pc;
+        }
+        return;
+    }
     record_hit(vcpu, m, m->vaddr);
 }
 
@@ -227,7 +481,8 @@ static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
         if (m) {
             qemu_plugin_register_vcpu_insn_exec_cb(
                 insn, milestone_hit,
-                m->reg_name ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS, m);
+                (m->reg_name || m->tag || m->cond || m->vcond[0] || m->last_key)
+                    ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS, m);
             observe_memory(insn, m, va);
         }
         if (signatures) {
@@ -265,7 +520,7 @@ static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
                         ImageHit *hit = g_new(ImageHit, 1);
                         *hit = (ImageHit) { .milestone = s, .vaddr = va };
                         qemu_plugin_register_vcpu_insn_exec_cb(insn, image_hit,
-                            s->reg_name ? QEMU_PLUGIN_CB_R_REGS :
+                            (s->reg_name || s->cond || s->vcond[0]) ? QEMU_PLUGIN_CB_R_REGS :
                                           QEMU_PLUGIN_CB_NO_REGS, hit);
                         observe_memory(insn, s, va);
                     }
@@ -285,9 +540,49 @@ static void discon(qemu_plugin_id_t id, unsigned int vcpu,
     switch (type) {
     case QEMU_PLUGIN_DISCON_INTERRUPT:
         interrupts++;
+        if (usample && elapsed() >= usample_after) {
+            if ((from >> 47) && !usample_kernel_pcs) {
+                usample_kernel++;
+            } else {
+                bool k = from >> 47;
+                uint64_t page = from & (k ? ~0xffULL : ~0xfffULL);
+
+                if (k && vcpu < TAG_VCPUS && vcpu_tag_pc[vcpu] == from) {
+                    /* Odd key: attributed to the tagged caller. */
+                    page = vcpu_tag[vcpu] | 1;
+                    from = vcpu_tag[vcpu];
+                }
+                USample *s = g_hash_table_lookup(usample, &page);
+
+                if (k) {
+                    usample_kernel++;
+                } else {
+                    usample_user++;
+                }
+                if (!s) {
+                    g_autoptr(GByteArray) buf = g_byte_array_new();
+                    uint64_t *key = g_new(uint64_t, 1);
+
+                    s = g_new0(USample, 1);
+                    s->pc = from;
+                    s->code_ok = qemu_plugin_read_memory_vaddr(from, buf, 16);
+                    if (s->code_ok) {
+                        memcpy(s->code, buf->data, 16);
+                    }
+                    *key = page;
+                    g_hash_table_insert(usample, key, s);
+                }
+                s->count++;
+            }
+        }
         break;
     case QEMU_PLUGIN_DISCON_EXCEPTION:
         exceptions++;
+        if (from >> 63) {
+            kexc[kexc_n++ % G_N_ELEMENTS(kexc)] = (KExc) {
+                .from = from, .to = to, .icount = total_insns(),
+                .t = elapsed(), .vcpu = vcpu };
+        }
         break;
     default:
         hostcalls++;
@@ -329,6 +624,13 @@ static gpointer tick(gpointer data)
     return NULL;
 }
 
+static gint usample_cmp(gconstpointer a, gconstpointer b)
+{
+    const USample *x = a, *y = b;
+
+    return x->count < y->count ? 1 : x->count > y->count ? -1 : 0;
+}
+
 static void plugin_exit(qemu_plugin_id_t id, void *p)
 {
     stopping = TRUE;
@@ -343,10 +645,51 @@ static void plugin_exit(qemu_plugin_id_t id, void *p)
         emit("summary-milestone name=%s addr=0x%016" PRIx64 " hits=%" PRIu64
              " first_icount=%" PRIu64 " first_t=%.3f\n", m->name, m->vaddr,
              m->hits, m->first_icount, m->first_seconds);
+        if (m->last) {
+            GHashTableIter it;
+            gpointer k, v;
+
+            g_hash_table_iter_init(&it, m->last);
+            while (g_hash_table_iter_next(&it, &k, &v)) {
+                uint64_t *c = g_hash_table_lookup(m->last_count, k);
+
+                emit("summary-last name=%s key=0x%016" PRIx64 " count=%"
+                     PRIu64 " %s\n", m->name, *(uint64_t *)k, c ? *c : 0,
+                     (char *)v);
+            }
+        }
         if (m->mem_mode) {
             emit("summary-memory name=%s reads=%" PRIu64 " writes=%" PRIu64
                  "\n", m->name, m->mem_reads, m->mem_writes);
         }
+    }
+    if (usample) {
+        GList *vals = g_list_sort(g_hash_table_get_values(usample),
+                                  usample_cmp);
+        unsigned n = 0;
+
+        emit("summary-usample after=%.1f user=%" PRIu64 " kernel=%" PRIu64
+             " pages=%u\n", usample_after, usample_user, usample_kernel,
+             g_hash_table_size(usample));
+        for (GList *l = vals; l && n < 150; l = l->next, n++) {
+            USample *s = l->data;
+            char hex[33] = "fault";
+
+            if (s->code_ok) {
+                for (unsigned b = 0; b < 16; b++) {
+                    snprintf(hex + 2 * b, 3, "%02x", s->code[b]);
+                }
+            }
+            emit("summary-upc count=%" PRIu64 " pc=0x%" PRIx64 " code=%s\n",
+                 s->count, s->pc, hex);
+        }
+        g_list_free(vals);
+    }
+    for (uint64_t i = kexc_n > 256 ? kexc_n - 256 : 0; i < kexc_n; i++) {
+        KExc *k = &kexc[i % 256];
+        emit("summary-kexc t=%.3f icount=%" PRIu64 " vcpu=%u from=0x%016"
+             PRIx64 " to=0x%016" PRIx64 "\n", k->t, k->icount, k->vcpu,
+             k->from, k->to);
     }
     for (uint64_t i = recent_n > 32 ? recent_n - 32 : 0; i < recent_n; i++) {
         Edge *e = &recent[i % 32];
@@ -392,6 +735,20 @@ static bool load_milestones(const char *path)
         if (!*line || *line == '#') {
             continue;
         }
+        if (g_str_has_prefix(line, "@usample ")) {
+            /*
+             * "@usample SECONDS [kernel]": histogram of interrupted user
+             * PCs (4 KiB buckets); with "kernel", kernel PCs too (256-byte
+             * buckets).
+             */
+            char *rest;
+
+            usample_after = g_ascii_strtod(line + 9, &rest);
+            usample_kernel_pcs = strstr(rest, "kernel") != NULL;
+            usample = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+                                            g_free, g_free);
+            continue;
+        }
         Milestone *m = g_new0(Milestone, 1);
         g_auto(GStrv) words = NULL;
         if (g_str_has_prefix(line, "sig:")) {
@@ -421,6 +778,39 @@ static bool load_milestones(const char *path)
                 m->log_limit = g_ascii_strtoull(words[w] + 4, NULL, 10);
             } else if (g_str_has_prefix(words[w], "reg=")) {
                 m->reg_name = g_strdup(words[w] + 4);
+                want_regs = TRUE;
+            } else if (g_str_has_prefix(words[w], "tag=")) {
+                m->tag = g_strdup(words[w] + 4);
+                want_regs = TRUE;
+            } else if (g_str_has_prefix(words[w], "tagpc=")) {
+                m->tag_pc = g_ascii_strtoull(words[w] + 6, NULL, 16);
+            } else if (g_str_has_prefix(words[w], "after=")) {
+                m->after = g_ascii_strtod(words[w] + 6, NULL);
+            } else if (g_str_has_prefix(words[w], "if=")) {
+                m->cond = g_strdup(words[w] + 3);
+                want_regs = TRUE;
+            } else if (g_str_has_prefix(words[w], "ifv=")) {
+                unsigned k = 0;
+
+                while (k < G_N_ELEMENTS(m->vcond) && m->vcond[k]) {
+                    k++;
+                }
+                if (k == G_N_ELEMENTS(m->vcond)) {
+                    return false;
+                }
+                m->vcond[k] = g_strdup(words[w] + 4);
+                want_regs = TRUE;
+            } else if (g_str_has_prefix(words[w], "key=")) {
+                m->last_key = g_strdup(words[w] + 4);
+                m->last = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+                                                g_free, g_free);
+                m->last_count = g_hash_table_new_full(g_int64_hash,
+                                                      g_int64_equal,
+                                                      g_free, g_free);
+                want_regs = TRUE;
+            } else if (g_str_has_prefix(words[w], "peek=")) {
+                /* Needs reg= too: peeks are logged with the register line. */
+                m->peek = g_strdup(words[w] + 5);
                 want_regs = TRUE;
             } else if (g_str_has_prefix(words[w], "offset=")) {
                 m->image_offset = g_ascii_strtoull(words[w] + 7, NULL, 16);

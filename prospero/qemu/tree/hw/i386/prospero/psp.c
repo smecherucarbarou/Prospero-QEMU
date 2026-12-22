@@ -75,6 +75,7 @@ struct ProsperoPsp {
     uint64_t reply[SBL_REPLY_DEPTH];    /* ring; [reply_head] is presented */
     uint32_t reply_head;
     uint32_t reply_count;
+    ProsperoSblMigration *sbl;
 };
 
 static void psp_note(ProsperoPsp *s, hwaddr addr, bool write, uint64_t v)
@@ -271,14 +272,23 @@ static void psp_init(Object *obj)
 {
     ProsperoPsp *s = PROSPERO_PSP(obj);
 
+    s->sbl = prospero_sbl_migration();
     memory_region_init_io(&s->mmio, obj, &psp_ops, s, TYPE_PROSPERO_PSP, 0x1000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
 }
 
+static int psp_post_load(void *opaque, int version_id)
+{
+    ProsperoPsp *s = opaque;
+
+    return s->reply_head < SBL_REPLY_DEPTH && s->reply_count <= SBL_REPLY_DEPTH ? 0 : -EINVAL;
+}
+
 static const VMStateDescription vmstate_psp = {
     .name = TYPE_PROSPERO_PSP,
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
+    .post_load = psp_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(cmdresp, ProsperoPsp),
         VMSTATE_UINT32(buf_lo, ProsperoPsp),
@@ -289,6 +299,8 @@ static const VMStateDescription vmstate_psp = {
         VMSTATE_UINT64_ARRAY(reply, ProsperoPsp, SBL_REPLY_DEPTH),
         VMSTATE_UINT32(reply_head, ProsperoPsp),
         VMSTATE_UINT32(reply_count, ProsperoPsp),
+        VMSTATE_STRUCT_POINTER(sbl, ProsperoPsp, vmstate_prospero_sbl,
+                               ProsperoSblMigration),
         VMSTATE_END_OF_LIST()
     },
 };

@@ -1,0 +1,17 @@
+{
+ "width": 256,
+ "height": 160,
+ "depth": 8,
+ "encode": "ffmpeg -v error -y -f lavfi -i testsrc=size=256x160:rate=24 -frames:v 8 -pix_fmt yuv420p -c:v libx265 -x265-params crf=24:bframes=2:ref=2:tskip=1:ctu=32:info=0:frame-threads=1:pools=4:log-level=error -bsf:v filter_units=remove_types=39|40 -f hevc main_tskip.hevc",
+ "decode": "ffmpeg -v error -i main_tskip.hevc -fps_mode passthrough -f rawvideo -pix_fmt yuv420p -",
+ "frames": [
+  "9d8ca48e9960d6da63151c9587722454db5f6193c073fb5c9608e0ca08387e84",
+  "bb3c70400863526cac7d48a657a8b94b254bb1597ec586b56bb3b8ec7f160b0d",
+  "9f59e5c23f0f38f1f1473b282150281afa4ef577ec3c76a4442c51a86c8fecb7",
+  "14daf39ddc81bd318370d03e065b9cb1f3ef462ce7a09f2fad6f3f5aaf29a93a",
+  "b1e30a2fec788cbdaf91b3580e474ee198583efebbac25b1665a12eba77526d7",
+  "07d4d7d0e3f10fe7064e451039299274cbb8c1e96ed463b2672e14fcf5f34fc7",
+  "3bfe360d67fbdb3393f04c10fa1ba296f48efb68393487536cea8b0fb24095fd",
+  "34b1c37b8d2ef127825aacdf8b1710fd052ca486302791cb0dcf2ceb5e30d181"
+ ]
+}

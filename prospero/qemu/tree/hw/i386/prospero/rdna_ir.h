@@ -57,6 +57,7 @@ typedef enum RdnaKind {
     RDNA_K_EXP,
     RDNA_K_INTERP,
     RDNA_K_VOP3P,       /* alu = VOP3P opcode; f16 mix and packed float */
+    RDNA_K_SWAPPC,      /* s_swappc_b64, indirect branch with link */
 } RdnaKind;
 
 typedef enum RdnaBranch {
@@ -75,6 +76,11 @@ typedef enum RdnaLaneOp {
     RDNA_LANE_WRITE,
     RDNA_LANE_MBCNT_LO,
     RDNA_LANE_MBCNT_HI,
+    /* indexed VGPR moves, per lane; see rdna_movrel() */
+    RDNA_LANE_MOVRELD,
+    RDNA_LANE_MOVRELS,
+    RDNA_LANE_MOVRELSD,
+    RDNA_LANE_MOVRELSD_2,
 } RdnaLaneOp;
 
 typedef enum RdnaAlu {
@@ -83,6 +89,7 @@ typedef enum RdnaAlu {
     RDNA_A_MOV, RDNA_A_NOT, RDNA_A_BREV, RDNA_A_BCNT0, RDNA_A_BCNT1,
     RDNA_A_FF0, RDNA_A_FF1, RDNA_A_FFBH_U, RDNA_A_FFBH_I, RDNA_A_SEXT8,
     RDNA_A_SEXT16, RDNA_A_ABS_I, RDNA_A_WQM, RDNA_A_BITSET0, RDNA_A_BITSET1,
+    RDNA_A_QUADMASK, RDNA_A_BITREPLICATE,
     /* integer binary */
     RDNA_A_ADD, RDNA_A_SUB, RDNA_A_ADD_I, RDNA_A_SUB_I, RDNA_A_ADDC,
     RDNA_A_SUBB, RDNA_A_RSUB, RDNA_A_MIN_I, RDNA_A_MIN_U, RDNA_A_MAX_I,
@@ -142,6 +149,7 @@ typedef enum RdnaMemOp {
     RDNA_M_ATOMIC,
     RDNA_M_TIME,        /* s_memtime / s_memrealtime */
     RDNA_M_RESINFO,     /* image_get_resinfo */
+    RDNA_M_LOD,         /* image_get_lod */
 } RdnaMemOp;
 
 typedef enum RdnaLodMode {
@@ -214,6 +222,12 @@ typedef struct RdnaInsn {
     uint32_t attr, chan;
 } RdnaInsn;
 
+/*
+ * The largest program of the 13.20 firmware has 33011 dwords; Home draws with
+ * one of 8450 (libScePsm).
+ */
+#define PROSPERO_MAX_SHADER_DWORDS 65536u
+
 bool rdna_decode_insn(const uint32_t *code, uint32_t nwords, uint32_t pc,
                       RdnaInsn *out, char *err, size_t err_len);
 
@@ -244,6 +258,11 @@ bool rdna_alu_float_in(uint32_t alu);
 bool rdna_alu_float_out(uint32_t alu);
 uint32_t rdna_apply_fmod(uint32_t v, bool abs, bool neg);
 uint32_t rdna_apply_omod(uint32_t v, uint32_t omod, bool clamp);
+/* DPP16/DPP8 (src0 0xfa/0xe9/0xea; control dword in w[1]): the source
+ * lane for `lane`, or false when the lane is not written; *zero for an
+ * out-of-row source with bound_ctrl. rdna_dpp_mods: DPP16 src abs/neg. */
+bool rdna_dpp_lane(const RdnaInsn *in, unsigned lane, unsigned *src, bool *zero);
+uint32_t rdna_dpp_mods(const RdnaInsn *in, unsigned i, bool abs_not_neg);
 
 float rdna_f16_to_f32(uint16_t h);
 uint16_t rdna_f32_to_f16(float f, bool round_to_zero);

@@ -22,7 +22,7 @@
 #include "gpu_tess.h"
 #include "rdna_ir.h"
 
-#define MAX_SHADER_DWORDS   8192u
+#define MAX_SHADER_DWORDS   PROSPERO_MAX_SHADER_DWORDS
 #define MAX_SHADER_STEPS    (1u << 20)
 #define MAX_CS_INVOCATIONS  (1u << 24)
 #define MAX_CS_THREADS      1024u
@@ -36,12 +36,14 @@
 #define OPND_VCC_LO   106u
 #define OPND_VCC_HI   107u
 #define OPND_M0       124u
+#define OPND_VGPR0    256u
 #define OPND_NULL     125u
 #define OPND_EXEC_LO  126u
 #define OPND_EXEC_HI  127u
 
 typedef struct ShaderProgram {
     bool valid;
+    uint32_t gen;           /* g_program_gen when fetched */
     uint8_t vmid;
     uint64_t addr;
     uint32_t nwords;
@@ -49,6 +51,7 @@ typedef struct ShaderProgram {
     uint32_t nvgprs;
     RdnaInsn *insns;
     int32_t *index_of_pc;
+    bool writes_memory;     /* any store/atomic outside LDS */
 } ShaderProgram;
 
 typedef struct Wave {
@@ -97,6 +100,14 @@ typedef enum WaveStop {
 
 static ShaderProgram g_programs[SHADER_CACHE_SIZE];
 static uint32_t g_program_next;
+/*
+ * Invalidation generation. VM_INVALIDATE and CP_*_IC_OP_CNTL writes arrive
+ * on vCPU threads while the CP thread runs waves of cached programs without
+ * the BQL, so invalidation only bumps this counter; a stale entry is refetched
+ * by the next lookup and its memory is reclaimed by the round-robin slot reuse
+ * on the CP thread.
+ */
+static uint32_t g_program_gen;
 
 static float as_f32(uint32_t u)
 {
@@ -123,7 +134,9 @@ int prospero_gpu_load_shader(ProsperoGpuCp *cp, uint8_t vmid, uint64_t addr,
         return -1;
     }
     while (have < max_dwords) {
-        uint32_t n = MIN(64u, max_dwords - have), i, got = 0;
+        /* perf-max: chunks grow with the fetched size, so the extent scan
+         * below (over the whole prefix) runs O(log n) times, not n/64. */
+        uint32_t n = MIN(MAX(64u, have), max_dwords - have), i, got = 0;
         uint32_t end;
         bool complete = false;
 
@@ -162,11 +175,7 @@ static void program_free(ShaderProgram *p)
 
 void prospero_gpu_shader_invalidate(void)
 {
-    uint32_t i;
-
-    for (i = 0; i < SHADER_CACHE_SIZE; i++) {
-        program_free(&g_programs[i]);
-    }
+    qatomic_inc(&g_program_gen);
 }
 
 static void note_vgpr(uint32_t *max, uint32_t reg, uint32_t count)
@@ -189,6 +198,10 @@ static uint32_t program_vgprs(const RdnaInsn *insns, uint32_t n)
         case RDNA_K_VALU:
         case RDNA_K_VOP3P:
         case RDNA_K_LANE:
+            if (in->alu >= RDNA_LANE_MOVRELD) {
+                return 256;             /* M0 may select any of them */
+            }
+            /* fall through */
         case RDNA_K_INTERP:
             note_vgpr(&max, in->dst, 2);
             break;
@@ -218,6 +231,50 @@ static uint32_t program_vgprs(const RdnaInsn *insns, uint32_t n)
     return max;
 }
 
+/* True when the program can change memory other than its own LDS. */
+static bool program_writes_memory(const RdnaInsn *insns, uint32_t n)
+{
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        const RdnaInsn *in = &insns[i];
+
+        switch (in->kind) {
+        case RDNA_K_BUFFER:
+        case RDNA_K_IMAGE:
+        case RDNA_K_FLAT:
+            if (in->mem_op == RDNA_M_STORE || in->mem_op == RDNA_M_ATOMIC) {
+                return true;
+            }
+            break;
+        case RDNA_K_DS:
+            if (in->gds) {
+                return true;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
+/* Optional: PROSPERO_SHADER_DUMP_DIR receives each fetched program once. */
+static void dump_program(uint8_t vmid, uint64_t addr, const uint32_t *code,
+                         int nwords)
+{
+    const char *dir = g_getenv("PROSPERO_SHADER_DUMP_DIR");
+    g_autofree char *path = NULL;
+
+    if (!dir || !*dir) {
+        return;
+    }
+    path = g_strdup_printf("%s/vm%u-%012" PRIx64 ".bin", dir, vmid, addr);
+    if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
+        g_file_set_contents(path, (const char *)code, (gssize)nwords * 4, NULL);
+    }
+}
+
 static const ShaderProgram *get_program(ProsperoGpuCp *cp, uint8_t vmid,
                                         uint64_t addr, char *err,
                                         size_t err_len)
@@ -225,10 +282,11 @@ static const ShaderProgram *get_program(ProsperoGpuCp *cp, uint8_t vmid,
     g_autofree uint32_t *code = NULL;
     ShaderProgram *p;
     int nwords, n;
-    uint32_t i;
+    uint32_t i, gen = qatomic_read(&g_program_gen);
 
     for (i = 0; i < SHADER_CACHE_SIZE; i++) {
-        if (g_programs[i].valid && g_programs[i].vmid == vmid &&
+        if (g_programs[i].valid && g_programs[i].gen == gen &&
+            g_programs[i].vmid == vmid &&
             g_programs[i].addr == addr) {
             return &g_programs[i];
         }
@@ -239,6 +297,7 @@ static const ShaderProgram *get_program(ProsperoGpuCp *cp, uint8_t vmid,
         snprintf(err, err_len, "shader fetch/decode fault @0x%" PRIx64, addr);
         return NULL;
     }
+    dump_program(vmid, addr, code, nwords);
     p = &g_programs[g_program_next++ % SHADER_CACHE_SIZE];
     program_free(p);
     p->insns = g_new0(RdnaInsn, nwords);
@@ -250,24 +309,42 @@ static const ShaderProgram *get_program(ProsperoGpuCp *cp, uint8_t vmid,
     }
     p->index_of_pc = g_new(int32_t, nwords);
     memset(p->index_of_pc, 0xff, sizeof(int32_t) * nwords);
-    for (i = 0; i < (uint32_t)n; i++) {
-        const RdnaInsn *in = &p->insns[i];
-        if (in->kind == RDNA_K_INVALID || in->dpp) {
-            snprintf(err, err_len,
-                     "unsupported RDNA insn 0x%08x (enc %u op %u) @0x%" PRIx64
-                     "+0x%x", in->w[0], (unsigned)in->enc, in->op, addr,
-                     in->pc * 4u);
+    {
+        unsigned bad = 0;
+
+        for (i = 0; i < (uint32_t)n; i++) {
+            const RdnaInsn *in = &p->insns[i];
+            if (in->kind == RDNA_K_INVALID ||
+                (in->dpp && in->kind != RDNA_K_VALU &&
+                 in->kind != RDNA_K_VCMP) ||
+                (in->dpp && (in->src_wide & 1u))) {
+                /* Report every rejected instruction of the program. */
+                qemu_log_mask(LOG_UNIMP, "prospero-gpu: unsupported RDNA "
+                              "insn 0x%08x 0x%08x (enc %u op %u) @0x%" PRIx64
+                              "+0x%x\n", in->w[0], in->w[1],
+                              (unsigned)in->enc, in->op, addr, in->pc * 4u);
+                if (!bad++) {
+                    snprintf(err, err_len, "unsupported RDNA insn 0x%08x "
+                             "(enc %u op %u) @0x%" PRIx64 "+0x%x", in->w[0],
+                             (unsigned)in->enc, in->op, addr, in->pc * 4u);
+                }
+                continue;
+            }
+            p->index_of_pc[in->pc] = (int32_t)i;
+        }
+        if (bad) {
             program_free(p);
             return NULL;
         }
-        p->index_of_pc[in->pc] = (int32_t)i;
     }
     p->nwords = (uint32_t)nwords;
     p->ninsns = (uint32_t)n;
     p->nvgprs = program_vgprs(p->insns, (uint32_t)n);
+    p->writes_memory = program_writes_memory(p->insns, (uint32_t)n);
     p->vmid = vmid;
     p->addr = addr;
     p->valid = true;
+    p->gen = gen;
     return p;
 }
 
@@ -475,12 +552,25 @@ static bool exec_valu(ShaderCtx *c, Wave *w, const RdnaInsn *in)
     uint64_t cin_mask = in->reads_cin ? rd_mask(w, in->src[2], in->lit) : 0;
     uint64_t carry = 0;
     uint32_t lane, i;
+    uint32_t dpp_src[WAVE_MAX];
 
+    if (in->dpp) {
+        /* Every lane reads the source as it was: it may be the destination. */
+        for (lane = 0; lane < w->lanes; lane++) {
+            dpp_src[lane] = rd_lane(w, in->src[0], in->lit, lane);
+        }
+    }
     for (lane = 0; lane < w->lanes; lane++) {
         uint64_t src[3] = { 0, 0, 0 }, val = 0;
         int flag = -1;
 
+        unsigned sl = lane;
+        bool zero = false;
+
         if (!((w->exec >> lane) & 1u)) {
+            continue;
+        }
+        if (in->dpp && !rdna_dpp_lane(in, lane, &sl, &zero)) {
             continue;
         }
         for (i = 0; i < in->nsrc && i < 3u; i++) {
@@ -488,15 +578,17 @@ static bool exec_valu(ShaderCtx *c, Wave *w, const RdnaInsn *in)
                 src[i] = rd_lane64(w, in->src[i], in->lit, lane);
                 continue;
             }
-            src[i] = rd_lane(w, in->src[i], in->lit, lane);
+            src[i] = (i == 0 && in->dpp)
+                     ? (zero ? 0 : dpp_src[sl])
+                     : rd_lane(w, in->src[i], in->lit, lane);
             if (in->sdwa && i < 2u) {
                 src[i] = sdwa_select((uint32_t)src[i], in->src_sel[i],
                                      in->sext[i]);
             }
             if (fin || in->alu == RDNA_A_CNDMASK || in->alu == RDNA_A_MOV) {
                 src[i] = rdna_apply_fmod((uint32_t)src[i],
-                                         (in->abs >> i) & 1u,
-                                         (in->neg >> i) & 1u);
+                                         ((in->abs >> i) & 1u) | rdna_dpp_mods(in, i, true),
+                                         ((in->neg >> i) & 1u) | rdna_dpp_mods(in, i, false));
             }
         }
         if (in->src2_is_dst) {
@@ -623,14 +715,23 @@ static void exec_vcmp(Wave *w, const RdnaInsn *in)
             continue;
         }
         for (i = 0; i < 2u; i++) {
-            src[i] = rd_lane(w, in->src[i], in->lit, lane);
+            unsigned sl = lane;
+            bool zero = false;
+
+            if (i == 0 && in->dpp && !rdna_dpp_lane(in, lane, &sl, &zero)) {
+                zero = true;
+            }
+            src[i] = (i == 0 && in->dpp)
+                     ? (zero ? 0 : rd_lane(w, in->src[0], in->lit, sl))
+                     : rd_lane(w, in->src[i], in->lit, lane);
             if (in->sdwa) {
                 src[i] = sdwa_select(src[i], in->src_sel[i], in->sext[i]);
             }
             if (in->cmp_type == RDNA_T_F32 &&
                 !(in->alu == RDNA_C_CLASS && i == 1u)) {
-                src[i] = rdna_apply_fmod(src[i], (in->abs >> i) & 1u,
-                                         (in->neg >> i) & 1u);
+                src[i] = rdna_apply_fmod(src[i],
+                                         ((in->abs >> i) & 1u) | rdna_dpp_mods(in, i, true),
+                                         ((in->neg >> i) & 1u) | rdna_dpp_mods(in, i, false));
             }
         }
         if (rdna_eval_cmp(in->alu, in->cmp_type, src[0], src[1])) {
@@ -644,9 +745,36 @@ static void exec_vcmp(Wave *w, const RdnaInsn *in)
     }
 }
 
+/* v_movrel*_b32: VGPR[dst + M0] = VGPR[src + M0], M0 on either side or both */
+static void exec_movrel(Wave *w, const RdnaInsn *in)
+{
+    uint32_t dst = in->dst, src = in->src[0], lane;
+
+    if (in->alu == RDNA_LANE_MOVRELSD_2) {
+        dst += (w->m0 >> 16) & 0x3ffu;
+        src += w->m0 & 0x3ffu;
+    } else {
+        dst += in->alu != RDNA_LANE_MOVRELS ? w->m0 : 0;
+        src += in->alu != RDNA_LANE_MOVRELD ? w->m0 : 0;
+    }
+    if (in->alu != RDNA_LANE_MOVRELD) {
+        src = OPND_VGPR0 + (src & 255u);
+    }
+    for (lane = 0; lane < w->lanes; lane++) {
+        if ((w->exec >> lane) & 1u) {
+            w->vgpr[dst & 255u][lane] = rd_lane(w, src, in->lit, lane);
+        }
+    }
+}
+
 static void exec_lane(Wave *w, const RdnaInsn *in)
 {
     uint32_t lane;
+
+    if (in->alu >= RDNA_LANE_MOVRELD) {
+        exec_movrel(w, in);
+        return;
+    }
 
     switch (in->alu) {
     case RDNA_LANE_READFIRST:
@@ -1089,6 +1217,9 @@ static bool exec_image(ShaderCtx *c, Wave *w, const RdnaInsn *in)
             val[1] = img.base ? MAX(1u, img.height >> MIN(mip, 15u)) : 0;
             val[2] = img.base ? img.depth : 0;
             val[3] = img.base ? img.last_level - img.base_level + 1u : 0;
+        } else if (in->mem_op == RDNA_M_LOD) {
+            val[0] = 0;
+            val[1] = 0;
         } else if (in->img_sample || in->img_gather) {
             if (in->img_offset) {
                 offs = a[k++];
@@ -1301,7 +1432,8 @@ static WaveStop run_wave(ShaderCtx *c, const ShaderProgram *p, Wave *w)
         bool ok = true;
 
         if (w->next >= p->ninsns) {
-            snprintf(c->err, c->err_len, "shader ran past its end");
+            snprintf(c->err, c->err_len, "shader @0x%" PRIx64 " ran past its "
+                     "end (%u/%u insns)", p->addr, w->next, p->ninsns);
             return WAVE_ERROR;
         }
         in = &p->insns[w->next++];
@@ -1336,6 +1468,23 @@ static WaveStop run_wave(ShaderCtx *c, const ShaderProgram *p, Wave *w)
         case RDNA_K_GETPC:
             wr_scalar64(w, in->dst, p->addr + (uint64_t)(in->pc + in->len) * 4u);
             break;
+        case RDNA_K_SWAPPC: {
+            /* Read first because the link pair can overlap the target.
+             * Only branch to decoded instruction starts in this program. */
+            uint64_t target = rd_scalar64(w, in->src[0], in->lit);
+            uint64_t delta = target - p->addr;
+
+            if (target < p->addr || (delta & 3) || delta / 4 >= p->nwords ||
+                p->index_of_pc[delta / 4] < 0) {
+                snprintf(c->err, c->err_len, "bad S_SWAPPC_B64 target 0x%"
+                         PRIx64 " @0x%" PRIx64 "+0x%x", target, p->addr,
+                         in->pc * 4u);
+                return WAVE_ERROR;
+            }
+            wr_scalar64(w, in->dst, p->addr + (uint64_t)(in->pc + in->len) * 4u);
+            w->next = p->index_of_pc[delta / 4];
+            break;
+        }
         case RDNA_K_SALU:
             ok = exec_salu(c, w, in);
             break;
@@ -2021,6 +2170,12 @@ static bool flush_pixels(DrawCtx *d)
     if (d->ps) {
         Wave *w = d->wave;
         wave_init(w, d->ps, d->wave_size, count);
+        w->exec = 0;
+        for (lane = 0; lane < count; lane++) {
+            if (d->cover[lane]) {
+                w->exec |= 1ULL << lane;    /* helper lanes wait for S_WQM */
+            }
+        }
         memcpy(w->sgpr, st->ps_user_data,
                user_sgpr_count(st->ps_rsrc2, CP_GFX_USER_DATA) * 4u);
         for (lane = 0; lane < count; lane++) {
@@ -2070,7 +2225,9 @@ static bool flush_pixels(DrawCtx *d)
         if (!survivors) {
             continue;
         }
-        prospero_cp_zpass_add(d->cp, passed);
+        if (!(st->db_count_control & 1u)) {     /* ZPASS_INCREMENT_DISABLE */
+            prospero_cp_zpass_add(d->cp, passed);
+        }
         for (mrt = 0; mrt < 8u; mrt++) {
             uint32_t rgba[4];
             if (!(d->color_mask & (1u << mrt)) ||
@@ -2246,65 +2403,97 @@ static bool raster_primitive(DrawCtx *d, ScreenVertex v0, ScreenVertex v1,
         snprintf(d->err, d->err_len, "draw exceeds the raster pixel cap");
         return false;
     }
-    for (y = y0; y < y1; y++) {
-        for (x = x0; x < x1; x++) {
+    /*
+     * Pixel waves are built from aligned 2x2 quads, as on hardware: DPP
+     * quad_perm and implicit derivatives read the other lanes of a quad.
+     * Uncovered pixels of a partly covered quad become helper lanes
+     * (cover 0): they get extrapolated inputs, start outside EXEC (S_WQM
+     * re-enables them) and never write.
+     */
+    for (y = y0 & ~1u; y < y1; y += 2) {
+        for (x = x0 & ~1u; x < x1; x += 2) {
             bool early = !(d->st->db_shader_control & 1u) && !d->s_test;
-            float cx = (float)x + 0.5f, cy = (float)y + 0.5f;
-            float l[3], w[3], inv_w, sz[8] = { 0 };
-            uint32_t lane, sample, cover = 0;
+            uint32_t q, qcover[4] = { 0, 0, 0, 0 }, any = 0, ref = 4;
+            float ql[4][3], qinv[4], qsz[4][8];
 
-            for (sample = 0; sample < d->samples; sample++) {
-                float sx = (float)x + sample_pos[pattern][sample][0];
-                float sy = (float)y + sample_pos[pattern][sample][1];
-                float e0 = edge(&v1, &v2, sx, sy);
-                float e1 = edge(&v2, &v0, sx, sy);
-                float e2 = edge(&v0, &v1, sx, sy);
+            for (q = 0; q < 4u; q++) {
+                uint32_t px = x + (q & 1u), py = y + (q >> 1);
+                float cx = (float)px + 0.5f, cy = (float)py + 0.5f;
+                uint32_t sample, cover = 0;
 
-                if (rect) {
-                    if (sx < minx || sx >= maxx || sy < miny || sy >= maxy) {
+                memset(qsz[q], 0, sizeof(qsz[q]));
+                ql[q][0] = edge(&v1, &v2, cx, cy) / area;
+                ql[q][1] = edge(&v2, &v0, cx, cy) / area;
+                ql[q][2] = edge(&v0, &v1, cx, cy) / area;
+                qinv[q] = ql[q][0] * v0.inv_w + ql[q][1] * v1.inv_w +
+                          ql[q][2] * v2.inv_w;
+                if (px < x0 || px >= x1 || py < y0 || py >= y1) {
+                    continue;
+                }
+                for (sample = 0; sample < d->samples; sample++) {
+                    float sx = (float)px + sample_pos[pattern][sample][0];
+                    float sy = (float)py + sample_pos[pattern][sample][1];
+                    float e0 = edge(&v1, &v2, sx, sy);
+                    float e1 = edge(&v2, &v0, sx, sy);
+                    float e2 = edge(&v0, &v1, sx, sy);
+
+                    if (rect) {
+                        if (sx < minx || sx >= maxx || sy < miny || sy >= maxy) {
+                            continue;
+                        }
+                    } else if (e0 < 0.0f || e1 < 0.0f || e2 < 0.0f ||
+                               (e0 == 0.0f && !owns_edge(&v1, &v2)) ||
+                               (e1 == 0.0f && !owns_edge(&v2, &v0)) ||
+                               (e2 == 0.0f && !owns_edge(&v0, &v1))) {
                         continue;
                     }
-                } else if (e0 < 0.0f || e1 < 0.0f || e2 < 0.0f ||
-                           (e0 == 0.0f && !owns_edge(&v1, &v2)) ||
-                           (e1 == 0.0f && !owns_edge(&v2, &v0)) ||
-                           (e2 == 0.0f && !owns_edge(&v0, &v1))) {
-                    continue;
+                    qsz[q][sample] = d->z_clear ? clear_z
+                        : (e0 * v0.z + e1 * v1.z + e2 * v2.z) / area;
+                    if (early && !depth_test(d, sample, px, py, qsz[q][sample])) {
+                        continue;
+                    }
+                    cover |= 1u << sample;
                 }
-                sz[sample] = d->z_clear ? clear_z
-                    : (e0 * v0.z + e1 * v1.z + e2 * v2.z) / area;
-                if (early && !depth_test(d, sample, x, y, sz[sample])) {
-                    continue;
+                if (qinv[q] == 0.0f || !isfinite(qinv[q])) {
+                    cover = 0;
                 }
-                cover |= 1u << sample;
+                qcover[q] = cover;
+                any |= cover;
+                if (cover && ref == 4u) {
+                    ref = q;
+                }
             }
-            if (!cover) {
+            if (!any) {
                 continue;
             }
-            /* Attributes are interpolated at the pixel centre. */
-            l[0] = edge(&v1, &v2, cx, cy) / area;
-            l[1] = edge(&v2, &v0, cx, cy) / area;
-            l[2] = edge(&v0, &v1, cx, cy) / area;
-            inv_w = l[0] * v0.inv_w + l[1] * v1.inv_w + l[2] * v2.inv_w;
-            if (inv_w == 0.0f) {
-                continue;
+            if (d->n + 4u > d->wave_size && !flush_pixels(d)) {
+                return false;
             }
-            w[0] = l[0] * v0.inv_w / inv_w;
-            w[1] = l[1] * v1.inv_w / inv_w;
-            w[2] = l[2] * v2.inv_w / inv_w;
-            lane = d->n++;
-            d->px[lane] = (uint16_t)x;
-            d->py[lane] = (uint16_t)y;
-            d->cover[lane] = (uint8_t)cover;
-            d->pz[lane] = d->z_clear ? clear_z
-                          : l[0] * v0.z + l[1] * v1.z + l[2] * v2.z;
-            memcpy(d->sz[lane], sz, sizeof(sz[0]) * d->samples);
-            d->bary[lane][0] = w[1];
-            d->bary[lane][1] = w[2];
-            d->lbary[lane][0] = l[1];
-            d->lbary[lane][1] = l[2];
-            d->inv_w[lane] = inv_w;
-            if (d->ps) {
-                queue_attributes(d, v, provoking, w, lane);
+            for (q = 0; q < 4u; q++) {
+                float w[3], *l = ql[q], inv_w = qinv[q];
+                uint32_t lane = d->n++;
+
+                if (inv_w == 0.0f || !isfinite(inv_w)) {
+                    l = ql[ref];            /* degenerate helper: reuse a live lane */
+                    inv_w = qinv[ref];
+                }
+                w[0] = l[0] * v0.inv_w / inv_w;
+                w[1] = l[1] * v1.inv_w / inv_w;
+                w[2] = l[2] * v2.inv_w / inv_w;
+                d->px[lane] = (uint16_t)(x + (q & 1u));
+                d->py[lane] = (uint16_t)(y + (q >> 1));
+                d->cover[lane] = (uint8_t)qcover[q];
+                d->pz[lane] = d->z_clear ? clear_z
+                              : l[0] * v0.z + l[1] * v1.z + l[2] * v2.z;
+                memcpy(d->sz[lane], qsz[q], sizeof(qsz[q][0]) * d->samples);
+                d->bary[lane][0] = w[1];
+                d->bary[lane][1] = w[2];
+                d->lbary[lane][0] = l[1];
+                d->lbary[lane][1] = l[2];
+                d->inv_w[lane] = inv_w;
+                if (d->ps) {
+                    queue_attributes(d, v, provoking, w, lane);
+                }
             }
             if (d->n == d->wave_size && !flush_pixels(d)) {
                 return false;
@@ -2605,7 +2794,8 @@ static void warn_skipped_draw(const char *why)
 bool prospero_gpu_exec_draw(ProsperoGpuCp *cp, uint8_t vmid,
                             const CpPipelineState *st,
                             uint32_t index_count, bool has_index_buf,
-                            uint64_t index_addr, char *err, size_t err_len)
+                            uint64_t index_addr, const char **skip,
+                            char *err, size_t err_len)
 {
     uint32_t cb_mode = (st->cb_color_control >> 4) & 7u;
     uint32_t prim = st->vgt_prim_type & 0x3fu;
@@ -2646,17 +2836,21 @@ bool prospero_gpu_exec_draw(ProsperoGpuCp *cp, uint8_t vmid,
         : (prim != 4u && prim != 5u && prim != 6u && prim != 17u &&
            prim != 19u)) {
         warn_skipped_draw("point/line/adjacency primitives not implemented");
+        *skip = "unsupported-primitive";
         return true;
     }
     prospero_cp_vertex_stage(st, &stage);
     if (!stage.pgm_addr) {
         warn_skipped_draw("no vertex or primitive shader bound");
+        *skip = "missing-vertex-shader";
         return true;
     }
     if (index_count < 3u && !tess) {
+        *skip = "short-draw";
         return true;
     }
     if (!index_count) {
+        *skip = "zero-count";
         return true;
     }
 
@@ -2688,6 +2882,7 @@ bool prospero_gpu_exec_draw(ProsperoGpuCp *cp, uint8_t vmid,
     if (!d->color_mask && !d->z_write && !d->s_test && !d->s_clear) {
         /* Nothing observable except possible shader memory writes. */
         if (!st->ps_pgm_addr) {
+            *skip = "no-output";
             return true;
         }
     }
@@ -2699,6 +2894,7 @@ bool prospero_gpu_exec_draw(ProsperoGpuCp *cp, uint8_t vmid,
     }
     if (!prospero_cp_scissor(st, d->rt_w, d->rt_h, &d->sx0, &d->sy0,
                              &d->sx1, &d->sy1)) {
+        *skip = "empty-scissor";
         return true;
     }
 
@@ -2715,6 +2911,34 @@ bool prospero_gpu_exec_draw(ProsperoGpuCp *cp, uint8_t vmid,
         vs = get_program(cp, vmid, stage.pgm_addr, err, err_len);
         if (!vs) {
             return false;
+        }
+    }
+    if (!d->color_mask && !d->z_write && !d->s_test && !d->s_clear &&
+        (st->db_count_control & 1u) &&
+        !vs->writes_memory && !(ps && ps->writes_memory)) {
+        /*
+         * No target, no depth/stencil effect, occlusion counting disabled
+         * and no shader memory write: running the pixels could not change
+         * anything the guest can see. (The compositor issues such
+         * full-screen draws purely as GPU load.)
+         */
+        *skip = "no-effects";
+        return true;
+    }
+    if (!d->color_mask && !d->z_write && !d->s_test && !d->s_clear) {
+        static unsigned logged;
+
+        if (logged < 16u) {
+            logged++;
+            qemu_log_mask(LOG_UNIMP, "prospero-gpu: draw without targets kept:"
+                          " vs 0x%" PRIx64 "%s ps 0x%" PRIx64 "%s count 0x%x "
+                          "depth 0x%x z 0x%x cb mode %u target 0x%x shader 0x%x"
+                          " cb0 0x%" PRIx64 " idx %u\n", stage.pgm_addr,
+                          vs->writes_memory ? " stores" : "", st->ps_pgm_addr,
+                          ps && ps->writes_memory ? " stores" : "",
+                          st->db_count_control, st->db_depth_control,
+                          st->db_z_info, cb_mode, st->cb_target_mask,
+                          st->cb_shader_mask, st->cb[0].base, index_count);
         }
     }
     /* Sample count of the depth surface, else of the first colour target. */
@@ -2830,9 +3054,9 @@ static bool sw_backend_probe(void)
     return true;
 }
 
-static void sw_backend_flush(ProsperoGpuCp *cp)
+static bool sw_backend_flush(ProsperoGpuCp *cp)
 {
-    (void)cp;
+    return true; /* synchronous stores report errors during exec_draw */
 }
 
 const ProsperoGpuBackend prospero_gpu_sw_backend = {

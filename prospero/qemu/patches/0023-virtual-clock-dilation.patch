@@ -1,0 +1,101 @@
+cpu-timers: optional virtual clock dilation
+
+Multi-threaded TCG runs the 16-vCPU 07.00 guest at roughly 120 MIPS in
+total, while guest timeouts are calibrated for real hardware.  ShellCore's
+LncService keepAlive watchdog (SceShellCore 0x571910) sends SIGQUIT after
+60 s and raises 0xa0024402 after 70 s without a ShellUI heartbeat; ShellUI
+genuinely progresses (Mono init, mscorlib load) but needs more than 70 s of
+host time to reach its event loop.  icount would fix the ratio but does
+not boot this guest (AP bring-up triple fault under round-robin TCG).
+
+- PROSPERO_CLOCK_DILATION=N (default 1 = unchanged, 1..64): QEMU's virtual
+  clock and host-tick count advance at 1/N of host time while the VM runs.
+  The TSC (x-ps5lab-tsc-khz), APIC timer and HPET all derive from the
+  virtual clock, so the guest sees one consistent, slower timebase.
+
+--- a/system/cpu-timers.c
++++ b/system/cpu-timers.c
+@@ -40,11 +40,30 @@
+ 
+ /* clock and ticks */
+ 
++/*
++ * Clock dilation (PROSPERO_CLOCK_DILATION=N, default 1 = off): the virtual
++ * clock and the host-tick count advance at 1/N of host time while the VM
++ * runs.  A timing model in the spirit of icount for multi-threaded TCG:
++ * guest timeouts measure an amount of guest work closer to real hardware
++ * when TCG executes guest code N times slower than the real CPU.
++ */
++static int64_t clock_dilation = 1;
++
++static int64_t dilated_clock(void)
++{
++    return get_clock() / clock_dilation;
++}
++
++static int64_t dilated_host_ticks(void)
++{
++    return cpu_get_host_ticks() / clock_dilation;
++}
++
+ static int64_t cpu_get_ticks_locked(void)
+ {
+     int64_t ticks = timers_state.cpu_ticks_offset;
+     if (timers_state.cpu_ticks_enabled) {
+-        ticks += cpu_get_host_ticks();
++        ticks += dilated_host_ticks();
+     }
+ 
+     if (timers_state.cpu_ticks_prev > ticks) {
+@@ -77,7 +96,7 @@
+ 
+     time = timers_state.cpu_clock_offset;
+     if (timers_state.cpu_ticks_enabled) {
+-        time += get_clock();
++        time += dilated_clock();
+     }
+ 
+     return time;
+@@ -109,8 +128,8 @@
+     seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                        &timers_state.vm_clock_lock);
+     if (!timers_state.cpu_ticks_enabled) {
+-        timers_state.cpu_ticks_offset -= cpu_get_host_ticks();
+-        timers_state.cpu_clock_offset -= get_clock();
++        timers_state.cpu_ticks_offset -= dilated_host_ticks();
++        timers_state.cpu_clock_offset -= dilated_clock();
+         timers_state.cpu_ticks_enabled = 1;
+     }
+     seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+@@ -127,7 +146,7 @@
+     seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                        &timers_state.vm_clock_lock);
+     if (timers_state.cpu_ticks_enabled) {
+-        timers_state.cpu_ticks_offset += cpu_get_host_ticks();
++        timers_state.cpu_ticks_offset += dilated_host_ticks();
+         timers_state.cpu_clock_offset = cpu_get_clock_locked();
+         timers_state.cpu_ticks_enabled = 0;
+     }
+@@ -269,6 +288,22 @@
+ /* initialize timers state and the cpu throttle for convenience */
+ void cpu_timers_init(void)
+ {
++    const char *dilation = getenv("PROSPERO_CLOCK_DILATION");
++
++    if (dilation) {
++        int64_t n = g_ascii_strtoll(dilation, NULL, 10);
++
++        if (n >= 1 && n <= 64) {
++            clock_dilation = n;
++            if (n > 1) {
++                warn_report("virtual clock dilated: 1/%" PRId64
++                            " of host time", n);
++            }
++        } else {
++            error_report("PROSPERO_CLOCK_DILATION=%s ignored (1..64)",
++                         dilation);
++        }
++    }
+     seqlock_init(&timers_state.vm_clock_seqlock);
+     qemu_spin_init(&timers_state.vm_clock_lock);
+     vmstate_register(NULL, 0, &vmstate_timers, &timers_state);

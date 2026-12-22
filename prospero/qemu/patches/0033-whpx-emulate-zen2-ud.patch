@@ -1,0 +1,403 @@
+whpx: emulate the remaining Zen 2-only instructions on #UD
+
+With SHA-NI emulated (0032), the WHPX boot on an Intel Comet Lake host got
+to ShellUI, where SceBGLayerAudio executed EXTRQ (66 0f 78 c0 18 00, SSE4a).
+Intel has no SSE4a, so the instruction raised #UD, ShellUI got SIGILL twice
+and coredump.elf ran (run w217-d4-extrq).  TCG emulates SSE4a, so the boot
+diverged from TCG again.
+
+Instead of finding these one at a time, the #UD emulator now covers every
+user-visible Zen 2 instruction an Intel host lacks, with one shared
+prefix/REX/ModRM/SIB decoder (64-bit mode):
+  - SHA-NI (as in 0032);
+  - SSE4a: EXTRQ and INSERTQ (immediate and register forms), MOVNTSS and
+    MOVNTSD, with the TCG helper semantics (target/i386/ops_sse.h);
+  - CLZERO (zeroes the 64-byte line at RAX);
+  - MONITORX/MWAITX (no-ops, as allowed for MWAIT hints);
+  - RDPRU (ECX 0/1: MPERF/APERF read as the guest TSC, else 0).
+"[WHPX-ZEN] emulated <name>" logs the first use of each encoding;
+accel-stats reports "zen_emulated" (it replaces "sha_emulated").
+
+--- a/include/system/whpx-internal.h
++++ b/include/system/whpx-internal.h
+@@ -62,7 +62,7 @@
+     uint64_t stat_cpuid, stat_msr, stat_msr_unhandled, stat_ud,
+              stat_hypercall, stat_ud_reinjected, stat_amd_emulated,
+              stat_rdtsc, stat_mmio_simd, stat_mmio_gpr, stat_gp, stat_msr_gp_fixed,
+-             stat_mmio_mov, stat_sha_emulated;
++             stat_mmio_mov, stat_zen_emulated;
+ };
+ 
+ extern struct whpx_state whpx_global;
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -3467,50 +3467,72 @@
+     }
+ }
+ 
+-/* true: emulated (env updated, vcpu dirty); false: not a SHA-NI instruction. */
+-static bool whpx_emulate_sha(CPUState *cpu, CPUX86State *env,
+-                             const uint8_t *b, unsigned n)
++/*
++ * Operand decoding for the instructions emulated on #UD (64-bit mode only):
++ * legacy prefixes, REX, 0f / 0f 38 / 0f 3a maps, ModRM/SIB/disp and the
++ * effective address (RIP-relative resolved once the immediates are known).
++ */
++typedef struct WhpxUdInsn {
++    unsigned pfx;           /* 0, 0x66, 0xf2 or 0xf3 (last mandatory prefix) */
++    unsigned rex, map, op, mod, reg, rm, pos;
++    bool riprel;
++    uint64_t addr, seg;
++} WhpxUdInsn;
++
++static bool whpx_ud_decode(CPUX86State *env, const uint8_t *b, unsigned n,
++                           WhpxUdInsn *d)
+ {
+-    unsigned i = 0, rex = 0, op, mod, reg, rm, len;
+-    uint64_t addr = 0, seg = 0;
+-    bool is3a, riprel = false;
+-    uint8_t imm = 0;
+-    uint32_t a[4], s[4], d[4] = { 0 };
+-    int k;
++    unsigned i = 0;
+ 
++    memset(d, 0, sizeof(*d));
+     if (!(env->hflags & HF_CS64_MASK)) {
+         return false;
+     }
+     for (; i < n; i++) {
+         if (b[i] == 0x64) {
+-            seg = env->segs[R_FS].base;
++            d->seg = env->segs[R_FS].base;
+         } else if (b[i] == 0x65) {
+-            seg = env->segs[R_GS].base;
++            d->seg = env->segs[R_GS].base;
++        } else if (b[i] == 0x66 || b[i] == 0xf2 || b[i] == 0xf3) {
++            d->pfx = b[i];
++        } else if (b[i] == 0x67) {
++            return false;               /* 32-bit addressing: not handled */
+         } else if (b[i] != 0x2e && b[i] != 0x36 && b[i] != 0x3e &&
+                    b[i] != 0x26) {
+-            break;          /* 66/f2/f3/67: not the NP SHA forms */
++            break;
+         }
+     }
+     if (i < n && (b[i] & 0xf0) == 0x40) {
+-        rex = b[i++];
++        d->rex = b[i++];
+     }
+-    if (i + 3 > n || b[i] != 0x0f || (b[i + 1] != 0x38 && b[i + 1] != 0x3a)) {
++    if (i + 2 > n || b[i] != 0x0f) {
+         return false;
+     }
+-    is3a = b[i + 1] == 0x3a;
+-    op = b[i + 2];
+-    if (is3a ? op != 0xcc : (op < 0xc8 || op > 0xcd)) {
++    i++;
++    if (b[i] == 0x38 || b[i] == 0x3a) {
++        d->map = b[i] == 0x38 ? 2 : 3;
++        i++;
++    } else {
++        d->map = 1;
++    }
++    if (i + 1 > n) {
+         return false;
+     }
+-    i += 3;
++    d->op = b[i++];
++    if (d->map == 1 && d->op == 0x01) {
++        d->pos = i;                     /* group 7: ModRM is the opcode */
++        return i < n;
++    }
+     if (i >= n) {
+         return false;
+     }
+-    mod = b[i] >> 6;
+-    reg = ((b[i] >> 3) & 7) | ((rex & 4) << 1);
+-    rm = b[i] & 7;
++    d->mod = b[i] >> 6;
++    d->reg = ((b[i] >> 3) & 7) | ((d->rex & 4) << 1);
++    d->rm = (b[i] & 7) | (d->mod == 3 ? (d->rex & 1) << 3 : 0);
+     i++;
+-    if (mod != 3) {
++    if (d->mod != 3) {
++        unsigned rm = b[i - 1] & 7;
++
+         if (rm == 4) {
+             unsigned sib, idx, base;
+ 
+@@ -3518,74 +3540,190 @@
+                 return false;
+             }
+             sib = b[i++];
+-            idx = ((sib >> 3) & 7) | ((rex & 2) << 2);
+-            base = (sib & 7) | ((rex & 1) << 3);
++            idx = ((sib >> 3) & 7) | ((d->rex & 2) << 2);
++            base = (sib & 7) | ((d->rex & 1) << 3);
+             if (idx != 4) {
+-                addr = env->regs[idx] << (sib >> 6);
++                d->addr = env->regs[idx] << (sib >> 6);
+             }
+-            if ((sib & 7) == 5 && mod == 0) {
++            if ((sib & 7) == 5 && d->mod == 0) {
+                 int32_t disp;
+ 
+                 if (i + 4 > n) {
+                     return false;
+                 }
+                 memcpy(&disp, b + i, 4);
+-                addr += (int64_t)disp;
++                d->addr += (int64_t)disp;
+                 i += 4;
+             } else {
+-                addr += env->regs[base];
++                d->addr += env->regs[base];
+             }
+-        } else if (rm == 5 && mod == 0) {
+-            riprel = true;
++        } else if (rm == 5 && d->mod == 0) {
++            d->riprel = true;
+         } else {
+-            addr = env->regs[rm | ((rex & 1) << 3)];
++            d->addr = env->regs[rm | ((d->rex & 1) << 3)];
+         }
+-        if (mod == 1) {
++        if (d->mod == 1) {
+             if (i + 1 > n) {
+                 return false;
+             }
+-            addr += (int64_t)(int8_t)b[i++];
+-        } else if (mod == 2 || riprel) {
++            d->addr += (int64_t)(int8_t)b[i++];
++        } else if (d->mod == 2 || d->riprel) {
+             int32_t disp;
+ 
+             if (i + 4 > n) {
+                 return false;
+             }
+             memcpy(&disp, b + i, 4);
+-            addr += (int64_t)disp;
++            d->addr += (int64_t)disp;
+             i += 4;
+         }
+     }
+-    if (is3a) {
+-        if (i >= n) {
+-            return false;
+-        }
+-        imm = b[i++];
+-    }
+-    len = i;
+-    if (riprel) {
+-        addr += env->eip + len;
+-    }
+-    for (k = 0; k < 4; k++) {
+-        a[k] = env->xmm_regs[reg].ZMM_L(k);
++    d->pos = i;
++    return true;
++}
++
++/* Linear address of the memory operand once len (with immediates) is known. */
++static uint64_t whpx_ud_ea(CPUX86State *env, const WhpxUdInsn *d, unsigned len)
++{
++    return d->addr + d->seg + (d->riprel ? env->eip + len : 0);
++}
++
++static uint64_t whpx_extrq(uint64_t src, int shift, int len)
++{
++    uint64_t mask = len == 0 ? ~0ULL : (1ULL << len) - 1;
++
++    return (src >> shift) & mask;
++}
++
++static uint64_t whpx_insertq(uint64_t dest, uint64_t src, int shift, int len)
++{
++    uint64_t mask = len == 0 ? ~0ULL : (1ULL << len) - 1;
++
++    return (dest & ~(mask << shift)) | ((src & mask) << shift);
++}
++
++/*
++ * Zen 2 instructions that Intel hosts lack, emulated on #UD so that the guest
++ * behaves as under TCG: SHA-NI (see whpx_sha_compute), SSE4a (EXTRQ, INSERTQ,
++ * MOVNTSS, MOVNTSD), CLZERO, MONITORX/MWAITX (no-ops, like MWAIT hints) and
++ * RDPRU (MPERF/APERF from the guest TSC).  Returns a short name when the
++ * instruction was emulated (env updated, vcpu dirty), NULL otherwise.
++ */
++static const char *whpx_emulate_zen(CPUState *cpu, CPUX86State *env,
++                                    const uint8_t *b, unsigned n)
++{
++    WhpxUdInsn d;
++    const char *what = NULL;
++    unsigned len;
++    int k;
++
++    if (!whpx_ud_decode(env, b, n, &d)) {
++        return NULL;
+     }
+-    if (mod == 3) {
+-        unsigned r = rm | ((rex & 1) << 3);
++    len = d.pos;
++
++    if (d.map == 1 && d.op == 0x01) {                       /* group 7 */
++        uint8_t m = b[d.pos];
++
++        len = d.pos + 1;
++        switch (m) {
++        case 0xfa: what = "monitorx"; break;
++        case 0xfb: what = "mwaitx"; break;
++        case 0xfc: {                                        /* clzero */
++            static const uint8_t zero[64];
++
++            if (cpu_memory_rw_debug(cpu, env->regs[R_EAX] & ~63ULL,
++                                    (void *)zero, 64, true)) {
++                return NULL;
++            }
++            what = "clzero";
++            break;
++        }
++        case 0xfd: {                                        /* rdpru */
++            uint64_t v = env->regs[R_ECX] <= 1 ? whpx_qemu_tsc(env) : 0;
++
++            env->regs[R_EAX] = (uint32_t)v;
++            env->regs[R_EDX] = v >> 32;
++            what = "rdpru";
++            break;
++        }
++        default:
++            return NULL;
++        }
++    } else if (d.map == 1 && (d.op == 0x78 || d.op == 0x79) &&
++               (d.pfx == 0x66 || d.pfx == 0xf2) && d.mod == 3) {
++        ZMMReg *dst = &env->xmm_regs[d.reg], *src = &env->xmm_regs[d.rm];
+ 
++        if (d.op == 0x78) {                                 /* imm forms */
++            uint8_t ilen, iidx;
++
++            if (len + 2 > n || (d.pfx == 0x66 && (d.reg & 7) != 0)) {
++                return NULL;
++            }
++            ilen = b[len] & 63;
++            iidx = b[len + 1] & 63;
++            len += 2;
++            if (d.pfx == 0x66) {                            /* extrq xmm, i, i */
++                dst = &env->xmm_regs[d.rm];
++                dst->ZMM_Q(0) = whpx_extrq(dst->ZMM_Q(0), iidx, ilen);
++                what = "extrq";
++            } else {                                        /* insertq x, x, i, i */
++                dst->ZMM_Q(0) = whpx_insertq(dst->ZMM_Q(0), src->ZMM_Q(0),
++                                             iidx, ilen);
++                what = "insertq";
++            }
++        } else if (d.pfx == 0x66) {                         /* extrq xmm, xmm */
++            dst->ZMM_Q(0) = whpx_extrq(dst->ZMM_Q(0), src->ZMM_B(1) & 63,
++                                       src->ZMM_B(0) & 63);
++            what = "extrq";
++        } else {                                            /* insertq xmm, xmm */
++            dst->ZMM_Q(0) = whpx_insertq(dst->ZMM_Q(0), src->ZMM_Q(0),
++                                         src->ZMM_B(9) & 63, src->ZMM_B(8) & 63);
++            what = "insertq";
++        }
++    } else if (d.map == 1 && d.op == 0x2b && d.mod != 3 &&
++               (d.pfx == 0xf2 || d.pfx == 0xf3)) {          /* movntsd/movntss */
++        uint64_t v = env->xmm_regs[d.reg].ZMM_Q(0);
++
++        if (cpu_memory_rw_debug(cpu, whpx_ud_ea(env, &d, len), &v,
++                                d.pfx == 0xf2 ? 8 : 4, true)) {
++            return NULL;
++        }
++        what = d.pfx == 0xf2 ? "movntsd" : "movntss";
++    } else if (!d.pfx && ((d.map == 2 && d.op >= 0xc8 && d.op <= 0xcd) ||
++                          (d.map == 3 && d.op == 0xcc))) {  /* SHA-NI */
++        uint32_t a[4], s[4], r[4] = { 0 };
++        uint8_t imm = 0;
++
++        if (d.map == 3) {
++            if (len >= n) {
++                return NULL;
++            }
++            imm = b[len++];
++        }
+         for (k = 0; k < 4; k++) {
+-            s[k] = env->xmm_regs[r].ZMM_L(k);
++            a[k] = env->xmm_regs[d.reg].ZMM_L(k);
+         }
+-    } else if (cpu_memory_rw_debug(cpu, addr + seg, s, 16, false)) {
+-        return false;       /* not mapped: leave the #UD (logged) */
+-    }
+-    whpx_sha_compute(op, is3a, imm, env->xmm_regs[0].ZMM_L(0),
+-                     env->xmm_regs[0].ZMM_L(1), a, s, d);
+-    for (k = 0; k < 4; k++) {
+-        env->xmm_regs[reg].ZMM_L(k) = d[k];
++        if (d.mod == 3) {
++            for (k = 0; k < 4; k++) {
++                s[k] = env->xmm_regs[d.rm].ZMM_L(k);
++            }
++        } else if (cpu_memory_rw_debug(cpu, whpx_ud_ea(env, &d, len), s, 16,
++                                       false)) {
++            return NULL;
++        }
++        whpx_sha_compute(d.op, d.map == 3, imm, env->xmm_regs[0].ZMM_L(0),
++                         env->xmm_regs[0].ZMM_L(1), a, s, r);
++        for (k = 0; k < 4; k++) {
++            env->xmm_regs[d.reg].ZMM_L(k) = r[k];
++        }
++        what = "sha";
++    } else {
++        return NULL;
+     }
+     env->eip += len;
+     cpu->vcpu_dirty = true;
+-    return true;
++    return what;
+ }
+ 
+ static int whpx_handle_ud(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *ctx)
+@@ -3596,6 +3734,8 @@
+     CPUX86State *env = &x86_cpu->env;
+     uint8_t insn[16] = {};
+     unsigned n = MIN(e->InstructionByteCount, sizeof(insn));
++    const char *what;
++    uint64_t rip;
+ 
+     qatomic_inc(&whpx->stat_ud);
+     whpx_get_registers(cpu, WHPX_LEVEL_FULL_STATE);
+@@ -3624,12 +3764,16 @@
+         }
+     }
+ 
+-    if (whpx_emulate_sha(cpu, env, insn, n)) {
+-        qatomic_inc(&whpx->stat_sha_emulated);
++    rip = env->eip;
++    what = whpx_emulate_zen(cpu, env, insn, n);
++    if (what) {
++        qatomic_inc(&whpx->stat_zen_emulated);
+         if (qemu_loglevel_mask(LOG_UNIMP) &&
+             whpx_first_seen((3ULL << 62) | ldl_be_p(insn))) {
+-            qemu_log("[WHPX-SHA] emulated cpu %d bytes %02x %02x %02x %02x %02x\n",
+-                     cpu->cpu_index, insn[0], insn[1], insn[2], insn[3], insn[4]);
++            qemu_log("[WHPX-ZEN] emulated %s cpu %d rip 0x%" PRIx64
++                     " bytes %02x %02x %02x %02x %02x %02x\n", what,
++                     cpu->cpu_index, rip, insn[0], insn[1],
++                     insn[2], insn[3], insn[4], insn[5]);
+         }
+         return 0;
+     }
+@@ -3729,7 +3873,7 @@
+         PRIu64 ",\"amd_emulated\":%" PRIu64 ",\"rdtsc\":%" PRIu64
+         ",\"rdtsc_exit\":%s,\"gp\":%" PRIu64 ",\"msr_gp_fixed\":%" PRIu64
+         ",\"mmio_simd\":%" PRIu64 ",\"mmio_gpr\":%" PRIu64
+-        ",\"mmio_mov\":%" PRIu64 ",\"sha_emulated\":%" PRIu64 "}",
++        ",\"mmio_mov\":%" PRIu64 ",\"zen_emulated\":%" PRIu64 "}",
+         qatomic_read(&whpx->stat_cpuid), qatomic_read(&whpx->stat_msr),
+         qatomic_read(&whpx->stat_msr_unhandled), qatomic_read(&whpx->stat_ud),
+         qatomic_read(&whpx->stat_hypercall),
+@@ -3740,7 +3884,7 @@
+         qatomic_read(&whpx->stat_mmio_simd),
+         qatomic_read(&whpx->stat_mmio_gpr),
+         qatomic_read(&whpx->stat_mmio_mov),
+-        qatomic_read(&whpx->stat_sha_emulated));
++        qatomic_read(&whpx->stat_zen_emulated));
+     /* top 16 MSR exits, "w" = wrmsr */
+     {
+         bool used[WHPX_MSR_HIST] = {};

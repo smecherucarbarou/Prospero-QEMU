@@ -399,6 +399,15 @@ typedef struct VkBufferImageCopy {
     VkOffset3D imageOffset; VkExtent3D imageExtent;
 } VkBufferImageCopy;
 
+typedef struct VkImageBlit {
+    VkImageSubresourceLayers srcSubresource; VkOffset3D srcOffsets[2];
+    VkImageSubresourceLayers dstSubresource; VkOffset3D dstOffsets[2];
+} VkImageBlit;
+
+typedef struct VkBufferCopy {
+    VkDeviceSize srcOffset; VkDeviceSize dstOffset; VkDeviceSize size;
+} VkBufferCopy;
+
 typedef void *(*PFN_vkGetInstanceProcAddr)(VkInstance, const char *);
 typedef void *(*PFN_vkGetDeviceProcAddr)(VkDevice, const char *);
 typedef VkResult (*PFN_vkCreateInstance)(const VkInstanceCreateInfo *, const void *, VkInstance *);
@@ -426,6 +435,8 @@ typedef void (*PFN_vkCmdClearColorImage)(VkCommandBuffer, VkImage, int, const Vk
 typedef void (*PFN_vkCmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const void *, uint32_t, const void *, uint32_t, const VkImageMemoryBarrier *);
 typedef void (*PFN_vkCmdCopyBufferToImage)(VkCommandBuffer, VkBuffer, VkImage, int, uint32_t, const VkBufferImageCopy *);
 typedef void (*PFN_vkCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, int, VkBuffer, uint32_t, const VkBufferImageCopy *);
+typedef void (*PFN_vkCmdBlitImage)(VkCommandBuffer, VkImage, int, VkImage, int, uint32_t, const VkImageBlit *, int);
+typedef void (*PFN_vkCmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *);
 typedef VkResult (*PFN_vkQueueSubmit)(VkQueue, uint32_t, const VkSubmitInfo *, VkFence);
 typedef VkResult (*PFN_vkCreateFence)(VkDevice, const VkFenceCreateInfo *, const void *, VkFence *);
 typedef VkResult (*PFN_vkResetFences)(VkDevice, uint32_t, const VkFence *);

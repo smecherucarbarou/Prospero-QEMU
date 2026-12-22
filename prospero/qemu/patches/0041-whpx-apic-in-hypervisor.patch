@@ -1,0 +1,288 @@
+From: Prospero
+Subject: [PATCH] whpx: run the 13.20 kernel with the APICs in the hypervisor
+
+With kernel-irqchip=on Hyper-V owns the local APICs, so an IPI no longer ends
+in QEMU. Shell threads spent most of their time waiting for the kernel's IPI
+spin lock (run 289); ShellUI starts at 63 s instead of 161 s (run 297).
+
+- the APIC timer clock is 25 MHz / PROSPERO_CLOCK_DILATION
+- a CPU the board starts itself (VMMCALL 0x10), or that gets an NMI, leaves HLT
+- NMIs are injected in this mode too
+- an 8259 interrupt is delivered only if the guest's LVT0 takes ExtINT; the
+  firmware's IRQ0 vector is 8, which the kernel took for a double fault
+- physical destination 0xff is sent to every CPU by name; WHvRequestInterrupt
+  accepts it and delivers it to none
+- the state of an unexpected exit is logged; PROSPERO_CRASH_STACK=FILE keeps
+  the stack
+
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -2263,8 +2263,8 @@
+     uint8_t tpr;
+     WHV_X64_PENDING_INTERRUPTION_REGISTER new_int;
+     UINT32 reg_count = 0;
+-    WHV_REGISTER_VALUE reg_values[3];
+-    WHV_REGISTER_NAME reg_names[3];
++    WHV_REGISTER_VALUE reg_values[4];
++    WHV_REGISTER_NAME reg_names[4];
+ 
+     /*
+      * gdb single-step (SSTEP_NOIRQ) and the transparent step over a
+@@ -2294,6 +2294,9 @@
+             new_int.InterruptionType = WHvX64PendingNmi;
+             new_int.InterruptionPending = 1;
+             new_int.InterruptionVector = 2;
++            if (whpx_irqchip_in_kernel()) {
++                whpx_vcpu_kick_out_of_hlt(cpu);
++            }
+         }
+         if (cpu_test_interrupt(cpu, CPU_INTERRUPT_SMI)) {
+             cpu_reset_interrupt(cpu, CPU_INTERRUPT_SMI);
+@@ -2330,16 +2333,19 @@
+             }
+         }
+ 
+-        /* Setup interrupt state if new one was prepared */
+-        if (new_int.InterruptionPending) {
+-            reg_values[reg_count].PendingInterruption = new_int;
+-            reg_names[reg_count] = WHvRegisterPendingInterruption;
+-            reg_count += 1;
+-        }
+-    } else if (!no_irq && vcpu->ready_for_pic_interrupt &&
++    }
++
++    /* Setup interrupt state if new one was prepared */
++    if (new_int.InterruptionPending) {
++        reg_values[reg_count].PendingInterruption = new_int;
++        reg_names[reg_count] = WHvRegisterPendingInterruption;
++        reg_count += 1;
++    }
++
++    if (whpx_irqchip_in_kernel() && !no_irq && vcpu->ready_for_pic_interrupt &&
+                cpu_test_interrupt(cpu, CPU_INTERRUPT_HARD)) {
+         cpu_reset_interrupt(cpu, CPU_INTERRUPT_HARD);
+-        irq = cpu_get_pic_interrupt(env);
++        irq = whpx_apic_lint0_takes_extint(cpu) ? cpu_get_pic_interrupt(env) : -1;
+         if (irq >= 0) {
+             reg_names[reg_count] = WHvRegisterPendingEvent;
+             reg_values[reg_count].ExtIntEvent = (WHV_X64_PENDING_EXT_INT_EVENT)
+@@ -2412,8 +2418,7 @@
+ {
+     AccelCPUState *vcpu = cpu->accel;
+ 
+-    return !whpx_irqchip_in_kernel() &&
+-           whpx_apic_tpr_to_cr8(cpu_get_apic_tpr(X86_CPU(cpu)->apic_state)) ==
++    return whpx_apic_tpr_to_cr8(cpu_get_apic_tpr(X86_CPU(cpu)->apic_state)) ==
+            vcpu->tpr;
+ }
+ 
+@@ -3263,8 +3268,8 @@
+          * no IA32_TSC_DEADLINE MSR either: with the userspace APIC the
+          * guest gets one-shot/periodic APIC timers only, as under TCG.
+          */
+-        if (!whpx_irqchip_in_kernel()) {
+-            *c &= ~CPUID_EXT_TSC_DEADLINE_TIMER;
++        if (!whpx_irqchip_in_kernel() || whpx_global.tsc_khz) {
++            *c &= ~CPUID_EXT_TSC_DEADLINE_TIMER;    /* nor with a virtual TSC */
+         }
+         *d &= host[3];
+         break;
+@@ -4525,6 +4530,10 @@
+         if (cpu->vcpu_dirty) {
+             whpx_set_registers(cpu, WHPX_LEVEL_RUNTIME_STATE);
+             cpu->vcpu_dirty = false;
++            if (whpx_irqchip_in_kernel()) {
++                /* e.g. the board's "start this CPU" hypercall: HLT is over */
++                whpx_vcpu_kick_out_of_hlt(cpu);
++            }
+         }
+         whpx_apply_hw_breakpoints(cpu);
+         whpx_pbp_retry();
+@@ -4729,6 +4738,55 @@
+             error_report("WHPX: Unexpected VP exit code %d",
+                          vcpu->exit_ctx.ExitReason);
+             whpx_get_registers(cpu, WHPX_LEVEL_FULL_STATE);
++            {
++                CPUX86State *env = cpu_env(cpu);
++                WHV_REGISTER_VALUE pend = {}, act = {}, ist = {}, ev = {};
++
++                whpx_get_reg(cpu, WHvRegisterPendingInterruption, &pend);
++                whpx_get_reg(cpu, WHvRegisterInternalActivityState, &act);
++                whpx_get_reg(cpu, WHvRegisterInterruptState, &ist);
++                whpx_get_reg(cpu, WHvRegisterPendingEvent, &ev);
++                qemu_log("[WHPX-CRASH] cpu %d rip 0x%" PRIx64 " rsp 0x%" PRIx64
++                         " cs 0x%x efl 0x%x cr0 0x%x cr2 0x%" PRIx64 " cr3 0x%"
++                         PRIx64 " cr4 0x%x gs 0x%" PRIx64 " idt 0x%" PRIx64
++                         "/%x gdt 0x%" PRIx64 "/%x tr 0x%x 0x%" PRIx64
++                         " exit rip 0x%" PRIx64 " state 0x%x pending 0x%" PRIx64
++                         " activity 0x%" PRIx64 " irq 0x%" PRIx64 " event 0x%"
++                         PRIx64 " rax 0x%" PRIx64 " rcx 0x%" PRIx64 " rdi 0x%"
++                         PRIx64 "\n", cpu->cpu_index, (uint64_t)env->eip,
++                         (uint64_t)env->regs[R_ESP],
++                         (uint32_t)env->segs[R_CS].selector,
++                         (uint32_t)env->eflags, (uint32_t)env->cr[0],
++                         (uint64_t)env->cr[2], (uint64_t)env->cr[3],
++                         (uint32_t)env->cr[4], (uint64_t)env->segs[R_GS].base,
++                         (uint64_t)env->idt.base, env->idt.limit,
++                         (uint64_t)env->gdt.base, env->gdt.limit,
++                         (uint32_t)env->tr.selector, (uint64_t)env->tr.base,
++                         (uint64_t)vcpu->exit_ctx.VpContext.Rip,
++                         (uint32_t)vcpu->exit_ctx.VpContext.ExecutionState.AsUINT16,
++                         (uint64_t)pend.Reg64, (uint64_t)act.Reg64,
++                         (uint64_t)ist.Reg64, (uint64_t)ev.Reg64,
++                         (uint64_t)env->regs[R_EAX], (uint64_t)env->regs[R_ECX],
++                         (uint64_t)env->regs[R_EDI]);
++                if (getenv("PROSPERO_CRASH_STACK")) {
++                    FILE *f = fopen(getenv("PROSPERO_CRASH_STACK"), "wb");
++                    uint8_t page[4096];
++                    uint64_t at = env->regs[R_ESP] & ~0xfffull;
++
++                    for (int i = 0; f && i < 32; i++, at += 4096) {
++                        memset(page, 0, sizeof(page));
++                        cpu_memory_rw_debug(cpu, at, page, sizeof(page), false);
++                        fwrite(page, 1, sizeof(page), f);
++                    }
++                    if (f) {
++                        fclose(f);
++                    }
++                    qemu_log("[WHPX-CRASH] stack from 0x%" PRIx64
++                             " kernel gs 0x%" PRIx64 "\n",
++                             (uint64_t)env->regs[R_ESP] & ~0xfffull,
++                             (uint64_t)env->kernelgsbase);
++                }
++            }
+             bql_lock();
+             qemu_system_guest_panicked(cpu_get_crash_info(cpu));
+             bql_unlock();
+@@ -5144,6 +5202,26 @@
+             info_report("WHPX: partition TSC rate %u kHz", whpx->tsc_khz);
+         }
+     }
++    if (whpx_irqchip_in_kernel() && getenv("PROSPERO_CLOCK_DILATION")) {
++        /*
++         * The 13.20 kernel takes the APIC timer for a 25 MHz one. Hyper-V's
++         * APIC does not see the board's clock dilation: slow it down here.
++         */
++        int64_t dilation = atoll(getenv("PROSPERO_CLOCK_DILATION"));
++        UINT64 hz = 25000000 / (dilation > 0 ? dilation : 1);
++
++        hr = whp_dispatch.WHvSetPartitionProperty(
++                whpx->partition, WHvPartitionPropertyCodeInterruptClockFrequency,
++                &hz, sizeof(hz));
++        if (FAILED(hr)) {
++            error_report("WHPX: Failed to set the APIC timer clock, hr=%08lx",
++                         hr);
++            ret = -EINVAL;
++            goto error;
++        }
++        info_report("WHPX: APIC in the hypervisor, timer clock %" PRIu64 " Hz",
++                    (uint64_t)hz);
++    }
+     memset(&prop, 0, sizeof(WHV_PARTITION_PROPERTY));
+     prop.X64MsrExitBitmap.UnhandledMsrs = 1;
+     prop.X64MsrExitBitmap.ApicBaseMsrWrite = !whpx_irqchip_in_kernel();
+--- a/target/i386/whpx/whpx-apic.c
++++ b/target/i386/whpx/whpx-apic.c
+@@ -17,6 +17,7 @@
+ #include "hw/i386/apic-msidef.h"
+ #include "hw/pci/msi.h"
+ #include "system/hw_accel.h"
++#include "qemu/log.h"
+ #include "system/whpx.h"
+ #include "system/whpx-internal.h"
+ 
+@@ -173,6 +174,27 @@
+     whpx_get_apic_state(s, &kapic);
+ }
+ 
++/*
++ * With the APIC in the hypervisor the 8259's output reaches the CPU without
++ * passing LVT0, so the mask the guest put there has to be applied by us: an
++ * unmasked 8254 tick on a PIC left at the firmware's vectors is vector 8,
++ * which a kernel takes for a double fault.
++ */
++bool whpx_apic_lint0_takes_extint(CPUState *cpu)
++{
++    struct whpx_lapic_state kapic;
++    uint32_t lvt0;
++    HRESULT hr = whp_dispatch.WHvGetVirtualProcessorInterruptControllerState2(
++        whpx_global.partition, cpu->cpu_index, &kapic, sizeof(kapic), NULL);
++
++    if (FAILED(hr)) {
++        warn_report_once("WHPX: cannot read LVT0, hr=%08lx", hr);
++        return true;
++    }
++    lvt0 = kapic.fields[0x32 + APIC_LVT_LINT0].data;
++    return !(lvt0 & APIC_LVT_MASKED) && ((lvt0 >> 8) & 7) == APIC_DM_EXTINT;
++}
++
+ static void whpx_apic_post_load(APICCommonState *s)
+ {
+     run_on_cpu(CPU(s->cpu), whpx_apic_put, RUN_ON_CPU_HOST_PTR(s));
+@@ -192,6 +214,23 @@
+     uint8_t trigger_mode = (data >> MSI_DATA_TRIGGER_SHIFT) & 0x1;
+     uint8_t delivery = (data >> MSI_DATA_DELIVERY_MODE_SHIFT) & 0x7;
+ 
++    {
++        /* One line for each different message, at most 256 of them. */
++        static uint64_t seen[256];
++        uint64_t key = (addr & 0xfffff) << 32 | data;
++        int i = 0;
++
++        while (i < 256 && seen[i] && seen[i] != (key | 1ull << 63)) {
++            i++;
++        }
++        if (i < 256 && !seen[i]) {
++            seen[i] = key | 1ull << 63;
++            qemu_log("[WHPX-MSI] addr 0x%" PRIx64 " data 0x%x dest %d "
++                     "%s vector 0x%x delivery %d trigger %d\n", addr, data,
++                     dest, dest_mode ? "logical" : "physical", vector,
++                     delivery, trigger_mode);
++        }
++    }
+     if (vector == 0) {
+         warn_report("Ignoring request for interrupt vector 0");
+         return;
+@@ -210,8 +249,30 @@
+         .Vector = vector,
+         .Destination = dest,
+     };
+-    HRESULT hr = whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
+-                     &interrupt, sizeof(interrupt));
++    HRESULT hr = S_OK;
++
++    if (!dest_mode && dest == 0xff) {
++        /*
++         * Physical destination 0xff is every CPU. WHvRequestInterrupt takes
++         * the request and delivers it to none, so name them one by one.
++         */
++        CPUState *cs;
++
++        CPU_FOREACH(cs) {
++            HRESULT one;
++
++            interrupt.Destination = X86_CPU(cs)->apic_id;
++            one = whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
++                                                   &interrupt,
++                                                   sizeof(interrupt));
++            if (FAILED(one)) {
++                hr = one;
++            }
++        }
++    } else {
++        hr = whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
++                                              &interrupt, sizeof(interrupt));
++    }
+     if (FAILED(hr)) {
+         fprintf(stderr, "whpx: injection failed, MSI (%llx, %x) delivery: %d, "
+                 "dest_mode: %d, trigger mode: %d, vector: %d, lost (%08lx)\n",
+--- a/include/system/whpx-internal.h
++++ b/include/system/whpx-internal.h
+@@ -67,6 +67,7 @@
+ 
+ extern struct whpx_state whpx_global;
+ void whpx_apic_get(APICCommonState *s);
++bool whpx_apic_lint0_takes_extint(CPUState *cpu);
+ 
+ #define WHV_E_UNKNOWN_CAPABILITY 0x80370300L
+ 

@@ -3,7 +3,7 @@
  * and GLib. The checks are geometric: counts, full coverage of the domain and
  * consistent winding. They do not claim hardware-identical connectivity.
  *
- * Not yet compiled or executed, and not registered in tests/unit/meson.build.
+ * Built and run by scripts/run-unit-tests.py, not by meson.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"

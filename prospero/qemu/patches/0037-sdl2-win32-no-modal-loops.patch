@@ -1,0 +1,168 @@
+Move, size and close the SDL window without the modal loops of Windows, which
+stop the main loop with the BQL held (run-272: 13.5 s, orbis_audiod killed).
+
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -109,6 +109,11 @@
+     }
+ }
+ 
++#ifdef _WIN32
++#include "SDL_syswm.h"
++#include "sdl2-win32.c.inc"
++#endif
++
+ void sdl2_window_create(struct sdl2_console *scon)
+ {
+     int flags = 0;
+@@ -137,6 +142,16 @@
+     scon->real_window = SDL_CreateWindow("", SDL_WINDOWPOS_CENTERED,
+                                          SDL_WINDOWPOS_CENTERED,
+                                          w, h, flags);
++#ifdef _WIN32
++    if (scon->real_window) {
++        SDL_SysWMinfo wm;
++
++        SDL_VERSION(&wm.version);
++        if (SDL_GetWindowWMInfo(scon->real_window, &wm)) {
++            sdl2_win32_no_modal_loops(wm.info.win.window);
++        }
++    }
++#endif
+     if (!scon->hidden) {
+         /* Started from a background launcher, the window opens unfocused. */
+         SDL_SetWindowAlwaysOnTop(scon->real_window, SDL_TRUE);
+--- /dev/null
++++ b/ui/sdl2-win32.c.inc
+@@ -0,0 +1,131 @@
++/*
++ * Keep Windows from running its own message loop inside SDL_PollEvent().
++ *
++ * DefWindowProc() does not return while the user holds the title bar, a sizing
++ * edge, a caption button or an open system menu. The main loop polls SDL with
++ * the BQL held, so the guest stands still for that long; a PS5 daemon that
++ * waits for a device then gets killed. Moving, sizing and the caption buttons
++ * are done here from ordinary messages, and the system menu stays closed.
++ */
++static struct {
++    WNDPROC next;
++    WPARAM hit;                 /* what is held, 0 = nothing */
++    POINT from;
++    RECT rect;
++} sdl2_nc;
++
++static bool sdl2_nc_is_sizing(WPARAM hit)
++{
++    return hit >= HTLEFT && hit <= HTBOTTOMRIGHT;
++}
++
++static void sdl2_nc_drag(HWND hwnd)
++{
++    RECT r = sdl2_nc.rect;
++    WPARAM hit = sdl2_nc.hit;
++    POINT p;
++    LONG dx, dy;
++
++    if (!GetCursorPos(&p)) {
++        return;
++    }
++    dx = p.x - sdl2_nc.from.x;
++    dy = p.y - sdl2_nc.from.y;
++    if (hit == HTCAPTION) {
++        SetWindowPos(hwnd, NULL, r.left + dx, r.top + dy, 0, 0,
++                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
++        return;
++    }
++    if (hit == HTLEFT || hit == HTTOPLEFT || hit == HTBOTTOMLEFT) {
++        r.left = MIN(r.left + dx, r.right - 200);
++    }
++    if (hit == HTRIGHT || hit == HTTOPRIGHT || hit == HTBOTTOMRIGHT) {
++        r.right = MAX(r.right + dx, r.left + 200);
++    }
++    if (hit == HTTOP || hit == HTTOPLEFT || hit == HTTOPRIGHT) {
++        r.top = MIN(r.top + dy, r.bottom - 150);
++    }
++    if (hit == HTBOTTOM || hit == HTBOTTOMLEFT || hit == HTBOTTOMRIGHT) {
++        r.bottom = MAX(r.bottom + dy, r.top + 150);
++    }
++    SetWindowPos(hwnd, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top,
++                 SWP_NOZORDER | SWP_NOACTIVATE);
++}
++
++static LRESULT CALLBACK sdl2_nc_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
++{
++    WNDPROC next = sdl2_nc.next;
++
++    switch (msg) {
++    case WM_NCLBUTTONDOWN:
++        sdl2_nc.hit = 0;
++        if (wp == HTCAPTION || sdl2_nc_is_sizing(wp)) {
++            if (!IsZoomed(hwnd) && GetCursorPos(&sdl2_nc.from) &&
++                GetWindowRect(hwnd, &sdl2_nc.rect)) {
++                SetCapture(hwnd);
++                sdl2_nc.hit = wp;       /* after SetCapture's own message */
++            }
++            return 0;
++        }
++        if (wp == HTMINBUTTON || wp == HTMAXBUTTON || wp == HTCLOSE) {
++            sdl2_nc.hit = wp;
++            return 0;
++        }
++        if (wp == HTSYSMENU) {
++            return 0;
++        }
++        break;
++    case WM_NCLBUTTONUP: {
++        WPARAM hit = sdl2_nc.hit;
++
++        sdl2_nc.hit = 0;
++        if (hit && hit == wp) {
++            WPARAM cmd = hit == HTCLOSE ? SC_CLOSE :
++                         hit == HTMINBUTTON ? SC_MINIMIZE :
++                         IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE;
++
++            if (hit == HTCLOSE || hit == HTMINBUTTON || hit == HTMAXBUTTON) {
++                PostMessage(hwnd, WM_SYSCOMMAND, cmd, lp);
++            }
++            return 0;
++        }
++        break;
++    }
++    case WM_MOUSEMOVE:
++        if (sdl2_nc.hit == HTCAPTION || sdl2_nc_is_sizing(sdl2_nc.hit)) {
++            sdl2_nc_drag(hwnd);
++            return 0;
++        }
++        break;
++    case WM_LBUTTONUP:
++        if (sdl2_nc.hit == HTCAPTION || sdl2_nc_is_sizing(sdl2_nc.hit)) {
++            sdl2_nc.hit = 0;
++            ReleaseCapture();
++            return 0;
++        }
++        break;
++    case WM_CAPTURECHANGED:
++        sdl2_nc.hit = 0;
++        break;
++    case WM_NCRBUTTONDOWN:
++    case WM_NCRBUTTONUP:
++        return 0;
++    case WM_SYSCOMMAND:
++        switch (wp & 0xfff0) {
++        case SC_MOVE:
++        case SC_SIZE:
++        case SC_KEYMENU:
++        case SC_MOUSEMENU:
++            return 0;
++        }
++        break;
++    }
++    return CallWindowProc(next, hwnd, msg, wp, lp);
++}
++
++static void sdl2_win32_no_modal_loops(HWND hwnd)
++{
++    sdl2_nc.hit = 0;
++    sdl2_nc.next = (WNDPROC)SetWindowLongPtr(hwnd, GWLP_WNDPROC,
++                                             (LONG_PTR)sdl2_nc_proc);
++}

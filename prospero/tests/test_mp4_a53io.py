@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Focused qtest regression suite for Prospero MP4 / A53IO hardware model.
 
 Exercises the live Prospero machine's MP4 PCI function (20:00.5, 1022:13ef)
@@ -131,7 +132,9 @@ class QTest:
             pass
 
 
-class TestMp4A53Io(unittest.TestCase):
+class A53IoFixture(unittest.TestCase):
+    read_only = False
+
     def setUp(self):
         qemu = QEMU or str(ROOT / 'build' / 'prospero-qemu' / 'out' / 'qemu-system-x86_64.exe')
         if not Path(qemu).exists():
@@ -154,7 +157,9 @@ class TestMp4A53Io(unittest.TestCase):
                 struct.pack_into('<II', buf, off + p, blk, p)
         self.disk.write_bytes(buf)
         self.disk_initial = bytes(buf)
+        self._start(qemu, self.disk)
 
+    def _start(self, qemu, disk):
         port = free_port()
         qmp_port = free_port()
         pc_bios = Path(qemu).parent / 'pc-bios'
@@ -169,7 +174,8 @@ class TestMp4A53Io(unittest.TestCase):
             '-display', 'none',
             '-no-user-config',
             '-S',
-            '-drive', f'if=none,id=a53io-ssd,format=raw,file={self.disk}',
+            '-drive', f'if=none,id=a53io-ssd,format=raw,file={str(disk).replace(",", ",,")}' +
+                      (',readonly=on' if self.read_only else ''),
             '-qtest', f'tcp:127.0.0.1:{port},server=on',
             '-qtest-log', 'none',
             '-qmp', f'tcp:127.0.0.1:{qmp_port},server=on,wait=off',
@@ -177,13 +183,19 @@ class TestMp4A53Io(unittest.TestCase):
         self.proc = subprocess.Popen(
             argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        self.qt = QTest(port)
-        self.qmp = Qmp(qmp_port)
-        self._init_mp4_pci()
+        try:
+            self.qt = QTest(port)
+            self.qmp = Qmp(qmp_port)
+            self._init_mp4_pci()
+        except Exception:
+            self.tearDown()
+            raise
 
     def tearDown(self):
-        self.qmp.sock.close()
-        self.qt.close()
+        if hasattr(self, 'qmp'):
+            self.qmp.sock.close()
+        if hasattr(self, 'qt'):
+            self.qt.close()
         self.proc.terminate()
         try:
             self.proc.wait(timeout=5)
@@ -305,6 +317,38 @@ class TestMp4A53Io(unittest.TestCase):
         self.qt.writel(MP4_BAR2 + MP4_MBX_BASE + (mbx_reg << 12), wp)
         return wp
 
+
+class ReadOnlyA53IoFixture(A53IoFixture):
+    read_only = True
+
+
+class TestReadOnlyA53Io(ReadOnlyA53IoFixture):
+    def test_linear_media_attach_does_not_invent_ftl_geometry(self):
+        self._setup_a53io_rings()
+        self._submit_iring(IRING0_PA, 1, 'iring0_wp', [0xd1])
+        self.assertEqual(self._read_oring_entry(1)[0] & 7, 0)
+        poison = bytes(range(16))
+        self.qt.memwrite(DMA_READ_PA, poison)
+        self._submit_iring(IRING0_PA, 1, 'iring0_wp', [0x2e0, DMA_READ_PA, 0])
+        status, op, count = self._read_oring_entry(2)
+        self.assertEqual((status & 7, op & 127, count), (1, 0x60, 0))
+        self.assertEqual(self.qt.memread(DMA_READ_PA, 16), poison)
+
+    def test_read_only_backend_delivers_data_and_rejects_writes(self):
+        self._setup_a53io_rings()
+        self._submit_iring(IRING2_PA, 2, 'iring2_wp', [0x310, DMA_READ_PA, 0, 100])
+        qw0, dw2, count = self._read_oring_entry(1)
+        self.assertEqual((qw0 & 7, qw0 >> 32, dw2 & 127, count),
+                         (0, 100, 0x10, A53IO_BLOCK_SIZE))
+        self.assertEqual(self.qt.memread(DMA_READ_PA, count), self.disk_initial[:count])
+        self.qt.memwrite(DMA_WRITE_PA, bytes(count))
+        self._submit_iring(IRING2_PA, 2, 'iring2_wp', [0x350, DMA_WRITE_PA, 0, 101])
+        qw0, dw2, count = self._read_oring_entry(2)
+        self.assertEqual((qw0 & 7, qw0 >> 32, dw2 & 127, count), (1, 101, 0x50, 0))
+        self.assertEqual(self.disk.read_bytes(), self.disk_initial)
+
+
+class TestMp4A53Io(A53IoFixture):
     def test_1_mp4_boot_handshake_msi_vec0(self):
         self.assertEqual(self.qt.readl(MP4_BAR2 + MP4_STATUS), 0x10110000)
         self.qt.writel(MP4_BAR2 + MP4_PARAM_IOVA, 0x10000)
@@ -474,6 +518,155 @@ class TestMp4A53Io(unittest.TestCase):
         with self.disk.open('rb') as f:
             f.seek((DISK_BLOCKS - 1) * A53IO_BLOCK_SIZE)
             self.assertEqual(f.read(A53IO_BLOCK_SIZE), payload)
+
+    def test_9_a53io_nsid1_unreserve_completes(self):
+        # Run 181: opcode 0x59 (BFS nsid1 unreserve) completes with success,
+        # echoes the cmd[3] tag, leaves the ring running and the media intact.
+        self._setup_a53io_rings()
+        self._submit_iring(IRING2_PA, 2, 'iring2_wp',
+                           [0x59 | (3 << 8), 0xfbff6, 0xfbffe, 0x46100000])
+        qw0, dw2, dw3 = self._read_oring_entry(1)
+        self.assertEqual((qw0 & 7, qw0 >> 32, dw2 & 0x7f, dw3), (0, 0x46100000, 0x59, 0))
+        self.assertEqual(self.qt.readl(IRING2_PTR_PA) & 0x80000000, 0)
+        self.qt.memwrite(DMA_READ_PA, bytes(A53IO_BLOCK_SIZE))
+        self._submit_iring(IRING2_PA, 2, 'iring2_wp',
+                           [0x10 | (3 << 8), DMA_READ_PA, 1, 0x46100001])
+        qw0, dw2, dw3 = self._read_oring_entry(2)
+        self.assertEqual((qw0 & 7, qw0 >> 32, dw3), (0, 0x46100001, A53IO_BLOCK_SIZE))
+        self.assertEqual(self.qt.memread(DMA_READ_PA, A53IO_BLOCK_SIZE),
+                         self.disk_initial[A53IO_BLOCK_SIZE:2 * A53IO_BLOCK_SIZE])
+
+    def test_10_a53io_nsid1_reserve_ranges_completes(self):
+        # Run 183: opcode 0x58 (BFS nsid1 reserve_ranges, w1/w2 = range-list
+        # IOVA) completes like 0x59, echoing tag cmd[3].
+        self._setup_a53io_rings()
+        self._submit_iring(IRING2_PA, 2, 'iring2_wp',
+                           [0x58 | (3 << 8), 0x01003000, 0, 0x37])
+        qw0, dw2, dw3 = self._read_oring_entry(1)
+        self.assertEqual((qw0 & 7, qw0 >> 32, dw2 & 0x7f, dw3), (0, 0x37, 0x58, 0))
+        self.assertEqual(self.qt.readl(IRING2_PTR_PA) & 0x80000000, 0)
+
+    def test_8_a53io_6word_read_and_write(self):
+        self._setup_a53io_rings()
+        # 6-word read (opc 0x12): cmd[5] is tag (0x34), NOT block count; must
+        # transfer exactly 1 block (64 KiB) without overwriting adjacent RAM.
+        guard_pa = DMA_READ_PA + A53IO_BLOCK_SIZE
+        self.qt.memwrite(DMA_READ_PA, bytes(A53IO_BLOCK_SIZE))
+        self.qt.memwrite(guard_pa, b'\x7e' * 64)
+        self._submit_iring(
+            IRING2_PA, 2, 'iring2_wp',
+            [0x12 | (5 << 8), DMA_READ_PA, 0, 4, 4, 0x34],
+        )
+        qw0, dw2, dw3 = self._read_oring_entry(1)
+        self.assertEqual((qw0 & 7, qw0 >> 32, dw2 & 0x7f, dw3),
+                         (0, 0x34, 0x12, A53IO_BLOCK_SIZE))
+        exp = self.disk_initial[4 * A53IO_BLOCK_SIZE:5 * A53IO_BLOCK_SIZE]
+        self.assertEqual(self.qt.memread(DMA_READ_PA, A53IO_BLOCK_SIZE), exp)
+        self.assertEqual(self.qt.memread(guard_pa, 64), b'\x7e' * 64)
+
+        # 6-word write (opc 0x52): block 6 with tag 0x55
+        payload = bytearray(A53IO_BLOCK_SIZE)
+        for off in range(0, A53IO_BLOCK_SIZE, 16):
+            struct.pack_into('<IIII', payload, off, 0xcafebabe, off, 0x12345678, off ^ 0x55aa)
+        self.qt.memwrite(DMA_WRITE_PA, bytes(payload))
+        self._submit_iring(
+            IRING2_PA, 2, 'iring2_wp',
+            [0x52 | (5 << 8), DMA_WRITE_PA, 0, 6, 6, 0x55],
+        )
+        qw0, dw2, dw3 = self._read_oring_entry(2)
+        self.assertEqual((qw0 & 7, qw0 >> 32, dw2 & 0x7f, dw3),
+                         (0, 0x55, 0x52, A53IO_BLOCK_SIZE))
+
+        # Read back block 6 via opc 0x12
+        self.qt.memwrite(DMA_READ_PA, bytes(A53IO_BLOCK_SIZE))
+        self._submit_iring(
+            IRING2_PA, 2, 'iring2_wp',
+            [0x12 | (5 << 8), DMA_READ_PA, 0, 6, 6, 0x56],
+        )
+        qw0, dw2, dw3 = self._read_oring_entry(3)
+        self.assertEqual((qw0 & 7, qw0 >> 32, dw2 & 0x7f, dw3),
+                         (0, 0x56, 0x12, A53IO_BLOCK_SIZE))
+        self.assertEqual(self.qt.memread(DMA_READ_PA, A53IO_BLOCK_SIZE), bytes(payload))
+
+        # Reject short 6-word command (nwords < 6)
+        self._submit_iring(IRING2_PA, 2, 'iring2_wp', [0x12 | (3 << 8), DMA_READ_PA, 0, 0])
+        qw0, dw2, dw3 = self._read_oring_entry(4)
+        self.assertEqual((qw0 & 7, dw2 & 0x7f, dw3), (1, 0x12, 0))
+
+
+
+class AsyncTransfers:
+    """The same protocol with transfers that complete later."""
+
+    def _start(self, qemu, disk):
+        os.environ['PROSPERO_A53IO_ASYNC'] = '1'
+        try:
+            super()._start(qemu, disk)
+        finally:
+            del os.environ['PROSPERO_A53IO_ASYNC']
+
+    def _wait_wp(self, wp, timeout=5):
+        end = time.monotonic() + timeout
+        while self._read_oring_wp() < wp and time.monotonic() < end:
+            time.sleep(0.002)
+        return self._read_oring_wp()
+
+    def _submit_iring(self, ring_pa, mbx_reg, wp_attr, words):
+        before = self._read_oring_wp()
+        r = super()._submit_iring(ring_pa, mbx_reg, wp_attr, words)
+        self._wait_wp(before + 1, 0.5)
+        return r
+
+
+class TestReadOnlyA53IoAsync(AsyncTransfers, TestReadOnlyA53Io):
+    pass
+
+
+class TestMp4A53IoAsync(AsyncTransfers, TestMp4A53Io):
+    def test_20_many_transfers_in_flight(self):
+        self._setup_a53io_rings()
+        words = []
+        for i in range(24):
+            words += [0x310, DMA_READ_PA + i * A53IO_BLOCK_SIZE, i, 0x700 + i]
+        self._submit_iring(IRING2_PA, 2, 'iring2_wp', words)
+        self.assertEqual(self._wait_wp(25), 25)
+        tags = set()
+        for i in range(24):
+            qw0, dw2, count = self._read_oring_entry(1 + i)
+            self.assertEqual((qw0 & 7, dw2 & 0x7f, count),
+                             (0, 0x10, A53IO_BLOCK_SIZE))
+            tag = qw0 >> 32
+            self.assertEqual((qw0 >> 16) & 0xffff, 4 * (tag - 0x700))
+            tags.add(tag)
+        self.assertEqual(tags, {0x700 + i for i in range(24)})
+        self.assertEqual(self.qt.memread(DMA_READ_PA, 24 * A53IO_BLOCK_SIZE),
+                         self.disk_initial[:24 * A53IO_BLOCK_SIZE])
+
+    def test_21_error_comes_after_the_transfers_before_it(self):
+        self._setup_a53io_rings()
+        words = []
+        for i in range(8):
+            words += [0x310, DMA_READ_PA, i, 0x800 + i]
+        self._submit_iring(IRING2_PA, 2, 'iring2_wp',
+                           words + [0x310, DMA_READ_PA, 999, 0x8ff])
+        self.assertEqual(self._wait_wp(10), 10)
+        self.assertTrue(all(self._read_oring_entry(1 + i)[0] & 7 == 0
+                            for i in range(8)))
+        qw0, _, _ = self._read_oring_entry(9)
+        self.assertEqual((qw0 & 7, qw0 >> 32), (1, 0x8ff))
+        self.assertEqual(self.qt.readl(IRING2_PTR_PA), 0xc0000000 | 36)
+
+    def test_22_reset_with_transfers_in_flight(self):
+        self._setup_a53io_rings()
+        words = []
+        for i in range(16):
+            words += [0x310, DMA_READ_PA, i, 0x900 + i]
+        A53IoFixture._submit_iring(self, IRING2_PA, 2, 'iring2_wp', words)
+        self.qmp.cmd('system_reset')
+        self._init_mp4_pci()
+        wp = self._read_oring_wp()
+        time.sleep(0.2)
+        self.assertEqual(self._read_oring_wp(), wp, 'completion after reset')
 
 
 if __name__ == '__main__':

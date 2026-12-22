@@ -1,0 +1,27 @@
+nvme: restore the count of interrupt-enabled nonempty completion queues
+
+The Prospero migration stream carries each CQ's head, tail and interrupt
+enable bit as well as the PCI interrupt state. Recreate cq_pending before
+the guest acknowledges a completion. Otherwise the first ACK decrements
+an unset count and legacy INTx stays asserted after the queue is empty.
+
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -9781,6 +9781,7 @@ bool nvme_mig_post_load(void *opaque, int version_id, Error **errp)
+             QTAILQ_INSERT_TAIL(&n->aer_queue, ev, entry);
+             n->aer_queued++;
+         }
++        n->cq_pending = 0;
+         for (i = 0; i < h.ncq; i++) {
+             NvmeMigCq m;
+             NvmeCQueue *cq;
+@@ -9796,6 +9797,9 @@ bool nvme_mig_post_load(void *opaque, int version_id, Error **errp)
+             cq->head = m.head;
+             cq->tail = m.tail;
+             cq->phase = m.phase;
++            if (cq->irq_enabled && cq->head != cq->tail) {
++                n->cq_pending++;
++            }
+         }
+         for (i = 0; i < h.nsq; i++) {
+             NvmeMigSq m;

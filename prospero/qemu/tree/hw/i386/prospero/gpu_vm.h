@@ -32,8 +32,10 @@ static inline bool prospero_gpuvm_entry(uint64_t address, uint64_t *entry)
     return *entry & 1;
 }
 
-static inline bool prospero_gpuvm_system_lookup(uint64_t root, uint64_t address,
-                                                bool write, uint64_t *bus)
+static inline bool prospero_gpuvm_system_lookup_leaf(uint64_t root,
+                                                     uint64_t address,
+                                                     bool write, uint64_t *bus,
+                                                     uint64_t *leaf)
 {
     uint64_t entry = root, table, size;
     unsigned bfs;
@@ -101,7 +103,16 @@ static inline bool prospero_gpuvm_system_lookup(uint64_t root, uint64_t address,
     }
     *bus = (entry & PROSPERO_GPU_PAGE_ADDRESS & ~(size - 1)) |
            (address & (size - 1));
+    *leaf = size;               /* bytes this entry maps contiguously */
     return true;
+}
+
+static inline bool prospero_gpuvm_system_lookup(uint64_t root, uint64_t address,
+                                                bool write, uint64_t *bus)
+{
+    uint64_t leaf;
+
+    return prospero_gpuvm_system_lookup_leaf(root, address, write, bus, &leaf);
 }
 
 #endif

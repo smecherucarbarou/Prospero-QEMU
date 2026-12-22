@@ -22,10 +22,11 @@
  *
  * Resource interface (descriptor set RdnaSpirvOptions.set):
  *   binding 0        uniform block, RDNA_SPIRV_UBO_DWORDS dwords
- *   binding 1..8     storage buffers (RdnaSpirvBuffer)
- *   binding 9..16    combined image samplers (RdnaSpirvImage)
- *   binding 17       status storage buffer; word 0 is set to 1 when a compute
- *                    loop exceeds the iteration budget
+ *   binding 1..16    storage buffers (RdnaSpirvBuffer)
+ *   binding 17..24   combined image samplers (RdnaSpirvImage)
+ *   binding 25       status storage buffer; word 0 is set to 1 when a compute
+ *                    loop exceeds the iteration budget or a computed jump leaves its
+ *                    delay sled
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #ifndef PROSPERO_RDNA_SPIRV_H
@@ -34,22 +35,24 @@
 #include "rdna_ir.h"
 #include "gpu_backend.h"
 
-#define RDNA_SPIRV_MAX_BUFFERS  8u
+#define RDNA_SPIRV_MAX_BUFFERS  16u
 #define RDNA_SPIRV_MAX_IMAGES   8u
-#define RDNA_SPIRV_MAX_NODES    160u
+#define RDNA_SPIRV_MAX_NODES    224u
 #define RDNA_SPIRV_MAX_USER     32u
 
 #define RDNA_SPIRV_BIND_UBO     0u
 #define RDNA_SPIRV_BIND_BUFFER  1u
-#define RDNA_SPIRV_BIND_IMAGE   9u
-#define RDNA_SPIRV_BIND_STATUS  17u
+#define RDNA_SPIRV_BIND_IMAGE   17u
+#define RDNA_SPIRV_BIND_STATUS  25u
 
 /* Uniform block layout, in dwords. */
 #define RDNA_SPIRV_UBO_USER     0u      /* [32] user data */
-#define RDNA_SPIRV_UBO_BUFSIZE  32u     /* [8] bytes, or records if typed */
-#define RDNA_SPIRV_UBO_TIME     40u     /* [2] */
-#define RDNA_SPIRV_UBO_NODES    48u     /* [RDNA_SPIRV_MAX_NODES] */
+#define RDNA_SPIRV_UBO_BUFSIZE  32u     /* [16] bytes, or records if typed */
+#define RDNA_SPIRV_UBO_TIME     48u     /* [2] */
+#define RDNA_SPIRV_UBO_NODES    52u     /* [RDNA_SPIRV_MAX_NODES] */
 #define RDNA_SPIRV_UBO_DWORDS   (RDNA_SPIRV_UBO_NODES + RDNA_SPIRV_MAX_NODES)
+
+#define RDNA_SPIRV_NO_NODE      0xffffu
 
 typedef enum RdnaSpirvNodeKind {
     RDNA_NODE_USER = 0,         /* user data dword `value` */
@@ -57,16 +60,28 @@ typedef enum RdnaSpirvNodeKind {
     RDNA_NODE_CONST,            /* constant dword `value` */
     RDNA_NODE_ADD,              /* node lo + `value` */
     RDNA_NODE_ADDC,             /* node hi + carry(node lo + `value`) */
+    RDNA_NODE_BUFLOAD,          /* dword at buffer `lo` + `value` */
+    /*
+     * perf-max: descriptors a shader computes with scalar code, as the 4K
+     * player's vertex shader does. Operands that do not exist are NO_NODE.
+     */
+    RDNA_NODE_LOADX,            /* as LOAD, + node x; 0 if it is unmapped */
+    RDNA_NODE_ALU,              /* RDNA_A_* `value` of lo, hi, x */
+    RDNA_NODE_ALU64,            /* `value` of {x, lo} and hi, low half */
+    RDNA_NODE_ALU64_HI,         /* the same, high half */
+    RDNA_NODE_CMP,              /* predicate `value` & 0xff, type >> 8 */
+    RDNA_NODE_SELECT,           /* node x ? node lo : node hi */
 } RdnaSpirvNodeKind;
 
 typedef struct RdnaSpirvNode {
     uint8_t kind;
     uint16_t lo, hi;            /* LOAD: nodes holding the base pointer */
+    uint16_t x;
     uint32_t value;
 } RdnaSpirvNode;
 
 typedef struct RdnaSpirvBuffer {
-    uint16_t node[4];           /* V# */
+    uint16_t node[4];           /* V#, or raw_ptr: [0]=lo, [1]=hi */
     bool written;
     /*
      * Typed buffers carry formatted loads. The host supplies four converted
@@ -74,9 +89,33 @@ typedef struct RdnaSpirvBuffer {
      * `format` (0 means the V#'s own format) and the V#'s DST_SEL applied.
      */
     bool typed;
+    /*
+     * Compute shaders use one read/write typed slot per V#: eight dwords per
+     * record holding the unpacked components in format order (0..3), a
+     * written marker (4) and the format's "one" (5). DST_SEL is applied in
+     * the shader from the live V#; the host unpacks on upload and packs
+     * marked records on write-back, matching the interpreter.
+     */
+    bool typed_store;
+    bool loaded;                /* typed_store: some instruction reads it */
+    /*
+     * typed_store: the records are the texels of a 2D image that is only
+     * stored to, row by row, holding the shader's channels as written. The
+     * T# is node[0..3] and image_node[0..3].
+     */
+    bool image;
+    uint16_t image_node[4];
+    bool raw_ptr;               /* scalar 64-bit pointer window (read-only) */
+    /*
+     * Typed: node of the SOFFSET register, added to the V#'s base address and
+     * not part of the range check; RDNA_SPIRV_NO_NODE when it is zero.
+     */
+    uint16_t soffset;
     uint32_t offset;
     uint32_t format;
 } RdnaSpirvBuffer;
+
+#define RDNA_SPIRV_STORE_RECORD_DWORDS 8u
 
 typedef struct RdnaSpirvImage {
     uint16_t tnode[8];          /* T# */
@@ -112,6 +151,7 @@ typedef struct RdnaSpirvModule {
     uint32_t flat_mask;         /* PS: input locations decorated Flat */
     bool depth_export;
     bool has_loop;
+    bool uses_time;             /* s_memtime: not a function of memory alone */
 } RdnaSpirvModule;
 
 bool rdna_spirv_compile(const uint32_t *code, uint32_t nwords,

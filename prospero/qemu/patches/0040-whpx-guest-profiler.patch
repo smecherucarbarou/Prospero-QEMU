@@ -1,0 +1,200 @@
+From: Prospero
+Subject: [PATCH] whpx: sample which guest threads run (PROSPERO_GUEST_PROF=FILE)
+
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -4273,6 +4273,178 @@
+     }
+ }
+ 
++/*
++ * PROSPERO_GUEST_PROF=FILE: which 13.20 threads the vCPUs run. A host thread
++ * kicks every vCPU each 5 ms; the kicked vCPU notes its thread (curthread at
++ * gs:0), mode and code address. FILE gets a table every 10 s.
++ */
++#define GPROF_THREADS 1024u
++#define GPROF_CODES   8192u
++
++static struct {
++    QemuMutex lock;
++    FILE *file;
++    uint32_t due[64];
++    uint64_t busy, idle, late;          /* late: in the host, or waiting */
++    struct { uint64_t td, n, kernel; uint32_t pid, tid; char name[33]; }
++        thread[GPROF_THREADS];
++    struct { uint64_t td, code, n; } code[GPROF_CODES];
++} gprof;
++
++static void gprof_print(void)
++{
++    uint64_t all = gprof.busy + gprof.idle + gprof.late;
++
++    fprintf(gprof.file, "== samples %" PRIu64 " guest %.1f%% idle %.1f%% "
++            "host %.1f%%\n", all, 100.0 * gprof.busy / MAX(all, 1),
++            100.0 * gprof.idle / MAX(all, 1), 100.0 * gprof.late / MAX(all, 1));
++    for (unsigned k = 0; k < 40u; k++) {
++        unsigned best = 0;
++
++        for (unsigned i = 1; i < GPROF_THREADS; i++) {
++            if (gprof.thread[i].n > gprof.thread[best].n) {
++                best = i;
++            }
++        }
++        if (!gprof.thread[best].n) {
++            break;
++        }
++        /* of one vCPU: 100% = the thread always runs */
++        fprintf(gprof.file, "%6.1f%% kernel %3.0f%% pid=%u tid=%u %-32s",
++                100.0 * gprof.thread[best].n * current_machine->smp.cpus /
++                MAX(all, 1),
++                100.0 * gprof.thread[best].kernel / gprof.thread[best].n,
++                gprof.thread[best].pid, gprof.thread[best].tid,
++                gprof.thread[best].name);
++        for (unsigned j = 0; j < 6u; j++) {
++            unsigned top = GPROF_CODES;
++
++            for (unsigned i = 0; i < GPROF_CODES; i++) {
++                if (gprof.code[i].td == gprof.thread[best].td &&
++                    gprof.code[i].n &&
++                    (top == GPROF_CODES || gprof.code[i].n > gprof.code[top].n)) {
++                    top = i;
++                }
++            }
++            if (top == GPROF_CODES) {
++                break;
++            }
++            fprintf(gprof.file, " %" PRIx64 ":%.0f", gprof.code[top].code,
++                    100.0 * gprof.code[top].n / gprof.thread[best].n);
++            gprof.code[top].n = 0;
++        }
++        fputc('\n', gprof.file);
++        gprof.thread[best].n = 0;
++    }
++    fflush(gprof.file);
++    gprof.busy = gprof.idle = gprof.late = 0;
++    memset(gprof.thread, 0, sizeof(gprof.thread));
++    memset(gprof.code, 0, sizeof(gprof.code));
++}
++
++static void *gprof_thread(void *arg)
++{
++    for (unsigned tick = 1;; tick++) {
++        CPUState *cpu;
++
++        g_usleep(5000);
++        qemu_mutex_lock(&gprof.lock);
++        CPU_FOREACH(cpu) {
++            if (cpu->cpu_index >= 64 || !cpu->accel) {
++                continue;
++            }
++            if (qatomic_read(&cpu->halted)) {
++                qatomic_set(&gprof.due[cpu->cpu_index], 0);
++                gprof.idle++;
++            } else if (qatomic_xchg(&gprof.due[cpu->cpu_index], 1)) {
++                gprof.late++;           /* the last kick is not taken yet */
++            } else {
++                whpx_vcpu_kick(cpu);
++            }
++        }
++        if (tick % 2000u == 0) {
++            gprof_print();
++        }
++        qemu_mutex_unlock(&gprof.lock);
++    }
++    return NULL;
++}
++
++static void gprof_start(void)
++{
++    static QemuThread thread;
++    const char *path = getenv("PROSPERO_GUEST_PROF");
++
++    if (path && *path && !gprof.file) {
++        gprof.file = fopen(path, "w");
++        if (gprof.file) {
++            qemu_mutex_init(&gprof.lock);
++            qemu_thread_create(&thread, "guest-prof", gprof_thread, NULL,
++                               QEMU_THREAD_DETACHED);
++        }
++    }
++}
++
++static bool gprof_read(CPUState *cpu, uint64_t gva, void *buf, uint32_t len)
++{
++    hwaddr gpa;
++    void *p;
++
++    RCU_READ_LOCK_GUARD();
++    p = whpx_gva_to_ram(cpu, gva, len, WHvTranslateGvaFlagValidateRead |
++                        WHvTranslateGvaFlagPrivilegeExempt, &gpa);
++    if (p) {
++        memcpy(buf, p, len);
++    }
++    return p != NULL;
++}
++
++static void gprof_sample(CPUState *cpu, const WHV_RUN_VP_EXIT_CONTEXT *ctx)
++{
++    bool kernel = ctx->VpContext.ExecutionState.Cpl == 0;
++    uint64_t code = ctx->VpContext.Rip & ~0xffull, td = 0, proc = 0;
++    WHV_REGISTER_VALUE gs;
++    unsigned i, k;
++
++    if (!gprof.file || cpu->cpu_index >= 64 ||
++        !qatomic_xchg(&gprof.due[cpu->cpu_index], 0)) {
++        return;
++    }
++    whpx_get_reg(cpu, kernel ? WHvX64RegisterGs : WHvX64RegisterKernelGsBase,
++                 &gs);
++    gprof_read(cpu, kernel ? gs.Segment.Base : gs.Reg64, &td, 8);
++
++    QEMU_LOCK_GUARD(&gprof.lock);
++    gprof.busy++;
++    i = (td * 0x9e3779b97f4a7c15ull) >> 54;
++    for (k = 0; k < 64u && gprof.thread[i].n && gprof.thread[i].td != td; k++) {
++        i = (i + 1) % GPROF_THREADS;
++    }
++    if (gprof.thread[i].n && gprof.thread[i].td != td) {
++        return;
++    }
++    if (!gprof.thread[i].n) {
++        gprof.thread[i].td = td;
++        gprof_read(cpu, td + 0x9c, &gprof.thread[i].tid, 4);
++        gprof_read(cpu, td + 0x294, gprof.thread[i].name, 32);
++        if (gprof_read(cpu, td + 8, &proc, 8)) {
++            gprof_read(cpu, proc + 0xbc, &gprof.thread[i].pid, 4);
++        }
++    }
++    gprof.thread[i].n++;
++    gprof.thread[i].kernel += kernel;
++    i = ((td ^ code) * 0x9e3779b97f4a7c15ull) >> 51;
++    for (k = 0; k < 64u && gprof.code[i].n && (gprof.code[i].td != td ||
++                                              gprof.code[i].code != code); k++) {
++        i = (i + 1) % GPROF_CODES;
++    }
++    if (k < 64u) {
++        gprof.code[i].td = td;
++        gprof.code[i].code = code;
++        gprof.code[i].n++;
++    }
++}
++
+ int whpx_vcpu_run(CPUState *cpu)
+ {
+     HRESULT hr;
+@@ -4284,6 +4456,7 @@
+ 
+     g_assert(bql_locked());
+ 
++    gprof_start();
+     if (whpx->running_cpus++ == 0) {
+         /* Insert breakpoints into memory, update exception exit bitmap. */
+         ret = whpx_first_vcpu_starting(cpu);
+@@ -4439,6 +4612,7 @@
+             break;
+ 
+         case WHvRunVpExitReasonCanceled:
++            gprof_sample(cpu, &vcpu->exit_ctx);
+             if (exclusive_step_mode != WHPX_STEP_NONE) {
+                 /*
+                  * We are trying to step over a single instruction, and

@@ -1,0 +1,604 @@
+target/i386: shared ps5lab MSR model (TCG and hardware accelerators)
+
+The ps5lab MSR semantics (Sony 0xc000010f/0xc0000110-117, VM_CR, SoC
+timestamp 0xc00110ad, IBS 0xc0011030-103a, IntPend, PStateDef, MPERF/APERF,
+AMD LBR) move from helper_rdmsr/helper_wrmsr into ps5lab-msr.c, with the
+same results, so that an accelerator that traps MSRs (WHPX now, KVM user
+space MSRs later) gives the guest exactly what TCG gives it.
+x86_accel_rdmsr/wrmsr add the architectural MSRs an accelerator may leave
+to the VMM (MCG/MC banks, microcode revision, VM_HSAVE_PA, SMI count,
+MISC_ENABLE, PERF_STATUS, x2APIC).  x86_accel_stats lets the board report
+accelerator exit counters.
+
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index 7e56bca..6c01f92 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -3154,4 +3154,22 @@ typedef enum X86HypercallResult {
+ typedef X86HypercallResult (*X86HypercallHandler)(X86CPU *cpu);
+ extern X86HypercallHandler x86_hypercall_handler;
+ 
++/*
++ * ps5lab/prospero MSR model shared by TCG, WHPX and KVM (ps5lab-msr.c).
++ * NOT_MINE: the index is not modelled (or its model is switched off) and
++ * the caller applies its own handling.
++ */
++typedef enum X86MsrResult {
++    X86_MSR_NOT_MINE,
++    X86_MSR_OK,
++    X86_MSR_GP,
++} X86MsrResult;
++X86MsrResult x86_ps5lab_rdmsr(X86CPU *cpu, uint32_t idx, uint64_t *val);
++X86MsrResult x86_ps5lab_wrmsr(X86CPU *cpu, uint32_t idx, uint64_t val);
++/* The above plus QEMU-owned architectural MSRs, for hardware accelerators. */
++X86MsrResult x86_accel_rdmsr(X86CPU *cpu, uint32_t idx, uint64_t *val);
++X86MsrResult x86_accel_wrmsr(X86CPU *cpu, uint32_t idx, uint64_t val);
++/* Exit statistics of a hardware accelerator as JSON, or NULL (TCG). */
++extern void (*x86_accel_stats)(GString *buf);
++
+ #endif /* I386_CPU_H */
+diff --git a/target/i386/meson.build b/target/i386/meson.build
+index d385eaf..e97e84f 100644
+--- a/target/i386/meson.build
++++ b/target/i386/meson.build
+@@ -23,6 +23,7 @@ i386_system_ss.add(files(
+   'monitor.c',
+   'cpu-apic.c',
+   'cpu-system.c',
++  'ps5lab-msr.c',
+ ))
+ i386_system_ss.add(when: 'CONFIG_SEV', if_true: files('sev.c'),
+                                        if_false: files('sev-system-stub.c'))
+diff --git a/target/i386/ps5lab-msr.c b/target/i386/ps5lab-msr.c
+new file mode 100644
+index 0000000..53fbfbc
+--- /dev/null
++++ b/target/i386/ps5lab-msr.c
+@@ -0,0 +1,324 @@
++/*
++ * ps5lab / prospero MSR model, shared by every x86 accelerator.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * These AMD family 17h and laboratory MSRs were first modelled inside the
++ * TCG rdmsr/wrmsr helpers (series patches 0005, 0006, 0007, 0010, 0012,
++ * 0014, 0024).  They now live here so that TCG, WHPX and KVM present one
++ * register set: TCG calls this model from its helpers, the hardware
++ * accelerators from their MSR exits.  The register semantics are unchanged;
++ * see the comments at each case for the source each one relies on.
++ *
++ * x86_accel_rdmsr()/x86_accel_wrmsr() add the QEMU-owned architectural MSRs
++ * (machine check, x2APIC with the userspace APIC, microcode revision) that a
++ * hardware accelerator may hand to QEMU because its own hypervisor does not
++ * implement them.  TCG does not use them: its helpers already cover these.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qemu/host-utils.h"
++#include "qemu/main-loop.h"
++#include "cpu.h"
++#include "hw/i386/apic.h"
++
++void (*x86_accel_stats)(GString *buf);
++
++X86MsrResult x86_ps5lab_rdmsr(X86CPU *cpu, uint32_t idx, uint64_t *val)
++{
++    CPUX86State *env = &cpu->env;
++
++    switch (idx) {
++    case 0xc000010f:
++        if (!cpu->ps5lab_sony_msr) {
++            return X86_MSR_NOT_MINE;
++        }
++        *val = env->ps5lab_sony_control;
++        return X86_MSR_OK;
++    case 0xc0000110 ... 0xc0000117:
++        if (!cpu->ps5lab_sony_msr) {
++            return X86_MSR_NOT_MINE;
++        }
++        *val = env->ps5lab_sony_bank[idx - 0xc0000110];
++        return X86_MSR_OK;
++    case 0xc0010114:
++        if (!cpu->ps5lab_sony_msr) {
++            return X86_MSR_NOT_MINE;
++        }
++        *val = env->prospero_vm_cr;
++        return X86_MSR_OK;
++    case 0xc00110ad:
++        /*
++         * 64-bit SoC timestamp the 07.00 kernel's mp4 driver compares with
++         * the MP4 coprocessor's copy (80dca910: MSR vs BAR2 +0x10058/
++         * +0x1005c, up to 32 correction rounds).  Not documented; its rate
++         * is not known.  Modelled as a 100 MHz count of QEMU's virtual
++         * clock, the same count hw/i386/prospero/regfn.c exposes for MP4.
++         */
++        if (!cpu->ps5lab_sony_msr) {
++            return X86_MSR_NOT_MINE;
++        }
++        *val = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 1, 10);
++        return X86_MSR_OK;
++    case 0xc0011030 ... 0xc001103a:
++        /*
++         * Instruction-Based Sampling control/status/data MSRs (family 17h
++         * PPR).  The 07.00 kernel reads IBS_OP_CTL (C001_1033) in an
++         * interrupt path (8078cd80) whatever CPUID says.  IBS is not
++         * implemented: the registers read 0 (no sample valid, sampling
++         * disabled) and writes are ignored.
++         */
++        if (!cpu->ps5lab_sony_msr) {
++            return X86_MSR_NOT_MINE;
++        }
++        *val = 0;
++        return X86_MSR_OK;
++    case 0xc0010055:
++        /*
++         * Interrupt Pending / CMP-halt control (AMD family 10h BKDG
++         * MSRC001_0055; bits 27 SmiOnCmpHalt, 28 C1eOnCmpHalt).  The
++         * 07.00 idle loop reads it for FreeBSD's AMD C1E workaround and
++         * clears those bits.  No C1E or SMI on halt is modelled: it
++         * reads 0 and writes are ignored.
++         */
++        if (!cpu->ps5lab_sony_msr) {
++            return X86_MSR_NOT_MINE;
++        }
++        *val = 0;
++        return X86_MSR_OK;
++    case 0xc0010064 ... 0xc001006b:
++        /*
++         * Family 17h PStateDef[0..7] (read only here).  The 07.00
++         * kernel's init_cpupstate (80a88a40) reads all eight and derives
++         * CoreCOF = 200 MHz * CpuFid / CpuDfsId.  P0 is enabled with the
++         * COF of x-ps5lab-p0-mhz (laboratory default 3500, the published
++         * PS5 CPU maximum; the fused value is not known), encoded with
++         * DID 8 (25 MHz steps).  P1-P7 are not known and read as 0.
++         */
++        if (!cpu->ps5lab_sony_msr) {
++            return X86_MSR_NOT_MINE;
++        }
++        *val = 0;
++        if (idx == 0xc0010064) {
++            *val = (1ULL << 63) | (8 << 8) | MIN(cpu->ps5lab_p0_mhz / 25, 255);
++        }
++        return X86_MSR_OK;
++    case 0xe7:
++    case 0xe8:
++        if (!cpu->ps5lab_sony_msr) {
++            return X86_MSR_NOT_MINE;
++        }
++        *val = cpu_get_tsc(env) - (idx == 0xe7 ? env->prospero_mperf_offset :
++                                   env->prospero_aperf_offset);
++        return X86_MSR_OK;
++    case 0x1d9:
++    case 0x1db ... 0x1de:
++        if (!cpu->ps5lab_amd_lbr) {
++            return X86_MSR_NOT_MINE;
++        }
++        switch (idx) {
++        case 0x1d9: *val = env->ps5lab_debugctl; break;
++        case 0x1db: *val = env->ps5lab_lastbranch_from; break;
++        case 0x1dc: *val = env->ps5lab_lastbranch_to; break;
++        case 0x1dd: *val = env->ps5lab_lastint_from; break;
++        default: *val = env->ps5lab_lastint_to; break;
++        }
++        return X86_MSR_OK;
++    }
++    return X86_MSR_NOT_MINE;
++}
++
++X86MsrResult x86_ps5lab_wrmsr(X86CPU *cpu, uint32_t idx, uint64_t val)
++{
++    CPUX86State *env = &cpu->env;
++
++    switch (idx) {
++    case 0xc000010f:
++        if (!cpu->ps5lab_sony_msr) {
++            return X86_MSR_NOT_MINE;
++        }
++        /* Laboratory hypothesis only: accept exactly the observed write.
++         * Bit 0 is NOT mapped to AMD LBR Stack bit 6. No recording effects.
++         */
++        if (val != 1) {
++            return X86_MSR_GP;
++        }
++        env->ps5lab_sony_control = val;
++        return X86_MSR_OK;
++    case 0xc0000110 ... 0xc0000117:
++        if (!cpu->ps5lab_sony_msr) {
++            return X86_MSR_NOT_MINE;
++        }
++        env->ps5lab_sony_bank[idx - 0xc0000110] = val;
++        return X86_MSR_OK;
++    case 0xe7: /* MPERF */
++    case 0xe8: /* APERF */
++        /*
++         * AMD family 17h implements both as writable 64-bit counters
++         * (AMD64 APM vol. 2, 17.3).  The 07.00 kernel writes MPERF
++         * without checking CPUID 6.  Without a P-state model both count
++         * at the TSC rate.
++         */
++        if (!cpu->ps5lab_sony_msr) {
++            return X86_MSR_NOT_MINE;
++        }
++        if (idx == 0xe7) {
++            env->prospero_mperf_offset = cpu_get_tsc(env) - val;
++        } else {
++            env->prospero_aperf_offset = cpu_get_tsc(env) - val;
++        }
++        return X86_MSR_OK;
++    case 0xc0011030 ... 0xc001103a: /* IBS (see x86_ps5lab_rdmsr) */
++    case 0xc0010055:                /* Interrupt Pending (ditto) */
++        if (!cpu->ps5lab_sony_msr) {
++            return X86_MSR_NOT_MINE;
++        }
++        return X86_MSR_OK;
++    case 0xc0010114: /* VM_CR */
++        /*
++         * AMD64 APM vol. 2, 15.30.1: DPD(0), R_INIT(1), DIS_A20M(2),
++         * LOCK(3), SVMDIS(4).  The reset value 0 means SVM is available
++         * and unlocked, matching CPUID.  SVMDIS cannot change once LOCK
++         * is set.  Only the register is modelled, not DPD/R_INIT effects.
++         */
++        if (!cpu->ps5lab_sony_msr) {
++            return X86_MSR_NOT_MINE;
++        }
++        if (val & ~UINT64_C(0x1f) ||
++            ((env->prospero_vm_cr & 8) && ((val ^ env->prospero_vm_cr) & 0x18))) {
++            return X86_MSR_GP;
++        }
++        env->prospero_vm_cr = val;
++        return X86_MSR_OK;
++    case 0x1d9: /* AMD Family 17h DebugCtl; experimental LBR subset. */
++        if (!cpu->ps5lab_amd_lbr) {
++            return X86_MSR_NOT_MINE;
++        }
++        /* LBR and inert PBi only. BTF is unsupported, NOT a reserved bit.
++         * Unknown controls conservatively fault; this is not full DebugCtl.
++         * Under a hardware accelerator no branch is recorded (the record
++         * hook is a TCG translation hook): the LBR MSRs keep reading 0.
++         */
++        if (val & ~UINT64_C(0x3d)) {
++            return X86_MSR_GP;
++        }
++        env->ps5lab_debugctl = val;
++        return X86_MSR_OK;
++    case 0x1db ... 0x1de:
++        if (!cpu->ps5lab_amd_lbr) {
++            return X86_MSR_NOT_MINE;
++        }
++        return X86_MSR_GP; /* Read-only, including writes of zero. */
++    }
++    return X86_MSR_NOT_MINE;
++}
++
++/*
++ * QEMU-owned architectural MSRs for hardware accelerators whose hypervisor
++ * leaves them to the VMM.  Mirrors the TCG helpers for the same indices.
++ */
++X86MsrResult x86_accel_rdmsr(X86CPU *cpu, uint32_t idx, uint64_t *val)
++{
++    CPUX86State *env = &cpu->env;
++    X86MsrResult r = x86_ps5lab_rdmsr(cpu, idx, val);
++
++    if (r != X86_MSR_NOT_MINE) {
++        return r;
++    }
++    switch (idx) {
++    case MSR_MCG_CAP:
++        *val = env->mcg_cap;
++        return X86_MSR_OK;
++    case MSR_MCG_CTL:
++        *val = (env->mcg_cap & MCG_CTL_P) ? env->mcg_ctl : 0;
++        return X86_MSR_OK;
++    case MSR_MCG_STATUS:
++        *val = env->mcg_status;
++        return X86_MSR_OK;
++    case MSR_IA32_UCODE_REV:
++        *val = cpu->ucode_rev;
++        return X86_MSR_OK;
++    case MSR_VM_HSAVE_PA:
++        *val = env->vm_hsave;
++        return X86_MSR_OK;
++    case MSR_SMI_COUNT:
++        *val = env->msr_smi_count;
++        return X86_MSR_OK;
++    case MSR_IA32_MISC_ENABLE:
++        *val = env->msr_ia32_misc_enable;
++        return X86_MSR_OK;
++    case MSR_IA32_PERF_STATUS:
++        *val = 1000ULL | ((uint64_t)4ULL << 40);  /* as the TCG helper */
++        return X86_MSR_OK;
++    case MSR_APIC_START ... MSR_APIC_END: {
++        int ret;
++
++        if (!cpu->apic_state) {
++            return X86_MSR_NOT_MINE;
++        }
++        bql_lock();
++        ret = apic_msr_read(cpu->apic_state, idx - MSR_APIC_START, val);
++        bql_unlock();
++        return ret < 0 ? X86_MSR_GP : X86_MSR_OK;
++    }
++    default:
++        if (idx >= MSR_MC0_CTL && idx < MSR_MC0_CTL + (4 * env->mcg_cap & 0xff)) {
++            *val = env->mce_banks[idx - MSR_MC0_CTL];
++            return X86_MSR_OK;
++        }
++    }
++    return X86_MSR_NOT_MINE;
++}
++
++X86MsrResult x86_accel_wrmsr(X86CPU *cpu, uint32_t idx, uint64_t val)
++{
++    CPUX86State *env = &cpu->env;
++    X86MsrResult r = x86_ps5lab_wrmsr(cpu, idx, val);
++
++    if (r != X86_MSR_NOT_MINE) {
++        return r;
++    }
++    switch (idx) {
++    case MSR_MCG_STATUS:
++        env->mcg_status = val;
++        return X86_MSR_OK;
++    case MSR_MCG_CTL:
++        if ((env->mcg_cap & MCG_CTL_P) && (val == 0 || val == ~(uint64_t)0)) {
++            env->mcg_ctl = val;
++        }
++        return X86_MSR_OK;
++    case MSR_IA32_UCODE_REV:
++        return X86_MSR_OK;              /* AMD: patch loader trigger; ignored */
++    case MSR_IA32_MISC_ENABLE:
++        env->msr_ia32_misc_enable = val;
++        return X86_MSR_OK;
++    case MSR_VM_HSAVE_PA:
++        if (val & (0xfff | ((~0ULL) << cpu->phys_bits))) {
++            return X86_MSR_GP;
++        }
++        env->vm_hsave = val;
++        return X86_MSR_OK;
++    case MSR_APIC_START ... MSR_APIC_END: {
++        int ret;
++
++        if (!cpu->apic_state) {
++            return X86_MSR_NOT_MINE;
++        }
++        bql_lock();
++        ret = apic_msr_write(cpu->apic_state, idx - MSR_APIC_START, val);
++        bql_unlock();
++        return ret < 0 ? X86_MSR_GP : X86_MSR_OK;
++    }
++    default:
++        if (idx >= MSR_MC0_CTL && idx < MSR_MC0_CTL + (4 * env->mcg_cap & 0xff)) {
++            uint32_t offset = idx - MSR_MC0_CTL;
++
++            if ((offset & 0x3) != 0 || (val == 0 || val == ~(uint64_t)0)) {
++                env->mce_banks[offset] = val;
++            }
++            return X86_MSR_OK;
++        }
++    }
++    return X86_MSR_NOT_MINE;
++}
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index fab7261..a5cbb97 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -201,85 +201,17 @@ void helper_wrmsr(CPUX86State *env)
+     val = ((uint32_t)env->regs[R_EAX]) |
+         ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
+ 
+-    switch ((uint32_t)env->regs[R_ECX]) {
+-    case 0xc000010f:
+-        if (!env_archcpu(env)->ps5lab_sony_msr) {
+-            goto unhandled_write;
+-        }
+-        /* Laboratory hypothesis only: accept exactly the observed write.
+-         * Bit 0 is NOT mapped to AMD LBR Stack bit 6. No recording effects.
+-         */
+-        if (val != 1) {
+-            goto error;
+-        }
+-        env->ps5lab_sony_control = val;
+-        break;
+-    case 0xc0000110 ... 0xc0000117:
+-        if (!env_archcpu(env)->ps5lab_sony_msr) {
+-            goto unhandled_write;
+-        }
+-        env->ps5lab_sony_bank[(uint32_t)env->regs[R_ECX] - 0xc0000110] = val;
+-        break;
+-    case 0xe7: /* MPERF */
+-    case 0xe8: /* APERF */
+-        /*
+-         * AMD family 17h implements both as writable 64-bit counters
+-         * (AMD64 APM vol. 2, 17.3).  The 07.00 kernel writes MPERF
+-         * without checking CPUID 6.  Without a P-state model both count
+-         * at the TSC rate.
+-         */
+-        if (!env_archcpu(env)->ps5lab_sony_msr) {
+-            goto unhandled_write;
+-        }
+-        if ((uint32_t)env->regs[R_ECX] == 0xe7) {
+-            env->prospero_mperf_offset = cpu_get_tsc(env) - val;
+-        } else {
+-            env->prospero_aperf_offset = cpu_get_tsc(env) - val;
+-        }
+-        break;
+-    case 0xc0011030 ... 0xc001103a: /* IBS (see helper_rdmsr) */
+-        if (!env_archcpu(env)->ps5lab_sony_msr) {
+-            goto unhandled_write;
+-        }
+-        break;
+-    case 0xc0010055: /* Interrupt Pending (see helper_rdmsr) */
+-        if (!env_archcpu(env)->ps5lab_sony_msr) {
+-            goto unhandled_write;
+-        }
+-        break;
+-    case 0xc0010114: /* VM_CR */
+-        /*
+-         * AMD64 APM vol. 2, 15.30.1: DPD(0), R_INIT(1), DIS_A20M(2),
+-         * LOCK(3), SVMDIS(4).  The reset value 0 means SVM is available
+-         * and unlocked, matching CPUID.  SVMDIS cannot change once LOCK
+-         * is set.  Only the register is modelled, not DPD/R_INIT effects.
+-         */
+-        if (!env_archcpu(env)->ps5lab_sony_msr) {
+-            goto unhandled_write;
+-        }
+-        if (val & ~UINT64_C(0x1f) ||
+-            ((env->prospero_vm_cr & 8) && ((val ^ env->prospero_vm_cr) & 0x18))) {
+-            goto error;
+-        }
+-        env->prospero_vm_cr = val;
+-        break;
+-    case 0x1d9: /* AMD Family 17h DebugCtl; experimental LBR subset. */
+-        if (!env_archcpu(env)->ps5lab_amd_lbr) {
+-            goto unhandled_write;
+-        }
+-        /* LBR and inert PBi only. BTF is unsupported, NOT a reserved bit.
+-         * Unknown controls conservatively fault; this is not full DebugCtl.
+-         */
+-        if (val & ~UINT64_C(0x3d)) {
+-            goto error;
+-        }
+-        env->ps5lab_debugctl = val;
++    /* AMD family 17h and laboratory MSRs: shared with WHPX/KVM. */
++    switch (x86_ps5lab_wrmsr(env_archcpu(env), (uint32_t)env->regs[R_ECX], val)) {
++    case X86_MSR_OK:
++        return;
++    case X86_MSR_GP:
++        goto error;
++    case X86_MSR_NOT_MINE:
+         break;
+-    case 0x1db ... 0x1de:
+-        if (!env_archcpu(env)->ps5lab_amd_lbr) {
+-            goto unhandled_write;
+-        }
+-        goto error; /* Read-only, including writes of zero. */
++    }
++
++    switch ((uint32_t)env->regs[R_ECX]) {
+     case MSR_IA32_TSC:
+         if (!env_archcpu(env)->ps5lab_tsc_msr) {
+             goto unhandled_write;
+@@ -494,104 +426,17 @@ void helper_rdmsr(CPUX86State *env)
+ 
+     cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 0, GETPC());
+ 
+-    switch ((uint32_t)env->regs[R_ECX]) {
+-    case 0xc000010f:
+-        if (!x86_cpu->ps5lab_sony_msr) {
+-            goto unhandled_read;
+-        }
+-        val = env->ps5lab_sony_control;
+-        break;
+-    case 0xc0000110 ... 0xc0000117:
+-        if (!x86_cpu->ps5lab_sony_msr) {
+-            goto unhandled_read;
+-        }
+-        val = env->ps5lab_sony_bank[(uint32_t)env->regs[R_ECX] - 0xc0000110];
+-        break;
+-    case 0xc0010114:
+-        if (!x86_cpu->ps5lab_sony_msr) {
+-            goto unhandled_read;
+-        }
+-        val = env->prospero_vm_cr;
+-        break;
+-    case 0xc00110ad:
+-        /*
+-         * 64-bit SoC timestamp the 07.00 kernel's mp4 driver compares with
+-         * the MP4 coprocessor's copy (80dca910: MSR vs BAR2 +0x10058/
+-         * +0x1005c, up to 32 correction rounds).  Not documented; its rate
+-         * is not known.  Modelled as a 100 MHz count of QEMU's virtual
+-         * clock, the same count hw/i386/prospero/regfn.c exposes for MP4.
+-         */
+-        if (!x86_cpu->ps5lab_sony_msr) {
+-            goto unhandled_read;
+-        }
+-        val = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 1, 10);
+-        break;
+-    case 0xc0011030 ... 0xc001103a:
+-        /*
+-         * Instruction-Based Sampling control/status/data MSRs (family 17h
+-         * PPR).  The 07.00 kernel reads IBS_OP_CTL (C001_1033) in an
+-         * interrupt path (8078cd80) whatever CPUID says.  IBS is not
+-         * implemented: the registers read 0 (no sample valid, sampling
+-         * disabled) and writes are ignored.
+-         */
+-        if (!x86_cpu->ps5lab_sony_msr) {
+-            goto unhandled_read;
+-        }
+-        val = 0;
+-        break;
+-    case 0xc0010055:
+-        /*
+-         * Interrupt Pending / CMP-halt control (AMD family 10h BKDG
+-         * MSRC001_0055; bits 27 SmiOnCmpHalt, 28 C1eOnCmpHalt).  The
+-         * 07.00 idle loop reads it for FreeBSD's AMD C1E workaround and
+-         * clears those bits.  No C1E or SMI on halt is modelled: it
+-         * reads 0 and writes are ignored.
+-         */
+-        if (!x86_cpu->ps5lab_sony_msr) {
+-            goto unhandled_read;
+-        }
+-        val = 0;
+-        break;
+-    case 0xc0010064 ... 0xc001006b:
+-        /*
+-         * Family 17h PStateDef[0..7] (read only here).  The 07.00
+-         * kernel's init_cpupstate (80a88a40) reads all eight and derives
+-         * CoreCOF = 200 MHz * CpuFid / CpuDfsId.  P0 is enabled with the
+-         * COF of x-ps5lab-p0-mhz (laboratory default 3500, the published
+-         * PS5 CPU maximum; the fused value is not known), encoded with
+-         * DID 8 (25 MHz steps).  P1-P7 are not known and read as 0.
+-         */
+-        if (!x86_cpu->ps5lab_sony_msr) {
+-            goto unhandled_read;
+-        }
+-        val = 0;
+-        if ((uint32_t)env->regs[R_ECX] == 0xc0010064) {
+-            uint32_t mhz = x86_cpu->ps5lab_p0_mhz;
+-            val = (1ULL << 63) | (8 << 8) | MIN(mhz / 25, 255);
+-        }
+-        break;
+-    case 0xe7:
+-    case 0xe8:
+-        if (!x86_cpu->ps5lab_sony_msr) {
+-            goto unhandled_read;
+-        }
+-        val = cpu_get_tsc(env) - ((uint32_t)env->regs[R_ECX] == 0xe7 ?
+-                                  env->prospero_mperf_offset :
+-                                  env->prospero_aperf_offset);
+-        break;
+-    case 0x1d9:
+-    case 0x1db ... 0x1de:
+-        if (!x86_cpu->ps5lab_amd_lbr) {
+-            goto unhandled_read;
+-        }
+-        switch ((uint32_t)env->regs[R_ECX]) {
+-        case 0x1d9: val = env->ps5lab_debugctl; break;
+-        case 0x1db: val = env->ps5lab_lastbranch_from; break;
+-        case 0x1dc: val = env->ps5lab_lastbranch_to; break;
+-        case 0x1dd: val = env->ps5lab_lastint_from; break;
+-        default: val = env->ps5lab_lastint_to; break;
+-        }
++    /* AMD family 17h and laboratory MSRs: shared with WHPX/KVM. */
++    switch (x86_ps5lab_rdmsr(x86_cpu, (uint32_t)env->regs[R_ECX], &val)) {
++    case X86_MSR_OK:
++        goto done;
++    case X86_MSR_GP:
++        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
++    case X86_MSR_NOT_MINE:
+         break;
++    }
++
++    switch ((uint32_t)env->regs[R_ECX]) {
+     case MSR_IA32_TSC:
+         if (!x86_cpu->ps5lab_tsc_msr) {
+             goto unhandled_read;
+@@ -766,6 +611,7 @@ unhandled_read:
+         val = 0;
+         break;
+     }
++done:
+     env->regs[R_EAX] = (uint32_t)(val);
+     env->regs[R_EDX] = (uint32_t)(val >> 32);
+ }

@@ -1,0 +1,89 @@
+From: Prospero
+Subject: [PATCH] whpx: hypervisor dirty page tracking for guest RAM
+
+Map writable guest RAM with WHvMapGpaRangeFlagTrackDirtyPages and expose
+WHvQueryGpaRangeDirtyBitmap, so the Prospero GPU model can tell which pages of
+a cached render target or texture were written by the guest without comparing
+their contents. PROSPERO_DIRTY_TRACK=0 maps RAM as before.
+
+--- a/accel/whpx/whpx-common.c
++++ b/accel/whpx/whpx-common.c
+@@ -286,6 +286,32 @@
+  * Memory support.
+  */
+ 
++bool whpx_dirty_tracking(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *e = getenv("PROSPERO_DIRTY_TRACK");
++        WHV_CAPABILITY cap = { 0 };
++        UINT32 size;
++
++        on = !(e && !strcmp(e, "0")) &&
++             whp_dispatch.WHvQueryGpaRangeDirtyBitmap &&
++             SUCCEEDED(whp_dispatch.WHvGetCapability(
++                 WHvCapabilityCodeFeatures, &cap, sizeof(cap), &size)) &&
++             cap.Features.DirtyPageTracking;
++    }
++    return on;
++}
++
++bool whpx_query_dirty_bitmap(uint64_t gpa, uint64_t size, uint64_t *bitmap)
++{
++    return whpx_dirty_tracking() &&
++           SUCCEEDED(whp_dispatch.WHvQueryGpaRangeDirtyBitmap(
++               whpx_global.partition, gpa, size, bitmap,
++               DIV_ROUND_UP(size >> 12, 64) * 8));
++}
++
+ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
+ {
+     struct whpx_state *whpx = &whpx_global;
+@@ -323,7 +349,9 @@
+     }
+ 
+     flags = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagExecute
+-     | (writable ? WHvMapGpaRangeFlagWrite : 0);
++     | (writable ? WHvMapGpaRangeFlagWrite : 0)
++     | (writable && whpx_dirty_tracking() ? WHvMapGpaRangeFlagTrackDirtyPages
++                                          : 0);
+     mem = memory_region_get_ram_ptr(area) + section->offset_within_region;
+ 
+     hr = whp_dispatch.WHvMapGpaRange(whpx->partition,
+--- a/include/system/whpx.h
++++ b/include/system/whpx.h
+@@ -28,9 +28,19 @@
+ extern bool whpx_irqchip_in_kernel;
+ #define whpx_enabled() (whpx_allowed)
+ #define whpx_irqchip_in_kernel() (whpx_irqchip_in_kernel)
++/* True when guest RAM is mapped with hypervisor dirty page tracking. */
++bool whpx_dirty_tracking(void);
++/*
++ * Fetch and clear the pages of [gpa, gpa + size) written by vCPUs since the
++ * last call: one bit per 4 KiB page, rounded up to 64-bit words. Does not see
++ * writes made by QEMU itself. False when the range is not tracked.
++ */
++bool whpx_query_dirty_bitmap(uint64_t gpa, uint64_t size, uint64_t *bitmap);
+ #else /* !CONFIG_WHPX_IS_POSSIBLE */
+ #define whpx_enabled() 0
+ #define whpx_irqchip_in_kernel() (0)
++#define whpx_dirty_tracking() (0)
++#define whpx_query_dirty_bitmap(gpa, size, bitmap) (false)
+ #endif /* !CONFIG_WHPX_IS_POSSIBLE */
+ 
+ #endif /* QEMU_WHPX_H */
+--- a/include/system/whpx-internal.h
++++ b/include/system/whpx-internal.h
+@@ -106,6 +106,10 @@
+          UINT32 StateSize)) \
+   X(HRESULT, WHvResetPartition, \
+         (WHV_PARTITION_HANDLE Partition)) \
++  X(HRESULT, WHvQueryGpaRangeDirtyBitmap, \
++        (WHV_PARTITION_HANDLE Partition, \
++         WHV_GUEST_PHYSICAL_ADDRESS GuestAddress, UINT64 RangeSizeInBytes, \
++         UINT64* Bitmap, UINT32 BitmapSizeInBytes)) \
+ 
+ #define WHP_DEFINE_TYPE(return_type, function_name, signature) \
+     typedef return_type (WINAPI *function_name ## _t) signature;

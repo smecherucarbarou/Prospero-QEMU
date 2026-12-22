@@ -6,9 +6,12 @@
 #define PROSPERO_GPU_CP_H
 
 #include "hw/i386/prospero.h"
+#include "gpu_dirty.h"
 
 #define CP_GFX_USER_DATA 32u
 #define CP_CS_USER_DATA  16u
+
+extern const VMStateDescription vmstate_prospero_gpu_cp;
 
 typedef struct CpColorTarget {
     uint64_t base;
@@ -67,6 +70,7 @@ typedef struct CpPipelineState {
     uint32_t cb_blend_control[8];
     uint32_t cb_blend_color[4];
     uint32_t db_render_control;
+    uint32_t db_count_control;      /* 0xa001; BIT(0) ZPASS_INCREMENT_DISABLE */
     uint32_t db_depth_control;
     uint32_t db_stencil_control;
     uint32_t db_stencil_refmask;
@@ -123,8 +127,101 @@ typedef struct CpVertexStage {
     bool ngg;
 } CpVertexStage;
 
+/*
+ * PROSPERO_TIMELINE=FILE: when frames pass each stage, one line an event:
+ * host microseconds, tag, two values. A diagnostic; off costs one test.
+ */
+extern FILE *prospero_tl_file;
+void prospero_tl_write(const char *tag, uint64_t a, uint64_t b);
+#define PROSPERO_TL(tag, a, b) do {                                     \
+        if (unlikely(prospero_tl_file)) {                               \
+            prospero_tl_write((tag), (a), (b));                         \
+        }                                                               \
+    } while (0)
+
 bool prospero_cp_mem_rw(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
                         void *buf, unsigned len, bool wr);
+/*
+ * perf-max: store the dwords of `now` that differ from `old` into guest
+ * [va, va + len); everything else in memory is left alone. va, len and both
+ * buffers are dword aligned. False on a fault; pages before it are stored.
+ */
+bool prospero_cp_mem_merge(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                           const void *now, const void *old, uint64_t len);
+/*
+ * perf-max: remember the write state of guest [va, va + len), and later ask
+ * whether any of it was written (or remapped) since. Both are false when the
+ * range cannot be tracked. *guest (optional) is set when a vCPU wrote to it
+ * since it was last looked at. Take the watch before reading the contents.
+ */
+bool prospero_cp_mem_watch(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                           uint64_t len, ProsperoMemWatch *w, bool *guest);
+bool prospero_cp_mem_unchanged(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                               uint64_t len, const ProsperoMemWatch *w);
+/*
+ * Pages of the range written since the watch was taken: 0 none, 1 some (their
+ * bits, counted from va's page, are set in `written`), -1 unknown because the
+ * range was remapped or cannot be tracked.
+ */
+int prospero_cp_mem_written(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                            uint64_t len, const ProsperoMemWatch *w,
+                            unsigned long *written);
+
+/* Guest-physical runs [lo, hi) behind a GPU VA range. */
+typedef struct ProsperoPhysRun {
+    uint64_t lo, hi;
+} ProsperoPhysRun;
+/*
+ * perf-max: prospero_cp_mem_merge() on guest-physical runs, with `now` and
+ * `old` laid out back to back in run order. Does not fetch pending copies.
+ */
+bool prospero_cp_phys_merge(ProsperoGpuCp *cp, const ProsperoPhysRun *run,
+                            int n, const void *now, const void *old);
+/* Number of runs, or -1: not mapped writable, not GCVM, or more than max. */
+int prospero_cp_phys_runs(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                          uint64_t len, ProsperoPhysRun *out, int max);
+/* Backend: memory whose newest contents are only on the host GPU. */
+#define PROSPERO_PENDING_TARGETS 256
+#define PROSPERO_PENDING_BUFFERS 256
+#define PROSPERO_PENDING_MAX \
+    (PROSPERO_PENDING_TARGETS + PROSPERO_PENDING_BUFFERS)
+void prospero_gpu_pending_set(const ProsperoPhysRun *runs, int n);
+bool prospero_gpu_pending_hit(uint64_t pa, uint64_t len);
+/*
+ * Backend: while set on this thread, prospero_cp_* accesses do not fetch
+ * pending targets. For checking a target against its own memory.
+ */
+void prospero_gpu_pending_bypass(bool on);
+/*
+ * Display: is [pa, pa + len) current in RAM? If not it is fetched, now or by
+ * the GPU thread when that is busy (then false: ask again next refresh).
+ */
+bool prospero_gpu_cp_scanout_ready(ProsperoGpuCp *cp, uint64_t pa,
+                                   uint64_t len);
+/*
+ * Display: a scaled XRGB8888 copy of the surface at guest-physical `pa`, made
+ * by the host GPU from a pending target, so nothing goes through guest RAM.
+ */
+typedef struct ProsperoScanoutReq {
+    uint64_t pa;
+    uint32_t w, h, pitch, sw_mode;
+    uint32_t fmt;               /* HUBP surface format */
+    bool swap_rb;
+    uint32_t out_w, out_h;
+} ProsperoScanoutReq;
+/* 1: dst is filled. 0: ask again next refresh. -1: scan out guest RAM. */
+int prospero_gpu_cp_scanout_image(ProsperoGpuCp *cp,
+                                  const ProsperoScanoutReq *req,
+                                  uint32_t *dst, size_t stride);
+/* Backend: a render target is loaded, so the next settle has work to do. */
+extern bool prospero_gpu_target_resident;
+/* perf-max: a compute buffer's newest contents are only on the host GPU. */
+extern bool prospero_gpu_buffers_pending;
+/* Bumped when cached textures must be checked against memory again. */
+extern uint32_t prospero_gpu_texture_gen;
+
+bool prospero_cp_mem_equal(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
+                           const void *buf, uint64_t len);
 bool prospero_cp_read_u32(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
                           uint32_t *out);
 bool prospero_cp_write_u32(ProsperoGpuCp *cp, uint8_t vmid, uint64_t va,
@@ -150,11 +247,55 @@ bool prospero_gpu_exec_cs(ProsperoGpuCp *cp, uint8_t vmid,
 bool prospero_gpu_exec_draw(ProsperoGpuCp *cp, uint8_t vmid,
                             const CpPipelineState *st,
                             uint32_t index_count, bool has_index_buf,
-                            uint64_t index_addr, char *err, size_t err_len);
+                            uint64_t index_addr, const char **skip,
+                            char *err, size_t err_len);
 
 bool prospero_gpu_cp_set_backend(ProsperoGpuCp *cp, const char *name);
 const char *prospero_gpu_cp_get_backend(const ProsperoGpuCp *cp);
-void prospero_gpu_cp_flush(ProsperoGpuCp *cp);
+bool prospero_gpu_cp_flush_at(ProsperoGpuCp *cp, const char *fn, int line);
+#define prospero_gpu_cp_flush(cp) \
+    prospero_gpu_cp_flush_at((cp), __func__, __LINE__)
+/*
+ * perf-max: end the current rendering; its targets may stay on the host GPU.
+ * Enough before anything that reads memory through prospero_cp_mem_rw() and
+ * friends, which fetch pending targets on demand. Other readers need a flush.
+ */
+bool prospero_gpu_cp_settle_at(ProsperoGpuCp *cp, const char *fn, int line);
+#define prospero_gpu_cp_settle(cp) \
+    prospero_gpu_cp_settle_at((cp), __func__, __LINE__)
+/* perf-max: attribute the next render-target write-back (profiling). */
+void prospero_gpu_prof_wb_site(const char *fn, int line);
+void prospero_gpu_prof_wb_note(void);
+bool prospero_cp_packet_keeps_targets(const uint32_t *w, uint32_t nwords);
+/* perf-max: may compute buffers stay on the host GPU across this packet? */
+bool prospero_cp_packet_keeps_buffers(const uint32_t *w, uint32_t nwords);
+
+/*
+ * Host-time accounting for GPU work (PROSPERO_GPU_PROF=1). Buckets are
+ * reported to the QEMU log about every two seconds of host time.
+ */
+enum {
+    PROSPERO_PROF_DRAW, PROSPERO_PROF_CS, PROSPERO_PROF_FLUSH,
+    PROSPERO_PROF_SW_DRAW, PROSPERO_PROF_SW_CS, PROSPERO_PROF_RT_WRITEBACK,
+    PROSPERO_PROF_SCANOUT, PROSPERO_PROF_RT_GPU, PROSPERO_PROF_RT_STORE,
+    PROSPERO_PROF_CS_BIND, PROSPERO_PROF_CS_GPU, PROSPERO_PROF_CS_WB,
+    /* perf-max: draw breakdown */
+    PROSPERO_PROF_RT_LOAD, PROSPERO_PROF_DRAW_BIND, PROSPERO_PROF_DRAW_GPU,
+    PROSPERO_PROF_DRAW_COMPILE, PROSPERO_PROF_TEX_HASH, PROSPERO_PROF_TEX_UPLOAD,
+    PROSPERO_PROF_RT_HIT,
+    PROSPERO_PROF_RT_VIEW, PROSPERO_PROF_CS_COMPILE, PROSPERO_PROF_CS_RESOLVE,
+    PROSPERO_PROF_CS_RELEASE, PROSPERO_PROF_LOCK_WAIT, PROSPERO_PROF_BQL_WAIT,
+    PROSPERO_PROF_SPV_FAST, PROSPERO_PROF_SPV_MISS, PROSPERO_PROF_RT_SKIP,
+    PROSPERO_PROF_RT_LAZY,      /* target left on the host GPU */
+    PROSPERO_PROF_RT_FETCH,     /* ... and stored because it was read */
+    PROSPERO_PROF_CS_KEEP,      /* dispatch buffer still valid in VRAM */
+    PROSPERO_PROF_CS_STORE,     /* ... stored to memory */
+    PROSPERO_PROF_CS_SAME,      /* dispatch known to change nothing: skipped */
+    PROSPERO_PROF_N
+};
+bool prospero_gpu_prof_on(void);
+int64_t prospero_gpu_prof_now(void);
+void prospero_gpu_prof_add(unsigned bucket, int64_t start_ns);
 bool prospero_gpu_cp_scanout_read(ProsperoGpuCp *cp, uint8_t vmid, uint64_t addr,
                                   uint32_t x0, uint32_t y0, uint32_t w, uint32_t h,
                                   uint32_t fmt, bool swap_rb,

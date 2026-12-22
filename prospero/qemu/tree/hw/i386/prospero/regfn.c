@@ -24,12 +24,18 @@
 #include "qemu/timer.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
+#include "hw/ide/ahci.h"
 #include "hw/i386/prospero.h"
+#include "../../ide/ahci-internal.h"
+#include "ajm_acp.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(ProsperoRegFn, PROSPERO_REGFN)
 
 #define REGFN_BARS      6
 #define REGFN_LOG_MAX   256
+/* Writes are rarer and carry the device protocol; log more of them, with
+ * the virtual time, so late driver activity is not hidden by early polls. */
+#define REGFN_LOG_WRITES_MAX 4096
 #define REGFN_ACKS      8
 #define REGFN_COUNTERS  4
 
@@ -72,6 +78,7 @@ struct ProsperoRegFn {
     uint8_t *store;
     uint32_t store_size;
     uint32_t logged;
+    uint32_t logged_writes;     /* not migrated: diagnostics only */
     RegFnAck acks[REGFN_ACKS];
     unsigned nacks;
     ProsperoRegFnHook hook[4];
@@ -82,6 +89,9 @@ struct ProsperoRegFn {
     unsigned nreset_hooks;
     RegFnCounter counters[REGFN_COUNTERS];
     unsigned ncounters;
+    AjmAcp *ajm;
+    Mp4FwState *mp4;
+    AHCIState *ahci;
 };
 
 static uint64_t regfn_read(void *o, hwaddr a, unsigned size)
@@ -123,10 +133,12 @@ static void regfn_write(void *o, hwaddr a, uint64_t v, unsigned size)
     RegFnBar *b = o;
     ProsperoRegFn *s = b->s;
 
-    if (s->logged < REGFN_LOG_MAX) {
-        s->logged++;
+    if (s->logged_writes < REGFN_LOG_WRITES_MAX) {
+        s->logged_writes++;
         qemu_log_mask(LOG_UNIMP, "%s: BAR%d write +0x%06" HWADDR_PRIx
-                      " (%u) = 0x%" PRIx64 "\n", s->label, b->index, a, size, v);
+                      " (%u) = 0x%" PRIx64 " t=%" PRId64 "ms\n", s->label,
+                      b->index, a, size, v,
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
     }
     stn_le_p(s->store + b->offset + a, size, v);
     for (unsigned i = 0; i < s->nhooks; i++) {
@@ -238,15 +250,52 @@ static const Property regfn_props[] = {
     DEFINE_PROP_UINT32("socts-offset", ProsperoRegFn, socts_offset, 0),
 };
 
+void prospero_regfn_set_ajm(PCIDevice *dev, AjmAcp *ajm)
+{
+    PROSPERO_REGFN(dev)->ajm = ajm;
+}
+
+static bool regfn_has_ajm(void *opaque, int version_id)
+{
+    return ((ProsperoRegFn *)opaque)->ajm != NULL;
+}
+
+void prospero_regfn_set_mp4(PCIDevice *dev, Mp4FwState *mp4)
+{
+    PROSPERO_REGFN(dev)->mp4 = mp4;
+}
+
+static bool regfn_has_mp4(void *opaque, int version_id)
+{
+    return ((ProsperoRegFn *)opaque)->mp4 != NULL;
+}
+
+void prospero_regfn_set_ahci(PCIDevice *dev, AHCIState *ahci)
+{
+    PROSPERO_REGFN(dev)->ahci = ahci;
+}
+
+static bool regfn_has_ahci(void *opaque, int version_id)
+{
+    return ((ProsperoRegFn *)opaque)->ahci != NULL;
+}
+
 static const VMStateDescription vmstate_regfn = {
     .name = TYPE_PROSPERO_REGFN,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, ProsperoRegFn),
         VMSTATE_UINT32(logged, ProsperoRegFn),
         VMSTATE_UINT32(socts_lo, ProsperoRegFn),
         VMSTATE_VBUFFER_UINT32(store, ProsperoRegFn, 1, NULL, store_size),
+        VMSTATE_STRUCT_POINTER_TEST(ajm, ProsperoRegFn, regfn_has_ajm,
+                                    vmstate_prospero_ajm, AjmAcp),
+        VMSTATE_STRUCT_POINTER_TEST(mp4, ProsperoRegFn, regfn_has_mp4,
+                                    vmstate_prospero_mp4_fw, Mp4FwState),
+        /* AHCI post-load maps command and FIS buffers through the IOMMU. */
+        VMSTATE_STRUCT_POINTER_TEST(ahci, ProsperoRegFn, regfn_has_ahci,
+                                    vmstate_ahci, AHCIState),
         VMSTATE_END_OF_LIST()
     },
 };

@@ -125,6 +125,8 @@ class TestTitaniaNvme(unittest.TestCase):
         port = _free_port()
         qmp_port = _free_port()
         pc_bios = Path(qemu).parent / 'pc-bios'
+        drives = getattr(self, 'drive_args', [
+            '-drive', f'if=none,id=titania-nvme,format=raw,file={self.img_path}'])
         argv = [
             qemu,
             '-L', str(pc_bios),
@@ -135,7 +137,7 @@ class TestTitaniaNvme(unittest.TestCase):
             '-nodefaults',
             '-display', 'none',
             '-no-user-config',
-            '-drive', f'if=none,id=titania-nvme,format=raw,file={self.img_path}',
+            *drives,
             '-S',
             '-qtest', f'tcp:127.0.0.1:{port},server=on',
             '-qtest-log', 'none',
@@ -311,14 +313,7 @@ class TestTitaniaNvme(unittest.TestCase):
         self.assertEqual(self.qt.read_mem(RD_BUF_PA, 4096), sentinel)
         self.assertEqual(self.img_path.read_bytes(), before)
 
-    def test_events_migrate_with_live_queues_and_reset(self):
-        self._boundary_queues()
-        for index, cmd in enumerate((self._vendor_cmd(51, 0x43, 0x53060000, 65536),
-                                     self._vendor_cmd(52, 0x44, 0x800000000)), 2):
-            self.assertEqual(self._submit_cmd(ASQ_PA, ACQ_PA, 0x1000, 0x1004,
-                                              index, 1, cmd), 0)
-        expected = (0x53060000, 65536, 0x800000000)
-        self.assertEqual(self._events(), expected)
+    def _migration_destination(self):
         target = type(self)(self._testMethodName)
         target.extra_qemu_args = ['-incoming', 'defer']
         self.addCleanup(target.doCleanups)
@@ -334,6 +329,39 @@ class TestTitaniaNvme(unittest.TestCase):
                     break
                 time.sleep(0.02)
             self.assertEqual(result.get('status'), 'completed', result)
+        return target
+
+    def test_pending_intx_completion_can_be_acknowledged_after_restore(self):
+        self._boundary_queues()
+        irq_bit = 1 << 19  # PCI_STATUS_INTERRUPT in the command/status dword.
+        self.assertEqual(self._cfgr(0x40, 0, 0, 0x04) & irq_bit, 0)
+        self.qt.write_mem(ASQ_PA + 2 * 64, self._vendor_cmd(51, 0x43, WR_BUF_PA, 1))
+        self.qt.writel(NVME_BAR0 + 0x1000, 3)
+        deadline = time.monotonic() + 5
+        while not self._cfgr(0x40, 0, 0, 0x04) & irq_bit:
+            self.assertLess(time.monotonic(), deadline, 'NVMe did not assert INTx')
+            time.sleep(0.01)
+        cqe = self.qt.read_mem(ACQ_PA + 2 * 16, 16)
+        self.assertEqual(struct.unpack_from('<HH', cqe, 12), (51, 1))
+
+        target = self._migration_destination()
+        self.assertEqual(target.qt.read_mem(ACQ_PA + 2 * 16, 16), cqe)
+        self.assertNotEqual(target._cfgr(0x40, 0, 0, 0x04) & irq_bit, 0)
+        target.qt.writel(NVME_BAR0 + 0x1004, 3)
+        self.assertEqual(target._cfgr(0x40, 0, 0, 0x04) & irq_bit, 0)
+        self.assertEqual(target._submit_cmd(ASQ_PA, ACQ_PA, 0x1000, 0x1004,
+                                            3, 1, self._vendor_cmd(52, 0x44, RD_BUF_PA)), 0)
+        self.assertEqual(target._cfgr(0x40, 0, 0, 0x04) & irq_bit, 0)
+
+    def test_events_migrate_with_live_queues_and_reset(self):
+        self._boundary_queues()
+        for index, cmd in enumerate((self._vendor_cmd(51, 0x43, 0x53060000, 65536),
+                                     self._vendor_cmd(52, 0x44, 0x800000000)), 2):
+            self.assertEqual(self._submit_cmd(ASQ_PA, ACQ_PA, 0x1000, 0x1004,
+                                              index, 1, cmd), 0)
+        expected = (0x53060000, 65536, 0x800000000)
+        self.assertEqual(self._events(), expected)
+        target = self._migration_destination()
         self.assertEqual(target._events(), expected)
         # Source is paused: QEMU leaves incoming backends inactive until cont.
         # Activate explicitly so qtest can exercise DMA without running CPUs.

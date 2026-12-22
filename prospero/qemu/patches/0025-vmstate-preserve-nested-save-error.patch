@@ -1,0 +1,23 @@
+migration: preserve nested VMState save error
+
+A nested pre-save callback may provide the error. Add field context without
+overwriting it or asserting inside error_setg.
+
+--- a/migration/vmstate.c
++++ b/migration/vmstate.c
+@@ -551,8 +551,13 @@
+                 }
+ 
+                 if (ret) {
+-                    error_setg(errp, "Save of field %s/%s failed",
+-                                vmsd->name, field->name);
++                    if (*errp) {
++                        error_prepend(errp, "Save of field %s/%s failed: ",
++                                      vmsd->name, field->name);
++                    } else {
++                        error_setg(errp, "Save of field %s/%s failed",
++                                   vmsd->name, field->name);
++                    }
+                     if (vmsd->post_save) {
+                         vmsd->post_save(opaque);
+                     }

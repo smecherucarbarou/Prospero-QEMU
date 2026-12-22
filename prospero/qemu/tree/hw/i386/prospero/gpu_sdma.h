@@ -7,6 +7,7 @@
 
 #include "hw/i386/prospero.h"
 
+extern const VMStateDescription vmstate_prospero_gpu_sdma;
 ProsperoGpuSdma *prospero_gpu_sdma_create(ProsperoGpuEngine *eng);
 void prospero_gpu_sdma_reset(ProsperoGpuSdma *s);
 /* A BAR5 register at byte offset `off` was written. */

@@ -1,0 +1,307 @@
+whpx: cheap MSR/RDTSC/CPUID/MMIO exits (no BQL on the hot path), MSR exit histogram
+
+The 13.20 kernel's interrupt entry stub (k+0x255cc0) reads ten MSRs on every
+interrupt and exception: LBR 0x1dd/0x1de (Hyper-V answers those) and the
+AMD/Sony 0xc0000110-0xc0000117, 0xc0010055, 0xc0011033, which exit to QEMU.
+With 16 vCPUs at hz=1000 that is ~175k MSR exits per second.  Every exit
+re-entered through whpx_vcpu_pre_run, which takes the BQL, and the
+first-seen log dedup took a global spinlock: the vCPUs serialized behind
+device emulation holding the BQL, the interrupt handlers fell behind the
+timers and the boot crawled after SceSysCore's library loads
+(run w217-d1, 2026-12-21; ~6 host cores busy in exit handling).
+
+- After an exit that changed no interrupt or APIC state (an MSR outside the
+  APIC range and APIC_BASE, RDTSC, CPUID) and with no interrupt request
+  pending, the next entry skips pre_run.  A request raised later kicks the
+  vCPU as before (cpu_exit -> exit_request).
+- whpx_first_seen: lock-free lookup of already recorded keys.
+- Plain MOV to/from MMIO (8b/89, c7 /0, 0f b6/b7) is done by GPA without
+  the shared emulator, which loaded and stored the whole register state.
+  The kernel reads the HPET main counter (lockless in QEMU) ~100k times
+  per second and uses the xAPIC by MMIO (EOI, timer).  Non-APIC MMIO
+  exits also take the fast re-entry.
+- accel-stats: "msr_top", the 16 MSRs with the most exits ("w" = wrmsr),
+  "mmio_mov".
+
+TCG is not affected.
+
+--- a/include/system/whpx-common.h
++++ b/include/system/whpx-common.h
+@@ -12,6 +12,7 @@
+     unsigned hw_bp_gen;     /* debug-register slot table loaded (x86) */
+     bool pbp_step;          /* single-stepping over a physical breakpoint */
+     uint64_t pbp_step_gpa;
++    bool fast_reentry;      /* last exit touched no interrupt/APIC state */
+     /* Must be the last field as it may have a tail */
+     WHV_RUN_VP_EXIT_CONTEXT exit_ctx;
+ };
+--- a/include/system/whpx-internal.h
++++ b/include/system/whpx-internal.h
+@@ -61,7 +61,8 @@
+     /* Exit statistics (all vCPUs), read through "info whpx-exits". */
+     uint64_t stat_cpuid, stat_msr, stat_msr_unhandled, stat_ud,
+              stat_hypercall, stat_ud_reinjected, stat_amd_emulated,
+-             stat_rdtsc, stat_mmio_simd, stat_mmio_gpr, stat_gp, stat_msr_gp_fixed;
++             stat_rdtsc, stat_mmio_simd, stat_mmio_gpr, stat_gp, stat_msr_gp_fixed,
++             stat_mmio_mov;
+ };
+ 
+ extern struct whpx_state whpx_global;
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -1424,6 +1424,67 @@
+     return 1;
+ }
+ 
++/*
++ * Plain MOV to/from MMIO (8b/89 load/store, c7 /0 immediate store, 0f b6/b7
++ * zero-extending loads) by GPA: one access and one or two register writes,
++ * instead of the shared emulator, which loads and stores the whole CPU state.
++ * The 13.20 kernel reads the HPET main counter (lockless in QEMU) this way
++ * from every CPU many thousand times per second.  Byte forms (88/8a) are
++ * left to the emulator (AH..BH without REX).
++ */
++static int whpx_mmio_mov(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
++{
++    WHV_MEMORY_ACCESS_CONTEXT *ctx = &exit_ctx->MemoryAccess;
++    bool write = ctx->AccessInfo.AccessType == WHvMemoryAccessWrite;
++    WhpxInsn d;
++    WHV_REGISTER_VALUE rip;
++    unsigned sz, len;
++    uint64_t v = 0;
++
++    if (!whpx_decode_insn(ctx->InstructionBytes, ctx->InstructionByteCount, &d) ||
++        d.vex || d.mod == 3) {
++        return 0;
++    }
++    sz = d.rexw ? 8 : d.p66 ? 2 : 4;
++    len = d.len;
++    if (d.map == 0 && d.op == 0x8b && !write) {               /* mov r, m */
++        address_space_read(&address_space_memory, ctx->Gpa,
++                           MEMTXATTRS_UNSPECIFIED, &v, sz);
++        whpx_gpr_put(cpu, d.reg, sz, v);
++    } else if (d.map == 1 && (d.op == 0xb6 || d.op == 0xb7) && !write) {
++        unsigned msz = d.op == 0xb6 ? 1 : 2;                  /* movzx */
++
++        if (sz == 2) {
++            return 0;                                         /* 66 movzx */
++        }
++        address_space_read(&address_space_memory, ctx->Gpa,
++                           MEMTXATTRS_UNSPECIFIED, &v, msz);
++        whpx_gpr_put(cpu, d.reg, sz, v);
++    } else if (d.map == 0 && d.op == 0x89 && write) {         /* mov m, r */
++        v = whpx_gpr_get(cpu, d.reg);
++        address_space_write(&address_space_memory, ctx->Gpa,
++                            MEMTXATTRS_UNSPECIFIED, &v, sz);
++    } else if (d.map == 0 && d.op == 0xc7 && (d.reg & 7) == 0 && write) {
++        unsigned isz = sz == 2 ? 2 : 4;                       /* mov m, imm */
++        int32_t imm = 0;
++
++        if (len + isz > ctx->InstructionByteCount) {
++            return 0;
++        }
++        memcpy(&imm, ctx->InstructionBytes + len, isz);
++        v = isz == 2 ? (uint16_t)imm : (uint64_t)(int64_t)imm;
++        address_space_write(&address_space_memory, ctx->Gpa,
++                            MEMTXATTRS_UNSPECIFIED, &v, sz);
++        len += isz;
++    } else {
++        return 0;
++    }
++    rip.Reg64 = exit_ctx->VpContext.Rip + len;
++    whpx_set_reg(cpu, WHvX64RegisterRip, rip);
++    qatomic_inc(&whpx_global.stat_mmio_mov);
++    return 1;
++}
++
+ /* VEX/EVEX encodings, which the shared emulator would decode as legacy. */
+ static bool whpx_insn_is_vex(const uint8_t *b, unsigned n)
+ {
+@@ -1475,7 +1536,8 @@
+     WHV_MEMORY_ACCESS_CONTEXT *ctx = &exit_ctx->MemoryAccess;
+     int ret;
+ 
+-    if (whpx_mmio_simd(cpu, exit_ctx) || whpx_mmio_gpr(cpu, exit_ctx)) {
++    if (whpx_mmio_mov(cpu, exit_ctx) ||
++        whpx_mmio_simd(cpu, exit_ctx) || whpx_mmio_gpr(cpu, exit_ctx)) {
+         return 0;
+     }
+     ret = whpx_insn_is_vex(ctx->InstructionBytes, ctx->InstructionByteCount) ?
+@@ -3025,8 +3087,18 @@
+ static bool whpx_first_seen(uint64_t key)
+ {
+     bool first = true;
+-    unsigned i;
++    unsigned i, n = qatomic_load_acquire(&whpx_seen_count);
+ 
++    /*
++     * Hot path (every MSR exit with -d unimp): entries are only appended,
++     * each published by the store-release of the count, so a key already
++     * recorded is found without the lock.
++     */
++    for (i = 0; i < n; i++) {
++        if (qatomic_read(&whpx_seen[i]) == key) {
++            return false;
++        }
++    }
+     qemu_spin_lock(&whpx_seen_lock);
+     for (i = 0; i < whpx_seen_count; i++) {
+         if (whpx_seen[i] == key) {
+@@ -3036,7 +3108,8 @@
+     }
+     if (first) {
+         if (whpx_seen_count < WHPX_SEEN_MAX) {
+-            whpx_seen[whpx_seen_count++] = key;
++            qatomic_set(&whpx_seen[whpx_seen_count], key);
++            qatomic_store_release(&whpx_seen_count, whpx_seen_count + 1);
+         } else {
+             first = false;
+         }
+@@ -3195,6 +3268,35 @@
+     return 0;
+ }
+ 
++/*
++ * Exit counts per MSR index (diagnostic, shown in prospero-hv "accel-stats"):
++ * an open-addressing table, so the hottest MSRs of a slow boot are visible.
++ */
++#define WHPX_MSR_HIST 256
++static uint64_t whpx_msr_hist_idx[WHPX_MSR_HIST];   /* (write << 32 | idx) + 1 */
++static uint64_t whpx_msr_hist_n[WHPX_MSR_HIST];
++
++static void whpx_msr_hist_count(uint32_t idx, bool write)
++{
++    uint64_t key = ((uint64_t)write << 32 | idx) + 1;   /* 0 marks a free slot */
++    uint32_t h = ((uint32_t)idx * 2654435761u) >> 24;
++    int i;
++
++    for (i = 0; i < WHPX_MSR_HIST; i++, h = (h + 1) % WHPX_MSR_HIST) {
++        uint64_t cur = qatomic_read(&whpx_msr_hist_idx[h]);
++        if (!cur) {
++            cur = qatomic_cmpxchg(&whpx_msr_hist_idx[h], 0, key);
++            if (!cur) {
++                cur = key;
++            }
++        }
++        if (cur == key) {
++            qatomic_inc(&whpx_msr_hist_n[h]);
++            return;
++        }
++    }
++}
++
+ static int whpx_handle_msr(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *ctx)
+ {
+     struct whpx_state *whpx = &whpx_global;
+@@ -3211,6 +3313,7 @@
+     HRESULT hr;
+ 
+     qatomic_inc(&whpx->stat_msr);
++    whpx_msr_hist_count(idx, write);
+     if (idx == HV_X64_MSR_APIC_FREQUENCY && !write && !whpx_irqchip_in_kernel()) {
+         val = (uint32_t)x86_cpu->env.apic_bus_freq;
+         r = X86_MSR_OK;
+@@ -3420,7 +3523,8 @@
+         ",\"ud\":%" PRIu64 ",\"hypercall\":%" PRIu64 ",\"ud_reinjected\":%"
+         PRIu64 ",\"amd_emulated\":%" PRIu64 ",\"rdtsc\":%" PRIu64
+         ",\"rdtsc_exit\":%s,\"gp\":%" PRIu64 ",\"msr_gp_fixed\":%" PRIu64
+-        ",\"mmio_simd\":%" PRIu64 ",\"mmio_gpr\":%" PRIu64 "}",
++        ",\"mmio_simd\":%" PRIu64 ",\"mmio_gpr\":%" PRIu64
++        ",\"mmio_mov\":%" PRIu64 "}",
+         qatomic_read(&whpx->stat_cpuid), qatomic_read(&whpx->stat_msr),
+         qatomic_read(&whpx->stat_msr_unhandled), qatomic_read(&whpx->stat_ud),
+         qatomic_read(&whpx->stat_hypercall),
+@@ -3429,7 +3533,36 @@
+         qatomic_read(&whpx->stat_rdtsc), whpx->rdtsc_exit ? "true" : "false",
+         qatomic_read(&whpx->stat_gp), qatomic_read(&whpx->stat_msr_gp_fixed),
+         qatomic_read(&whpx->stat_mmio_simd),
+-        qatomic_read(&whpx->stat_mmio_gpr));
++        qatomic_read(&whpx->stat_mmio_gpr),
++        qatomic_read(&whpx->stat_mmio_mov));
++    /* top 16 MSR exits, "w" = wrmsr */
++    {
++        bool used[WHPX_MSR_HIST] = {};
++        int k;
++
++        g_string_truncate(buf, buf->len - 1);
++        g_string_append(buf, ",\"msr_top\":{");
++        for (k = 0; k < 16; k++) {
++            int i, best = -1;
++
++            for (i = 0; i < WHPX_MSR_HIST; i++) {
++                if (!used[i] && qatomic_read(&whpx_msr_hist_idx[i]) &&
++                    (best < 0 || qatomic_read(&whpx_msr_hist_n[i]) >
++                                 qatomic_read(&whpx_msr_hist_n[best]))) {
++                    best = i;
++                }
++            }
++            if (best < 0) {
++                break;
++            }
++            used[best] = true;
++            g_string_append_printf(buf, "%s\"%s%x\":%" PRIu64, k ? "," : "",
++                ((whpx_msr_hist_idx[best] - 1) >> 32) ? "w" : "",
++                (uint32_t)(whpx_msr_hist_idx[best] - 1),
++                qatomic_read(&whpx_msr_hist_n[best]));
++        }
++        g_string_append(buf, "}}");
++    }
+ }
+ 
+ int whpx_vcpu_run(CPUState *cpu)
+@@ -3516,7 +3649,21 @@
+         whpx_pbp_retry();
+ 
+         if (exclusive_step_mode == WHPX_STEP_NONE) {
+-            whpx_vcpu_pre_run(cpu);
++            /*
++             * After an exit that changed no interrupt or APIC state (an MSR
++             * outside the APIC, RDTSC, CPUID) and with no interrupt request
++             * pending, pre_run has nothing to inject: skip it and its BQL.
++             * The 13.20 kernel reads ten AMD/Sony MSRs on every interrupt
++             * entry (k+0x255cc0); with 16 vCPUs those exits serialized on
++             * the BQL and starved the guest.  A request raised after this
++             * check kicks the vCPU (cpu_exit -> exit_request below).
++             */
++            if (!vcpu->fast_reentry || qatomic_read(&cpu->interrupt_request)) {
++                whpx_vcpu_pre_run(cpu);
++            } else {
++                vcpu->ready_for_pic_interrupt = false;
++            }
++            vcpu->fast_reentry = false;
+ 
+             /* Corresponding store-release is in cpu_exit. */
+             if (qatomic_load_acquire(&cpu->exit_request)) {
+@@ -3554,6 +3701,9 @@
+         switch (vcpu->exit_ctx.ExitReason) {
+         case WHvRunVpExitReasonMemoryAccess:
+             ret = whpx_handle_mmio(cpu, &vcpu->exit_ctx);
++            /* the local APIC page can change TPR/ISR state pre_run syncs */
++            vcpu->fast_reentry = !ret &&
++                (vcpu->exit_ctx.MemoryAccess.Gpa & ~0xfffULL) != APIC_DEFAULT_ADDRESS;
+             break;
+ 
+         case WHvRunVpExitReasonX64IoPortAccess:
+@@ -3592,14 +3742,21 @@
+                 ret = 1;
+             }
+             break;
+-        case WHvRunVpExitReasonX64MsrAccess:
++        case WHvRunVpExitReasonX64MsrAccess: {
++            uint32_t idx = vcpu->exit_ctx.MsrAccess.MsrNumber;
++
+             ret = whpx_handle_msr(cpu, &vcpu->exit_ctx);
++            vcpu->fast_reentry = !ret && idx != MSR_IA32_APICBASE &&
++                !(idx >= MSR_APIC_START && idx <= MSR_APIC_END);
+             break;
++        }
+         case WHvRunVpExitReasonX64Cpuid:
+             ret = whpx_handle_cpuid(cpu, &vcpu->exit_ctx);
++            vcpu->fast_reentry = !ret;
+             break;
+         case WHvRunVpExitReasonX64Rdtsc:
+             ret = whpx_handle_rdtsc(cpu, &vcpu->exit_ctx);
++            vcpu->fast_reentry = !ret;
+             break;
+         case WHvRunVpExitReasonException:
+             if (vcpu->exit_ctx.VpException.ExceptionType ==

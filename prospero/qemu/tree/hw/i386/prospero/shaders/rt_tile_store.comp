@@ -1,0 +1,40 @@
+#version 450
+/*
+ * perf-max: render-target write-back tiling on the GPU. Scatters a linear
+ * image (one pixel = wpp dwords) into the GFX10 tiled layout of its plane
+ * through the per-tile offset table of gpu_surface.c (PlaneWalk). Bytes of
+ * pixels outside the image are not written: the host only takes tiles that
+ * lie wholly inside it. Regenerate rt_tile_store.spv.h with
+ *   glslangValidator -V --target-env vulkan1.0 --vn pvk_rt_tile_store_spv \
+ *       -o rt_tile_store.spv.h rt_tile_store.comp
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+layout(local_size_x = 64, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) uniform Params {
+    uint width, height, tpr, tw_shift, tw_mask, th_shift, th_mask, tb;
+    uint wpp, size_words;
+} p;
+layout(set = 0, binding = 1, std430) readonly buffer Src { uint src[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Tab { uint tab[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer Dst { uint dst[]; };
+
+void main()
+{
+    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+
+    if (x >= p.width || y >= p.height) {
+        return;
+    }
+    uint off = ((y >> p.th_shift) * p.tpr + (x >> p.tw_shift)) * p.tb +
+               tab[(y & p.th_mask) * (p.tw_mask + 1u) + (x & p.tw_mask)];
+    uint d = off >> 2u;
+    uint s = (y * p.width + x) * p.wpp;
+
+    if (d + p.wpp > p.size_words) {
+        return;
+    }
+    for (uint i = 0u; i < p.wpp; i++) {
+        dst[d + i] = src[s + i];
+    }
+}

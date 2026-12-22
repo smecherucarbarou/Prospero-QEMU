@@ -7,12 +7,14 @@ original-kernel progress must be measured separately.
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 
+from prospero import savestate
 from prospero.tests import test_titania_nvme as nvme
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,6 +23,10 @@ ROOT = Path(__file__).resolve().parents[2]
 @unittest.skipUnless(nvme.QEMU, 'set PROSPERO_QEMU')
 class TitaniaFtlTests(unittest.TestCase):
     def setUp(self):
+        self.provision()
+        self.start()
+
+    def provision(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='titania-native-ftl-')
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -37,7 +43,6 @@ class TitaniaFtlTests(unittest.TestCase):
             '-drive', f'if=none,id=native-meta,format=raw,file={self.medium / "metadata.raw"}',
             '-global', 'prospero-titania-f0.native-ftl-metadata=native-meta']
         self.addCleanup(self.hw._stop_qemu)
-        self.start()
 
     def start(self):
         try:
@@ -82,6 +87,79 @@ class TitaniaFtlTests(unittest.TestCase):
 
     def lifecycle(self, operation):
         return self.command(0xc8, cdw12=0x50, cdw13=operation)[0]
+
+    def test_open_media_checkpoint_restores_into_private_children(self):
+        qemu_img = os.environ.get('PROSPERO_QEMU_IMG') or shutil.which('qemu-img')
+        if not qemu_img:
+            self.skipTest('set PROSPERO_QEMU_IMG for managed FTL migration')
+        self.hw._stop_qemu()
+        bundle = self.root / 'checkpoint'
+        media = savestate.initial_media([], [f'titania-nvme={self.medium / "data.raw"}',
+                                             f'native-meta={self.medium / "metadata.raw"}'])
+        raw_hashes = {path: savestate.file_hash(path)
+                      for path in (self.medium / 'data.raw', self.medium / 'metadata.raw')}
+        meta_property = self.hw.extra_qemu_args[-2:]
+        pattern = bytes(range(256)) * 2
+        other = b'\x92' * len(pattern)
+        ram = 256 << 20
+        with savestate.Checkpoint(bundle, self.root, media, ram) as checkpoint:
+            try:
+                self.hw.drive_args, graph, overlays = savestate.overlay_arguments(
+                    media, checkpoint.area, qemu_img)
+                self.hw.extra_qemu_args = meta_property
+                self.start()
+                source_pid = self.hw.proc.pid
+                savestate.verify_block_graph(self.hw.qmp, graph)
+                self.assertEqual(self.lifecycle(0), 0x7c0)
+                self.hw.qt.write_mem(nvme.WR_BUF_PA, pattern)
+                self.assertEqual(self.command(1, 2, 4, 5, cdw12=1 << 30,
+                                              dma=nvme.WR_BUF_PA, io=True)[0], 0)
+                self.assertEqual(self.command(0, 0xffffffff, io=True)[0], 0)
+                build = dict(sha256=savestate.file_hash(nvme.QEMU),
+                             qemu_version=self.hw.qmp.cmd('query-version'))
+                stream = savestate.save_stream(self.hw.qmp, checkpoint.area / savestate.STREAM, 30)
+                self.hw.qmp.cmd('quit')
+                self.assertEqual(self.hw.proc.wait(timeout=10), 0)
+            finally:
+                self.hw._stop_qemu()
+            checkpoint.publish(dict(machine='prospero', ram=ram), build, stream, overlays, 'ftl-open')
+
+        _, manifest = savestate.load_bundle(bundle, verify=True)
+        parents = [Path(record['path']) for disk in manifest['storage'].values()
+                   for record in disk['chain']]
+        hashes = {path: savestate.file_hash(path) for path in parents}
+        self.assertEqual({path: hashes[path] for path in raw_hashes}, raw_hashes)
+        pids = {source_pid}
+        for repeat in range(2):
+            with self.subTest(restore=repeat), savestate.Checkpoint(
+                    None, self.root, manifest['storage'], ram) as destination:
+                try:
+                    self.hw.drive_args, graph, _ = savestate.overlay_arguments(
+                        manifest['storage'], destination.area, qemu_img)
+                    self.hw.extra_qemu_args = [*meta_property, '-incoming', 'defer']
+                    self.hw._start_qemu()
+                    self.assertNotIn(self.hw.proc.pid, pids)
+                    pids.add(self.hw.proc.pid)
+                    savestate.verify_block_graph(self.hw.qmp, graph)
+                    savestate.restore_stream(self.hw.qmp, bundle, stream, 30)
+                    # The normal launcher activates the graph with cont. This
+                    # fixture issues device I/O directly while CPUs stay paused.
+                    self.hw.qmp.cmd('blockdev-set-active', active=True)
+                    self.admin_index, self.io_index = 3, 2
+                    self.assertEqual(self.command(0xc4, cdw12=0x32), (0x7c0, 0x200401c0))
+                    self.assertEqual(self.command(2, 2, 4, 5, dma=nvme.RD_BUF_PA, io=True)[0], 0)
+                    self.assertEqual(self.hw.qt.read_mem(nvme.RD_BUF_PA, len(pattern)), pattern)
+                    self.hw.qt.write_mem(nvme.WR_BUF_PA, other)
+                    self.assertEqual(self.command(1, 2, 4, 5, cdw12=1 << 30,
+                                                  dma=nvme.WR_BUF_PA, io=True)[0], 0)
+                    self.assertEqual(self.command(2, 2, 4, 5, dma=nvme.RD_BUF_PA, io=True)[0], 0)
+                    self.assertEqual(self.hw.qt.read_mem(nvme.RD_BUF_PA, len(other)), other)
+                    self.assertEqual(self.lifecycle(1), 0x7c0)
+                    self.hw.qmp.cmd('quit')
+                    self.assertEqual(self.hw.proc.wait(timeout=10), 0)
+                finally:
+                    self.hw._stop_qemu()
+            self.assertEqual({path: savestate.file_hash(path) for path in parents}, hashes)
 
     def test_transport_stop_preserves_mount_until_explicit_close(self):
         self.assertEqual(self.lifecycle(0), 0x7c0)
@@ -177,40 +255,34 @@ class TitaniaFtlTests(unittest.TestCase):
         self.assertNotEqual(self.lifecycle(0), 0x7c0)
         self.assertNotEqual(self.command(2, 1, dma=nvme.RD_BUF_PA, io=True)[0], 0)
 
-    def test_a53_lp_lifecycle_capacity_erasure_and_persistent_reopen(self):
-        """Device-only test: native LP wire formats, real metadata and data.
-
-        Reuses the NVMe fixture; no guest executes. This establishes storage
-        correctness, independently of the separately recorded Sony boot.
-        """
+    def configure_a53io(self, rings=(0, 1, 3)):
+        """Use three MP4 queues in RAM disjoint from the NVMe queues."""
         from prospero.tests import test_mp4_a53io as mp4
 
-        cfg_pa, out_pa, out_ptr, query_pa = 0x02000000, 0x02200000, 0x02201000, 0x02300000
+        cfg_pa, out_pa, out_ptr = 0x02000000, 0x02200000, 0x02201000
 
-        def configure():
-            helper = mp4.TestMp4A53Io()
-            helper.qt = self.hw.qt
-            helper._init_mp4_pci()
-            cfg = bytearray(0x8c0)
-            struct.pack_into('<HHIQ', cfg, 0, 1, 2, 0x0abe4001, len(cfg))
-            struct.pack_into('<IIII', cfg, 0x40, 0x11, 0x70, 3, 0)
-            for index, ring in enumerate((0, 1, 3)):
-                pa = 0x02100000 + ring * 0x2000
-                self.hw.qt.write_mem(pa, bytes(0x1008))
-                struct.pack_into('<IIQQHHHH', cfg, 0x50 + index * 32,
-                                 ring, 256, pa, pa + 0x1000, ring + 1, 0, 0, 0)
-            struct.pack_into('<IIII', cfg, 0xb0, 0x12, 0x30, 1, 0)
-            struct.pack_into('<IIQQHHHH', cfg, 0xc0,
-                             0, 64, out_pa, out_ptr, 0x10, 0, 0, 0)
-            self.hw.qt.write_mem(out_pa, bytes(64 * 32))
-            self.hw.qt.write_mem(out_ptr, bytes(8))
-            self.hw.qt.write_mem(cfg_pa, cfg)
-            self.hw.qt.writel(mp4.MP4_BAR2 + mp4.MP4_A53IO_CFG_LO, cfg_pa)
-            self.hw.qt.writel(mp4.MP4_BAR2 + mp4.MP4_A53IO_CFG_HI, 0)
-            self.assertEqual(self.hw.qt.readl(out_ptr), 1)
-            return {0: 0, 1: 0, 3: 0}
-
-        cursors = {}
+        self.assertEqual(len(set(rings)), 3)
+        helper = mp4.TestMp4A53Io()
+        helper.qt = self.hw.qt
+        helper._init_mp4_pci()
+        cfg = bytearray(0x8c0)
+        struct.pack_into('<HHIQ', cfg, 0, 1, 2, 0x0abe4001, len(cfg))
+        struct.pack_into('<IIII', cfg, 0x40, 0x11, 0x70, 3, 0)
+        for index, ring in enumerate(rings):
+            pa = 0x02100000 + ring * 0x2000
+            self.hw.qt.write_mem(pa, bytes(0x1008))
+            struct.pack_into('<IIQQHHHH', cfg, 0x50 + index * 32,
+                             ring, 256, pa, pa + 0x1000, ring + 1, 0, 0, 0)
+        struct.pack_into('<IIII', cfg, 0xb0, 0x12, 0x30, 1, 0)
+        struct.pack_into('<IIQQHHHH', cfg, 0xc0,
+                         0, 64, out_pa, out_ptr, 0x10, 0, 0, 0)
+        self.hw.qt.write_mem(out_pa, bytes(64 * 32))
+        self.hw.qt.write_mem(out_ptr, bytes(8))
+        self.hw.qt.write_mem(cfg_pa, cfg)
+        self.hw.qt.writel(mp4.MP4_BAR2 + mp4.MP4_A53IO_CFG_LO, cfg_pa)
+        self.hw.qt.writel(mp4.MP4_BAR2 + mp4.MP4_A53IO_CFG_HI, 0)
+        self.assertEqual(self.hw.qt.readl(out_ptr), 1)
+        cursors = dict.fromkeys(rings, 0)
 
         def submit(ring, words, error=False, recover=True):
             qt = self.hw.qt
@@ -232,13 +304,24 @@ class TitaniaFtlTests(unittest.TestCase):
                 qt.writel(mailbox, wp | (1 << 30))  # resume
             return completion
 
+        return cursors, submit
+
+    def test_a53_lp_lifecycle_capacity_erasure_and_persistent_reopen(self):
+        """Device-only test: native LP wire formats, real metadata and data.
+
+        Reuses the NVMe fixture; no guest executes. This establishes storage
+        correctness, independently of the separately recorded Sony boot.
+        """
+        from prospero.tests import test_mp4_a53io as mp4
+        query_pa = 0x02300000
+
         def query(lp, ns=3):
             self.hw.qt.write_mem(query_pa, bytes([0xa5]) * 4096)
             submit(3, [(0x39f if ns == 3 else 0x39e) | (lp << 12), query_pa, 0, 0x456])
             return struct.unpack('<Q', self.hw.qt.read_mem(query_pa, 8))[0]
 
         self.assertEqual(self.lifecycle(0), 0x7c0)
-        cursors = configure()
+        cursors, submit = self.configure_a53io()
         submit(0, [0xd1])
         # Native recovery discards a queued geometry request, copies it to
         # the new producer position, and reassigns its RID to that position.
@@ -253,8 +336,16 @@ class TitaniaFtlTests(unittest.TestCase):
         self.hw.qt.writel(mailbox, wp | (3 << 30))
         self.hw.qt.writel(mailbox, wp)
         cursors[0] = wp
+        self.hw.qt.write_mem(query_pa, bytes([0xa5]) * 16)
         replay_completion = submit(0, replay)
         self.assertEqual((replay_completion[0] >> 16) & 65535, wp)
+        # A provisioned FTL reports NS1 in 64 KiB blocks. The raw block
+        # backend alone has no flash geometry. Reserved bits survive DMA.
+        q0, q1 = struct.unpack('<QQ', self.hw.qt.read_mem(query_pa, 16))
+        self.assertEqual(q0 & 0x0fffffff, self.profile['namespace_bytes'][0] >> 16)
+        self.assertEqual(q0 & 0xf0000000, 0xa0000000)
+        self.assertEqual(q0 >> 32, 2 | (2 << 16))
+        self.assertEqual(q1 >> 24, 0xa5a5a5a5a5)
         self.assertEqual(query(7), 2 | (1 << 20) | (1 << 32) | (1 << 48))
         for lp, byte in ((7, 0xd5), (8, 0x6a)):
             self.hw.qt.write_mem(nvme.WR_BUF_PA, bytes([byte]) * 512)
@@ -294,11 +385,14 @@ class TitaniaFtlTests(unittest.TestCase):
         self.assertEqual(self.hw.qt.read_mem(nvme.RD_BUF_PA, 512), bytes([0x7b]) * 512)
         self.assertEqual(self.command(2, 3, cdw11=8, dma=nvme.RD_BUF_PA, io=True)[0], 0)
         self.assertEqual(self.hw.qt.read_mem(nvme.RD_BUF_PA, 512), bytes([0x6a]) * 512)
+        # Run 183: NSID1 media scan start (opcode 0x41, tag in the last word).
+        scan = submit(1, [0x2c1 | (0x11 << 12), 0, 0x20])
+        self.assertEqual(scan[0] >> 32, 0x20)
         self.assertEqual(self.lifecycle(1), 0x7c0)
         self.hw._stop_qemu()
         self.start()  # new process must validate and load non-ID-ordered extents
         self.assertEqual(self.lifecycle(0), 0x7c0)
-        cursors = configure()
+        cursors, submit = self.configure_a53io()
         submit(0, [0xd1])
         self.assertEqual(query(7), 0)
         self.assertEqual(query(9) & 65535, 2)

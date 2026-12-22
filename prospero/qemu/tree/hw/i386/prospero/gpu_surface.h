@@ -17,6 +17,7 @@ typedef enum ProsperoSurfFmt {
     PS_FMT_8_8         = 3,
     PS_FMT_32          = 4,
     PS_FMT_16_16       = 5,
+    PS_FMT_10_11_11    = 6,
     PS_FMT_2_10_10_10  = 9,
     PS_FMT_8_8_8_8     = 10,
     PS_FMT_32_32       = 11,
@@ -70,13 +71,25 @@ typedef struct ProsperoSurfPlane {
     uint32_t width, height, pitch, bpe, sw_mode, pbx;
     uint64_t size;              /* tiled bytes */
     uint8_t *tiled;             /* guest bytes, fast clears expanded */
+    uint8_t *linear;            /* linear shadow of loaded/stored pixels */
     uint64_t dcc_base;          /* 0 without DCC */
     uint8_t *keys;              /* DCC keys as read */
     uint64_t nkeys;
     bool pipe_aligned;
+    int8_t keys_final;          /* prospero_surf_plane_keys_final; 0 unknown */
+    /* perf-max: guest bytes and keys match tiled/keys while unwritten. */
+    ProsperoMemWatch watch, key_watch;
+    /* Pages a store must leave alone (borrowed bitmap, counted from base's
+     * page), or NULL. */
+    const unsigned long *skip;
 } ProsperoSurfPlane;
 
 uint32_t prospero_surf_cpp(uint32_t cb_fmt);
+/*
+ * Are the DCC keys in memory what they will be after any store? A store only
+ * marks blocks "uncompressed", so once every block with image pixels is, yes.
+ */
+bool prospero_surf_plane_keys_final(ProsperoSurfPlane *p);
 void prospero_surf_tile_dims(uint32_t cpp, uint32_t sw_mode,
                              uint32_t *tile_w, uint32_t *tile_h,
                              uint32_t *tile_bytes);
@@ -119,9 +132,38 @@ bool prospero_surf_cb_plane(const CpColorTarget *rt, uint32_t width,
 bool prospero_surf_linear_plane(uint64_t base, uint32_t width, uint32_t height,
                                 uint32_t pitch, uint32_t bpe, uint32_t sw_mode,
                                 ProsperoSurfPlane *plane);
+bool prospero_surf_plane_fetch(ProsperoGpuCp *cp, uint8_t vmid,
+                               ProsperoSurfPlane *p, const CpColorTarget *rt);
+void prospero_surf_plane_detile(ProsperoSurfPlane *p, uint8_t *linear);
+/* Element format, RGBA channel per memory component, swizzle, XOR of a CB. */
+bool prospero_surf_cb_layout(const CpColorTarget *rt, RdnaFormat *fmt,
+                             uint8_t chan[4], uint32_t *sw_mode,
+                             uint32_t *pbx);
+/*
+ * True when fetching `fresh` with `rt` would reproduce cached->tiled/keys.
+ * fresh->watch is then set up, for the caller to keep with those bytes.
+ */
+bool prospero_surf_plane_guest_same(ProsperoGpuCp *cp, uint8_t vmid,
+                                    const ProsperoSurfPlane *cached,
+                                    ProsperoSurfPlane *fresh,
+                                    const CpColorTarget *rt);
 bool prospero_surf_plane_load(ProsperoGpuCp *cp, uint8_t vmid,
                               ProsperoSurfPlane *plane,
                               const CpColorTarget *rt, uint8_t *linear);
+/* perf-max: the plane's tiling table, for tiling on the host GPU. */
+typedef struct ProsperoSurfWalkInfo {
+    uint32_t tw, th, tb, tpr, tw_shift, tw_mask, th_shift, th_mask;
+    uint32_t *tab;              /* tw * th in-tile byte offsets, read only */
+} ProsperoSurfWalkInfo;
+/* Drops the table; use g_auto(ProsperoSurfWalkInfo) wi = { 0 }. */
+void prospero_surf_walk_info_clear(ProsperoSurfWalkInfo *wi);
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(ProsperoSurfWalkInfo,
+                                 prospero_surf_walk_info_clear)
+bool prospero_surf_plane_walk_info(const ProsperoSurfPlane *p,
+                                   ProsperoSurfWalkInfo *wi);
+bool prospero_surf_plane_store_tiled(ProsperoGpuCp *cp, uint8_t vmid,
+                                     ProsperoSurfPlane *p,
+                                     const uint8_t *tiled);
 bool prospero_surf_plane_store(ProsperoGpuCp *cp, uint8_t vmid,
                                ProsperoSurfPlane *plane,
                                const uint8_t *linear);
@@ -148,6 +190,14 @@ bool prospero_surf_image_read_level(ProsperoGpuCp *cp, uint8_t vmid,
                                     const ProsperoImage *img, uint32_t level,
                                     uint32_t slice, ProsperoTexelKind kind,
                                     uint8_t *out);
+/* Fast 64-bit content hash over guest raw mip bytes for sound texture caching. */
+bool prospero_surf_image_raw_hash(ProsperoGpuCp *cp, uint8_t vmid,
+                                  const ProsperoImage *img, uint32_t first,
+                                  uint32_t levels, uint32_t slice,
+                                  uint64_t *hash_out, uint64_t *len_out);
+/* perf-max: guest range every mip level of one slice is read from. */
+bool prospero_surf_image_slice_range(const ProsperoImage *img, uint32_t slice,
+                                     uint64_t *start, uint64_t *size);
 /* Guest range an image occupies, for hazard checks. */
 void prospero_surf_image_range(const ProsperoImage *img, uint64_t *start,
                                uint64_t *size);

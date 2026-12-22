@@ -1,0 +1,116 @@
+whpx: count the reasons for guest exits (PROSPERO_EXIT_STATS=1)
+
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -4004,6 +4004,103 @@
+     }
+ }
+ 
++/*
++ * PROSPERO_EXIT_STATS=1: every 5 s, the most frequent reasons the guest left
++ * the hypervisor for (MSR and direction, or device register and direction).
++ */
++#define EXIT_STAT_SLOTS 1024u
++
++static struct {
++    uint64_t key, n, last;
++} exit_stat[EXIT_STAT_SLOTS];
++static int64_t exit_stat_next;
++
++static void whpx_exit_stats_print(int64_t now)
++{
++    static int64_t before;
++    double secs = before ? (now - before) / 1e9 : 5.0;
++    uint64_t total = 0, delta[EXIT_STAT_SLOTS];
++    g_autoptr(GString) out = g_string_new(NULL);
++
++    before = now;
++    for (unsigned i = 0; i < EXIT_STAT_SLOTS; i++) {
++        uint64_t n = qatomic_read(&exit_stat[i].n);
++
++        delta[i] = n - exit_stat[i].last;
++        exit_stat[i].last = n;
++        total += delta[i];
++    }
++    for (unsigned k = 0; k < 24u; k++) {
++        unsigned best = 0;
++        uint64_t key;
++
++        for (unsigned i = 1; i < EXIT_STAT_SLOTS; i++) {
++            if (delta[i] > delta[best]) {
++                best = i;
++            }
++        }
++        if (!delta[best]) {
++            break;
++        }
++        key = exit_stat[best].key;
++        g_string_append_printf(out, " %s%s:%" PRIx64 "=%.0f",
++            (key >> 56) == 1 ? "mmio" : (key >> 56) == 2 ? "msr" : "exit",
++            (key >> 56) > 2 ? "" : (key >> 55) & 1 ? "W" : "R",
++            key & MAKE_64BIT_MASK(0, 55), delta[best] / secs);
++        delta[best] = 0;
++    }
++    qemu_log("prospero-exits: %.0f/s%s\n", total / secs, out->str);
++}
++
++static void whpx_exit_stats(AccelCPUState *vcpu)
++{
++    static int on = -1;
++    const WHV_RUN_VP_EXIT_CONTEXT *x = &vcpu->exit_ctx;
++    uint64_t key;
++    int64_t now, next;
++
++    if (on < 0) {
++        const char *e = getenv("PROSPERO_EXIT_STATS");
++        on = e && e[0] == '1';
++    }
++    if (!on) {
++        return;
++    }
++    switch (x->ExitReason) {
++    case WHvRunVpExitReasonMemoryAccess:
++        key = 1ull << 56 | (x->MemoryAccess.Gpa & MAKE_64BIT_MASK(0, 55)) |
++              (uint64_t)(x->MemoryAccess.AccessInfo.AccessType ==
++                         WHvMemoryAccessWrite) << 55;
++        break;
++    case WHvRunVpExitReasonX64MsrAccess:
++        key = 2ull << 56 | x->MsrAccess.MsrNumber |
++              (uint64_t)x->MsrAccess.AccessInfo.IsWrite << 55;
++        break;
++    default:
++        key = 3ull << 56 | (uint32_t)x->ExitReason;
++        break;
++    }
++    for (unsigned i = (key * 0x9e3779b97f4a7c15ull) >> 54, k = 0; k < 32u;
++         k++, i = (i + 1) % EXIT_STAT_SLOTS) {
++        uint64_t old = qatomic_read(&exit_stat[i].key);
++
++        if (!old) {
++            old = qatomic_cmpxchg(&exit_stat[i].key, 0, key);
++            old = old ? old : key;
++        }
++        if (old == key) {
++            qatomic_inc(&exit_stat[i].n);
++            break;
++        }
++    }
++    now = get_clock();
++    next = qatomic_read(&exit_stat_next);
++    if (now >= next && qatomic_cmpxchg(&exit_stat_next, next,
++                                       now + 5000000000ll) == next && next) {
++        whpx_exit_stats_print(now);
++    }
++}
++
+ int whpx_vcpu_run(CPUState *cpu)
+ {
+     HRESULT hr;
+@@ -4136,6 +4233,7 @@
+         }
+ 
+         whpx_vcpu_post_run(cpu);
++        whpx_exit_stats(vcpu);
+ 
+         switch (vcpu->exit_ctx.ExitReason) {
+         case WHvRunVpExitReasonMemoryAccess:

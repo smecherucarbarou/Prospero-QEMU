@@ -1,0 +1,266 @@
+whpx: emulate SHA-NI on #UD (hosts without SHA extensions)
+
+Zen 2 implements the SHA extensions and PS5 user code uses them without a
+CPUID check: orbis_audiod executed sha256msg1 (45 0f 38 cc ee) at boot,
+which raised #UD on the Intel Comet Lake host, killed orbis_audiod with
+SIGILL, made SceSysCore exit and started coredump.elf (run w217-d4-sigill).
+TCG emulates these instructions, so the boot diverged from TCG.
+
+The #UD handler now emulates SHA1RNDS4, SHA1NEXTE, SHA1MSG1, SHA1MSG2,
+SHA256RNDS2 (implicit XMM0), SHA256MSG1 and SHA256MSG2 in 64-bit mode, with
+a register or memory (ModRM/SIB/RIP-relative, FS/GS) source, using the same
+arithmetic as QEMU's TCG helpers (target/i386/ops_sse.h).  "[WHPX-SHA]"
+logs the first use of each encoding; accel-stats counts "sha_emulated".
+A host with SHA-NI (any Zen, Intel Ice Lake and later) never takes this path.
+
+--- a/include/system/whpx-internal.h
++++ b/include/system/whpx-internal.h
+@@ -62,7 +62,7 @@
+     uint64_t stat_cpuid, stat_msr, stat_msr_unhandled, stat_ud,
+              stat_hypercall, stat_ud_reinjected, stat_amd_emulated,
+              stat_rdtsc, stat_mmio_simd, stat_mmio_gpr, stat_gp, stat_msr_gp_fixed,
+-             stat_mmio_mov;
++             stat_mmio_mov, stat_sha_emulated;
+ };
+ 
+ extern struct whpx_state whpx_global;
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -3392,6 +3392,202 @@
+  * the same contract as the TCG helper: HANDLED skips the instruction,
+  * STOP halts the vCPU at it, UNHANDLED delivers #UD.
+  */
++/*
++ * SHA extensions (SHA-NI) on a host without them.  Zen 2 has SHA-NI and PS5
++ * user code uses it unconditionally (orbis_audiod, 0f 38 cc = sha256msg1, at
++ * boot); Intel Comet Lake does not, so the instruction raises #UD under WHPX
++ * while TCG emulates it.  Same arithmetic as the TCG helpers (ops_sse.h);
++ * the full register state, XMM included, is loaded by the #UD handler.
++ */
++#define WHPX_SHA_CH(e, f, g)  (((e) & (f)) ^ (~(e) & (g)))
++#define WHPX_SHA_MAJ(a, b, c) (((a) & (b)) ^ ((a) & (c)) ^ ((b) & (c)))
++#define WHPX_SHA_S0(w) (ror32((w), 2) ^ ror32((w), 13) ^ ror32((w), 22))
++#define WHPX_SHA_S1(w) (ror32((w), 6) ^ ror32((w), 11) ^ ror32((w), 25))
++#define WHPX_SHA_M0(w) (ror32((w), 7) ^ ror32((w), 18) ^ ((w) >> 3))
++#define WHPX_SHA_M1(w) (ror32((w), 17) ^ ror32((w), 19) ^ ((w) >> 10))
++
++static void whpx_sha_compute(unsigned op, bool is3a, uint8_t imm, uint32_t wk0,
++                             uint32_t wk1, const uint32_t *a, const uint32_t *b,
++                             uint32_t *d)
++{
++    if (is3a) {                                             /* sha1rnds4 */
++        static const uint32_t k[4] = { 0x5A827999, 0x6ED9EBA1, 0x8F1BBCDC,
++                                       0xCA62C1D6 };
++        uint32_t A = a[3], B = a[2], C = a[1], D = a[0], E = 0, t, f;
++        unsigned i;
++
++        for (i = 0; i <= 3; i++) {
++            switch (imm & 3) {
++            case 0:  f = (B & C) ^ (~B & D); break;
++            case 2:  f = (B & C) ^ (B & D) ^ (C & D); break;
++            default: f = B ^ C ^ D; break;
++            }
++            t = f + rol32(A, 5) + b[3 - i] + E + k[imm & 3];
++            E = D; D = C; C = rol32(B, 30); B = A; A = t;
++        }
++        d[3] = A; d[2] = B; d[1] = C; d[0] = D;
++        return;
++    }
++    switch (op) {
++    case 0xc8:                                              /* sha1nexte */
++        d[3] = b[3] + rol32(a[3], 30); d[2] = b[2]; d[1] = b[1]; d[0] = b[0];
++        break;
++    case 0xc9:                                              /* sha1msg1 */
++        d[3] = a[3] ^ a[1]; d[2] = a[2] ^ a[0];
++        d[1] = a[1] ^ b[3]; d[0] = a[0] ^ b[2];
++        break;
++    case 0xca:                                              /* sha1msg2 */
++        d[3] = rol32(a[3] ^ b[2], 1); d[2] = rol32(a[2] ^ b[1], 1);
++        d[1] = rol32(a[1] ^ b[0], 1); d[0] = rol32(a[0] ^ d[3], 1);
++        break;
++    case 0xcb: {                                            /* sha256rnds2 */
++        uint32_t A = b[3], B = b[2], C = a[3], D = a[2];
++        uint32_t E = b[1], F = b[0], G = a[1], H = a[0], t, AA, EE;
++
++        t = WHPX_SHA_CH(E, F, G) + WHPX_SHA_S1(E) + wk0 + H;
++        AA = t + WHPX_SHA_MAJ(A, B, C) + WHPX_SHA_S0(A);
++        EE = t + D;
++        d[2] = AA; d[0] = EE;
++        D = C; C = B; B = A; A = AA;
++        H = G; G = F; F = E; E = EE;
++        t = WHPX_SHA_CH(E, F, G) + WHPX_SHA_S1(E) + wk1 + H;
++        AA = t + WHPX_SHA_MAJ(A, B, C) + WHPX_SHA_S0(A);
++        EE = t + D;
++        d[3] = AA; d[1] = EE;
++        break;
++    }
++    case 0xcc:                                              /* sha256msg1 */
++        d[0] = a[0] + WHPX_SHA_M0(a[1]); d[1] = a[1] + WHPX_SHA_M0(a[2]);
++        d[2] = a[2] + WHPX_SHA_M0(a[3]); d[3] = a[3] + WHPX_SHA_M0(b[0]);
++        break;
++    case 0xcd:                                              /* sha256msg2 */
++        d[0] = a[0] + WHPX_SHA_M1(b[2]); d[1] = a[1] + WHPX_SHA_M1(b[3]);
++        d[2] = a[2] + WHPX_SHA_M1(d[0]); d[3] = a[3] + WHPX_SHA_M1(d[1]);
++        break;
++    }
++}
++
++/* true: emulated (env updated, vcpu dirty); false: not a SHA-NI instruction. */
++static bool whpx_emulate_sha(CPUState *cpu, CPUX86State *env,
++                             const uint8_t *b, unsigned n)
++{
++    unsigned i = 0, rex = 0, op, mod, reg, rm, len;
++    uint64_t addr = 0, seg = 0;
++    bool is3a, riprel = false;
++    uint8_t imm = 0;
++    uint32_t a[4], s[4], d[4] = { 0 };
++    int k;
++
++    if (!(env->hflags & HF_CS64_MASK)) {
++        return false;
++    }
++    for (; i < n; i++) {
++        if (b[i] == 0x64) {
++            seg = env->segs[R_FS].base;
++        } else if (b[i] == 0x65) {
++            seg = env->segs[R_GS].base;
++        } else if (b[i] != 0x2e && b[i] != 0x36 && b[i] != 0x3e &&
++                   b[i] != 0x26) {
++            break;          /* 66/f2/f3/67: not the NP SHA forms */
++        }
++    }
++    if (i < n && (b[i] & 0xf0) == 0x40) {
++        rex = b[i++];
++    }
++    if (i + 3 > n || b[i] != 0x0f || (b[i + 1] != 0x38 && b[i + 1] != 0x3a)) {
++        return false;
++    }
++    is3a = b[i + 1] == 0x3a;
++    op = b[i + 2];
++    if (is3a ? op != 0xcc : (op < 0xc8 || op > 0xcd)) {
++        return false;
++    }
++    i += 3;
++    if (i >= n) {
++        return false;
++    }
++    mod = b[i] >> 6;
++    reg = ((b[i] >> 3) & 7) | ((rex & 4) << 1);
++    rm = b[i] & 7;
++    i++;
++    if (mod != 3) {
++        if (rm == 4) {
++            unsigned sib, idx, base;
++
++            if (i >= n) {
++                return false;
++            }
++            sib = b[i++];
++            idx = ((sib >> 3) & 7) | ((rex & 2) << 2);
++            base = (sib & 7) | ((rex & 1) << 3);
++            if (idx != 4) {
++                addr = env->regs[idx] << (sib >> 6);
++            }
++            if ((sib & 7) == 5 && mod == 0) {
++                int32_t disp;
++
++                if (i + 4 > n) {
++                    return false;
++                }
++                memcpy(&disp, b + i, 4);
++                addr += (int64_t)disp;
++                i += 4;
++            } else {
++                addr += env->regs[base];
++            }
++        } else if (rm == 5 && mod == 0) {
++            riprel = true;
++        } else {
++            addr = env->regs[rm | ((rex & 1) << 3)];
++        }
++        if (mod == 1) {
++            if (i + 1 > n) {
++                return false;
++            }
++            addr += (int64_t)(int8_t)b[i++];
++        } else if (mod == 2 || riprel) {
++            int32_t disp;
++
++            if (i + 4 > n) {
++                return false;
++            }
++            memcpy(&disp, b + i, 4);
++            addr += (int64_t)disp;
++            i += 4;
++        }
++    }
++    if (is3a) {
++        if (i >= n) {
++            return false;
++        }
++        imm = b[i++];
++    }
++    len = i;
++    if (riprel) {
++        addr += env->eip + len;
++    }
++    for (k = 0; k < 4; k++) {
++        a[k] = env->xmm_regs[reg].ZMM_L(k);
++    }
++    if (mod == 3) {
++        unsigned r = rm | ((rex & 1) << 3);
++
++        for (k = 0; k < 4; k++) {
++            s[k] = env->xmm_regs[r].ZMM_L(k);
++        }
++    } else if (cpu_memory_rw_debug(cpu, addr + seg, s, 16, false)) {
++        return false;       /* not mapped: leave the #UD (logged) */
++    }
++    whpx_sha_compute(op, is3a, imm, env->xmm_regs[0].ZMM_L(0),
++                     env->xmm_regs[0].ZMM_L(1), a, s, d);
++    for (k = 0; k < 4; k++) {
++        env->xmm_regs[reg].ZMM_L(k) = d[k];
++    }
++    env->eip += len;
++    cpu->vcpu_dirty = true;
++    return true;
++}
++
+ static int whpx_handle_ud(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *ctx)
+ {
+     struct whpx_state *whpx = &whpx_global;
+@@ -3428,6 +3624,15 @@
+         }
+     }
+ 
++    if (whpx_emulate_sha(cpu, env, insn, n)) {
++        qatomic_inc(&whpx->stat_sha_emulated);
++        if (qemu_loglevel_mask(LOG_UNIMP) &&
++            whpx_first_seen((3ULL << 62) | ldl_be_p(insn))) {
++            qemu_log("[WHPX-SHA] emulated cpu %d bytes %02x %02x %02x %02x %02x\n",
++                     cpu->cpu_index, insn[0], insn[1], insn[2], insn[3], insn[4]);
++        }
++        return 0;
++    }
+     qatomic_inc(&whpx->stat_ud_reinjected);
+     if (qemu_loglevel_mask(LOG_GUEST_ERROR) &&
+         whpx_first_seen((2ULL << 62) | (env->eip & 0x3fffffffffffffffULL))) {
+@@ -3524,7 +3729,7 @@
+         PRIu64 ",\"amd_emulated\":%" PRIu64 ",\"rdtsc\":%" PRIu64
+         ",\"rdtsc_exit\":%s,\"gp\":%" PRIu64 ",\"msr_gp_fixed\":%" PRIu64
+         ",\"mmio_simd\":%" PRIu64 ",\"mmio_gpr\":%" PRIu64
+-        ",\"mmio_mov\":%" PRIu64 "}",
++        ",\"mmio_mov\":%" PRIu64 ",\"sha_emulated\":%" PRIu64 "}",
+         qatomic_read(&whpx->stat_cpuid), qatomic_read(&whpx->stat_msr),
+         qatomic_read(&whpx->stat_msr_unhandled), qatomic_read(&whpx->stat_ud),
+         qatomic_read(&whpx->stat_hypercall),
+@@ -3534,7 +3739,8 @@
+         qatomic_read(&whpx->stat_gp), qatomic_read(&whpx->stat_msr_gp_fixed),
+         qatomic_read(&whpx->stat_mmio_simd),
+         qatomic_read(&whpx->stat_mmio_gpr),
+-        qatomic_read(&whpx->stat_mmio_mov));
++        qatomic_read(&whpx->stat_mmio_mov),
++        qatomic_read(&whpx->stat_sha_emulated));
+     /* top 16 MSR exits, "w" = wrmsr */
+     {
+         bool used[WHPX_MSR_HIST] = {};

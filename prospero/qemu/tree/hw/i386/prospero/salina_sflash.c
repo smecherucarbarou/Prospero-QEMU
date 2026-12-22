@@ -44,6 +44,7 @@
 #include "system/block-backend.h"
 #include "hw/pci/pci.h"
 #include "hw/i386/prospero.h"
+#include "dma.h"
 
 #define SF_CTL      0x00
 #define SF_BITS     0x04
@@ -119,23 +120,36 @@ static void sf_dma(PCIDevice *d, uint8_t *st)
     BlockBackend *blk = blk_by_name("salina-sflash");
     g_autofree uint8_t *buf = NULL;
 
-    if (!len || len > SF_DMA_MAX) {
-        return;
+    stl_le_p(st + SF_DMA_GO, 0);
+    stl_le_p(st + SF_DSTS, 0);
+    if (!len || len > SF_DMA_MAX ||
+        !prospero_dma_ram_ok(d, bus, len, true, UINT64_MAX)) {
+        goto failed;
     }
-    buf = g_malloc(len);
-    memset(buf, 0xff, len);
-    if (blk) {
-        blk_pread(blk, faddr, len, buf, 0);
+    buf = g_try_malloc(len);
+    if (!buf) {
+        goto failed;
     }
-    pci_dma_write(d, bus, buf, len);
+    if (!blk) {
+        memset(buf, 0xff, len);
+    } else if (blk_pread(blk, faddr, len, buf, 0) < 0) {
+        goto failed;
+    }
+    if (pci_dma_write(d, bus, buf, len) != MEMTX_OK) {
+        goto failed;
+    }
     if (sf_dma_logged++ < SF_LOG_MAX) {
         qemu_log_mask(LOG_UNIMP, "prospero-sflash: DMA flash 0x%08x -> bus "
                       "0x%08x, %u bytes%s\n", faddr, bus, len,
                       blk ? "" : " (no image: 0xff)");
     }
-    stl_le_p(st + SF_DMA_GO, 0);
     stl_le_p(st + SF_DSTS, 1);
     prospero_regfn_msi(d, SF_VECTOR);
+    return;
+
+failed:
+    qemu_log_mask(LOG_GUEST_ERROR, "prospero-sflash: DMA failed flash=0x%08x "
+                  "bus=0x%08x bytes=%u\n", faddr, bus, len);
 }
 
 static void sf_hook(void *opaque, int bar, uint64_t offset, uint64_t value,

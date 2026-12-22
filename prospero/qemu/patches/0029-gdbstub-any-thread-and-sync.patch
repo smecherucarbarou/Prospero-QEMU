@@ -1,0 +1,67 @@
+gdbstub: "any thread" keeps the stopped thread; sync state for memory
+
+gdb sends Hg with thread 0 before reading process memory.  Taking the
+first CPU there made memory and register access after a stop on CPU 1 use
+CPU 0's page tables (another guest process): reads failed or returned
+another process's data and writes went to the wrong process.  Keep the
+current thread when it belongs to the requested process.
+Memory and single-register access also synchronize the accelerator's CPU
+state first, since the translation uses CR3 and the paging mode (no-op
+under TCG).
+
+diff --git a/gdbstub/gdbstub.c b/gdbstub/gdbstub.c
+index c3c944e..0f3b710 100644
+--- a/gdbstub/gdbstub.c
++++ b/gdbstub/gdbstub.c
+@@ -1143,6 +1143,17 @@ static void handle_set_thread(GArray *params, void *user_ctx)
+         gdb_put_packet("E22");
+         return;
+     }
++    /*
++     * "Hg" with thread 0 ("any thread", gdb sends Hgp1.0 before reading
++     * process memory) keeps the current thread when it qualifies.  Taking
++     * the first CPU instead made memory reads and writes after a stop on
++     * CPU 1 go through CPU 0's page tables (another process).
++     */
++    if (!tid && gdb_get_cmd_param(params, 0)->opcode == 'g' &&
++        gdbserver_state.g_cpu &&
++        (!pid || gdb_get_cpu_pid(gdbserver_state.g_cpu) == pid)) {
++        cpu = gdbserver_state.g_cpu;
++    }
+ 
+     /*
+      * Note: This command is deprecated and modern gdb's will be using the
+@@ -1231,6 +1242,7 @@ static void handle_set_reg(GArray *params, void *user_ctx)
+         return;
+     }
+ 
++    cpu_synchronize_state(gdbserver_state.g_cpu);
+     reg_size = strlen(gdb_get_cmd_param(params, 1)->data) / 2;
+     gdb_hextomem(gdbserver_state.mem_buf, gdb_get_cmd_param(params, 1)->data, reg_size);
+     gdb_write_register(gdbserver_state.g_cpu, gdbserver_state.mem_buf->data,
+@@ -1247,6 +1259,7 @@ static void handle_get_reg(GArray *params, void *user_ctx)
+         return;
+     }
+ 
++    cpu_synchronize_state(gdbserver_state.g_cpu);
+     reg_size = gdb_read_register(gdbserver_state.g_cpu,
+                                  gdbserver_state.mem_buf,
+                                  gdb_get_cmd_param(params, 0)->val_ull);
+@@ -1278,6 +1291,8 @@ static void handle_write_mem(GArray *params, void *user_ctx)
+ 
+     gdb_hextomem(gdbserver_state.mem_buf, gdb_get_cmd_param(params, 2)->data,
+                  gdb_get_cmd_param(params, 1)->val_ull);
++    /* the translation uses CR3/paging state: fetch it from the accelerator */
++    cpu_synchronize_state(gdbserver_state.g_cpu);
+     if (gdb_target_memory_rw_debug(gdbserver_state.g_cpu,
+                                    gdb_get_cmd_param(params, 0)->val_ull,
+                                    gdbserver_state.mem_buf->data,
+@@ -1305,6 +1320,8 @@ static void handle_read_mem(GArray *params, void *user_ctx)
+     g_byte_array_set_size(gdbserver_state.mem_buf,
+                           gdb_get_cmd_param(params, 1)->val_ull);
+ 
++    /* the translation uses CR3/paging state: fetch it from the accelerator */
++    cpu_synchronize_state(gdbserver_state.g_cpu);
+     if (gdb_target_memory_rw_debug(gdbserver_state.g_cpu,
+                                    gdb_get_cmd_param(params, 0)->val_ull,
+                                    gdbserver_state.mem_buf->data,

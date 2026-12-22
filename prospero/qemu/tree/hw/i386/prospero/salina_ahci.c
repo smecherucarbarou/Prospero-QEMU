@@ -67,4 +67,5 @@ void prospero_salina_ahci_attach(PCIDevice *fn, const char *drive_id)
     memory_region_add_subregion_overlap(prospero_regfn_bar_mr(fn, 0),
                                         SALINA_AHCI_BAR0_OFFSET,
                                         &sa->ahci.mem, 1);
+    prospero_regfn_set_ahci(fn, &sa->ahci);
 }

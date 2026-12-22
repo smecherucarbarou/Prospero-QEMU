@@ -1,0 +1,33 @@
+{
+ "width": 416,
+ "height": 240,
+ "depth": 8,
+ "encode": "ffmpeg -v error -y -f lavfi -i testsrc2=size=416x240:rate=24,fade=in:0:20 -frames:v 24 -pix_fmt yuv420p -c:v libx265 -x265-params crf=30:keyint=16:min-keyint=16:scenecut=0:open-gop=0:bframes=4:b-adapt=0:b-pyramid=1:ref=4:weightp=1:weightb=1:sao=1:rect=1:amp=1:info=0:frame-threads=1:pools=4:log-level=error -bsf:v filter_units=remove_types=39|40 -f hevc main_b.hevc",
+ "decode": "ffmpeg -v error -i main_b.hevc -fps_mode passthrough -f rawvideo -pix_fmt yuv420p -",
+ "frames": [
+  "acd90ec2222d40ed361ac014f563cea14819a8db8de909b07adebcb9dda20d2a",
+  "e270fbc4d0428bb4d6db14ee79aab7473fdd6603d74ce2649970d7aa9e3e55ea",
+  "4c736c153f723b1b2601b34d54f0b136da1eaeb192b2cf19d5dee783c5f8560b",
+  "888fbc2823c5cbfe2ca90c3ff7aa4906b4cceaa4999972cc309db2d6f38944a6",
+  "0f7e37ee3882c50d835215fa76fba34760d75ee69d5e40e66f1ddf3b8e61f875",
+  "b9cd1a37bc08fb5e78ca337f5e435136787e34dfc699a07d4e3f76795654eece",
+  "3da139746602617af346cc7c8fba1964779a5561d6bb86f4f1c2c4441f164a74",
+  "cfe584831474a0628cad386d844e4a3d3deb6477a045eb34094d2011dfaca4db",
+  "06895a6b54033389c6bdead60b2d3a2487089ef083f01dc54b7605ee6ca8f85b",
+  "13b8f25b3ec39ff96e1932c5339838c6471cbd5ca567ddc3ada5b8206a3e5b94",
+  "0077b1519e67ada962bc815a36dc033e641a0e6cfa9fe8a45cc8ced600176d9e",
+  "ee7d5136748a7e1e1240eca045cb13add540d818db2812c726fd6d76d73ab820",
+  "8e02e9f905c4eff70504073253a740a7230d1fbb4e59f79460fd8b40f80f6209",
+  "f8bd28f0fbd0af3ab14f1ccf2d06144f8e0521d88e2c20e6c074493c5ec129d4",
+  "e0b2c9304f601e32b70a250440b3eed260f5b30d60783627432b9afeea2d8122",
+  "c3ca95e3ec8656bd946012a62847d06dfb6f95335a6562cf930ba64f91f5f8a3",
+  "96e88ce40f46105abec73c6b0aebf4ea72a764949669db3e156005bf89509554",
+  "f4823660ecae6f3086eaeb4b8ec408a39d0777b60a5c16d96a19b8b3c3fdb028",
+  "8a3db25db62965a93980942329bbb6fa5d4fe8a30444c69e95c6111a8846ec9b",
+  "e6683a1cefa1ccf5b196047db3fa6b1ec0e39fcd712f3cd77f2b43fa9141d326",
+  "e4fc030909fc15e6adb8b635d94f1771f2aac46f7d1b4b86a911a92a4c43c13c",
+  "6214baf2aa61618952fb6a53bda95a63480a4143b6ee76c356cd2eaa761e3902",
+  "abfc4edef6e78315c2b77bfd946981d67d8e17bfaaff2241cce104a78a83fdf3",
+  "b0fe2c46bd03861c3961022118af20cd6104cd6c83509df09e9e3cef008150ba"
+ ]
+}

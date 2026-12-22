@@ -1,0 +1,57 @@
+From: Prospero
+Subject: [PATCH] cpus: note the BQL owner for the stall reporter
+
+The board's PROSPERO_STALL_LOG watchdog names the code that keeps the BQL.
+
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -567,6 +567,19 @@
+ }
+ 
+ /*
++ * Who holds the BQL and since when, for the stall reporter of the board
++ * (PROSPERO_STALL_LOG). The host thread id is 0 while it is free.
++ */
++int prospero_bql_owner;
++int64_t prospero_bql_since;
++
++static void prospero_bql_note(bool held)
++{
++    qatomic_set(&prospero_bql_since, held ? get_clock_realtime() : 0);
++    qatomic_set(&prospero_bql_owner, held ? qemu_get_thread_id() : 0);
++}
++
++/*
+  * The BQL is taken from so many places that it is worth profiling the
+  * callers directly, instead of funneling them all through a single function.
+  */
+@@ -576,23 +589,29 @@
+ 
+     g_assert(!bql_locked());
+     bql_lock_fn(&bql, file, line);
++    prospero_bql_note(true);
+ }
+ 
+ void bql_unlock(void)
+ {
+     g_assert(bql_locked());
+     g_assert(!bql_unlock_blocked);
++    prospero_bql_note(false);
+     qemu_mutex_unlock(&bql);
+ }
+ 
+ void qemu_cond_wait_bql(QemuCond *cond)
+ {
++    prospero_bql_note(false);
+     qemu_cond_wait(cond, &bql);
++    prospero_bql_note(true);
+ }
+ 
+ void qemu_cond_timedwait_bql(QemuCond *cond, int ms)
+ {
++    prospero_bql_note(false);
+     qemu_cond_timedwait(cond, &bql, ms);
++    prospero_bql_note(true);
+ }
+ 
+ /* signal CPU creation */

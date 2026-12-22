@@ -78,7 +78,8 @@ ProsperoDcn *prospero_dcn_create(PCIDevice *gpu, uint32_t *regs,
                                  uint64_t *flip_addr, QEMUTimer **irq_timers,
                                  ProsperoGpuEngine *engine);
 void prospero_dcn_reset(ProsperoDcn *d);
-void prospero_dcn_restore(ProsperoDcn *d);
+int prospero_dcn_restore(ProsperoDcn *d, bool has_flip_vmids);
+extern const struct VMStateDescription vmstate_prospero_dcn_flip_vmids;
 uint32_t prospero_dcn_read(ProsperoDcn *d, uint32_t off, uint32_t v);
 void prospero_dcn_write(ProsperoDcn *d, uint32_t off, uint32_t v,
                         uint32_t old);
@@ -90,7 +91,7 @@ const char *prospero_dcn_state(ProsperoDcn *d);
 #define PROSPERO_PSP_PAGE       0xfdc10000ULL  /* PSP C2P mailbox page   */
 #define PROSPERO_PSP_CMDRESP    0x570          /* returned by 808c4580   */
 
-#define PROSPERO_TMR_SLOTS      32
+#define PROSPERO_TMR_SLOTS      64
 
 typedef struct ProsperoTmr {
     bool reserved;      /* hypervisor reservation (VMMCALL 0x14) */
@@ -129,11 +130,17 @@ uint8_t *prospero_regfn_store(PCIDevice *d, int bar);
 MemoryRegion *prospero_regfn_bar_mr(PCIDevice *d, int bar);
 void prospero_regfn_msi(PCIDevice *d, unsigned vector);
 void prospero_salina_emc_attach(PCIDevice *glue);
+void prospero_ajm_acp_attach(PCIDevice *ajm);
+typedef struct Mp4FwState Mp4FwState;
+extern const VMStateDescription vmstate_prospero_mp4_fw;
+void prospero_regfn_set_mp4(PCIDevice *dev, Mp4FwState *mp4);
 void prospero_salina_gbe_create(Object *owner);
 void prospero_mp4_fw_attach(PCIDevice *mp4);
 void prospero_salina_usbphy_attach(PCIDevice *fn);
 void prospero_salina_sflash_attach(PCIDevice *glue);
 void prospero_salina_ahci_attach(PCIDevice *fn, const char *drive_id);
+typedef struct AHCIState AHCIState;
+void prospero_regfn_set_ahci(PCIDevice *dev, AHCIState *ahci);
 void prospero_salina_xhci_attach(PCIDevice *fn, const char *drive_id);
 void prospero_regfn_add_counter(PCIDevice *d, int bar, uint32_t offset,
                                 uint64_t hz);
@@ -158,6 +165,9 @@ PCIDevice *prospero_regfn_create_pasid(Object *owner, const char *name,
                                        bool pcie, bool pasid);
 /* prospero_sbl_doorbell result bit: a reply was written at pa; post it. */
 #define PROSPERO_SBL_REPLY  (1u << 31)
+typedef struct ProsperoSblMigration ProsperoSblMigration;
+extern const VMStateDescription vmstate_prospero_sbl;
+ProsperoSblMigration *prospero_sbl_migration(void);
 uint32_t prospero_sbl_doorbell(unsigned channel, uint32_t cmd, uint64_t pa);
 void prospero_sbl_reset(void);
 /* C2P command 0x79 (synchronous SysMail); false = failed with -5 */

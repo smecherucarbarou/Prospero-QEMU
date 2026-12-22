@@ -1,0 +1,17 @@
+{
+ "width": 256,
+ "height": 160,
+ "depth": 8,
+ "encode": "ffmpeg -v error -y -f lavfi -i mandelbrot=size=256x160:rate=24 -frames:v 8 -pix_fmt yuv420p -c:v libx265 -x265-params crf=26:bframes=2:ref=2:scaling-list=scaling.txt:info=0:frame-threads=1:pools=4:log-level=error -bsf:v filter_units=remove_types=39|40 -f hevc main_scaling.hevc",
+ "decode": "ffmpeg -v error -i main_scaling.hevc -fps_mode passthrough -f rawvideo -pix_fmt yuv420p -",
+ "frames": [
+  "351c37e7186fdd8348f89d108097c0596670fd9feebdfbed54aa80dd5f2fa956",
+  "1fc2ba826dbc35fad1945511903f4372e42ef4ab9b60a53576e97ad0af82389c",
+  "a1f3676437c8dd5f0e4355a4fd63e8758d4481f156306bae8ba37f85f3cbd3c9",
+  "df8f6f657d22e410131790363e28fde08ea8af37b5097381a22c4bd5b3437918",
+  "c041193203f74bbc9ac35b7a6c76581c6bbbed75b3967363d4064b9018c59837",
+  "7954487e225e7717d071b63c6a75070b3af40690afcaa955cce3c0e8c98f18b5",
+  "924545becbd541992e572cf23f778a98dc5b709aada88ab052fa30c752af03e1",
+  "fdc3a41e1f53f47f939b898110d6a043b1570b4b745fd70538f442026c63802c"
+ ]
+}

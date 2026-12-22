@@ -264,6 +264,7 @@ static void decode_sop1(RdnaInsn *o, uint32_t op)
     case 9: set_salu(o, RDNA_A_WQM, 1, true); break;
     case 10: set_salu(o, RDNA_A_WQM, 1, true); set_wide(o, 1); break;
     case 11: set_salu(o, RDNA_A_BREV, 1, false); break;
+    case 12: set_salu(o, RDNA_A_BREV, 1, false); set_wide(o, 1); break;
     case 13: set_salu(o, RDNA_A_BCNT0, 1, true); break;
     case 14: set_salu(o, RDNA_A_BCNT0, 1, true); o->src_wide = 1; break;
     case 15: set_salu(o, RDNA_A_BCNT1, 1, true); break;
@@ -273,13 +274,36 @@ static void decode_sop1(RdnaInsn *o, uint32_t op)
     case 19: set_salu(o, RDNA_A_FF1, 1, false); break;
     case 20: set_salu(o, RDNA_A_FF1, 1, false); o->src_wide = 1; break;
     case 21: set_salu(o, RDNA_A_FFBH_U, 1, false); break;
+    case 22: set_salu(o, RDNA_A_FFBH_U, 1, false); o->src_wide = 1; break;
     case 23: set_salu(o, RDNA_A_FFBH_I, 1, false); break;
+    case 24: set_salu(o, RDNA_A_FFBH_I, 1, false); o->src_wide = 1; break;
     case 25: set_salu(o, RDNA_A_SEXT8, 1, false); break;
     case 26: set_salu(o, RDNA_A_SEXT16, 1, false); break;
     case 27: set_salu(o, RDNA_A_BITSET0, 1, false); o->src2_is_dst = true; break;
+    case 28:
+        set_salu(o, RDNA_A_BITSET0, 1, false);
+        o->src2_is_dst = true;
+        set_wide(o, 0);
+        break;
     case 29: set_salu(o, RDNA_A_BITSET1, 1, false); o->src2_is_dst = true; break;
+    case 30:
+        set_salu(o, RDNA_A_BITSET1, 1, false);
+        o->src2_is_dst = true;
+        set_wide(o, 0);
+        break;
+    case 44: set_salu(o, RDNA_A_QUADMASK, 1, true); break;
+    case 45: set_salu(o, RDNA_A_QUADMASK, 1, true); set_wide(o, 1); break;
+    case 59:                     /* s_bitreplicate_b64_b32: 32 -> 64 */
+        set_salu(o, RDNA_A_BITREPLICATE, 1, false);
+        set_wide(o, 0);
+        break;
     case 31:
         o->kind = RDNA_K_GETPC;
+        o->dst_wide = true;
+        break;
+    case 33: /* RDNA 2 ISA, SOP1 S_SWAPPC_B64 */
+        o->kind = RDNA_K_SWAPPC;
+        o->src_wide = 1;
         o->dst_wide = true;
         break;
     case 52: set_salu(o, RDNA_A_ABS_I, 1, true); break;
@@ -447,6 +471,15 @@ static void decode_vop1(RdnaInsn *o, uint32_t op)
     case 0x3b: alu = RDNA_A_FFBH_I; break;
     case 0x3f: alu = RDNA_A_FREXP_EXP; break;
     case 0x40: alu = RDNA_A_FREXP_MANT; break;
+    case 0x42: case 0x43: case 0x44: case 0x48:     /* v_movrel*_b32 */
+        if (o->sdwa || o->dpp || (op != 0x42 && o->src[0] < OPND_VGPR0)) {
+            return;
+        }
+        o->kind = RDNA_K_LANE;
+        o->alu = op == 0x42 ? RDNA_LANE_MOVRELD : op == 0x43 ? RDNA_LANE_MOVRELS :
+                 op == 0x44 ? RDNA_LANE_MOVRELSD : RDNA_LANE_MOVRELSD_2;
+        o->nsrc = 1;
+        return;
     default: return;
     }
     set_valu(o, alu, 1);
@@ -745,6 +778,9 @@ static void decode_mimg(RdnaInsn *o, uint32_t op)
              (o->lod_mode == RDNA_LOD_BIAS) +
              (o->lod_mode == RDNA_LOD_EXPLICIT) +
              (o->img_deriv ? 2u * MIN(ncoord[o->dim], 2u) : 0u);
+    } else if (op == 96u) {
+        o->mem_op = RDNA_M_LOD;
+        o->img_sample = true;
     } else {
         o->kind = RDNA_K_INVALID;
     }
@@ -1347,7 +1383,10 @@ bool rdna_eval_alu(uint32_t alu, bool wide, uint64_t a, uint64_t b,
     case RDNA_A_MOV:
     case RDNA_A_SWAP: r = (alu == RDNA_A_SWAP) ? b : a; break;
     case RDNA_A_NOT: r = ~a; break;
-    case RDNA_A_BREV: r = revbit32(a32); break;
+    case RDNA_A_BREV:
+        r = wide ? ((uint64_t)revbit32(a32) << 32) | revbit32((uint32_t)(a >> 32))
+                 : revbit32(a32);
+        break;
     case RDNA_A_BCNT0: r = bits - ctpop64(a & mask); break;
     case RDNA_A_BCNT1: r = ctpop64(a & mask); break;
     case RDNA_A_FF0:
@@ -1358,8 +1397,19 @@ bool rdna_eval_alu(uint32_t alu, bool wide, uint64_t a, uint64_t b,
         a &= mask;
         r = a ? ctz64(a) : 0xffffffffu;
         break;
-    case RDNA_A_FFBH_U: r = a32 ? clz32(a32) : 0xffffffffu; break;
+    case RDNA_A_FFBH_U:
+        if (wide) {
+            r = a ? clz64(a) : 0xffffffffu;
+            break;
+        }
+        r = a32 ? clz32(a32) : 0xffffffffu;
+        break;
     case RDNA_A_FFBH_I:
+        if (wide) {
+            a = ((int64_t)a < 0) ? ~a : a;
+            r = a ? clz64(a) : 0xffffffffu;
+            break;
+        }
         a32 = (ia < 0) ? ~a32 : a32;
         r = a32 ? clz32(a32) : 0xffffffffu;
         break;
@@ -1370,6 +1420,20 @@ bool rdna_eval_alu(uint32_t alu, bool wide, uint64_t a, uint64_t b,
         for (i = 0; i < bits; i += 4u) {
             if ((a >> i) & 0xfu) {
                 r |= 0xfULL << i;
+            }
+        }
+        break;
+    case RDNA_A_QUADMASK:
+        for (i = 0; i < bits; i += 4u) {
+            if ((a >> i) & 0xfu) {
+                r |= 1ULL << (i / 4u);
+            }
+        }
+        break;
+    case RDNA_A_BITREPLICATE:
+        for (i = 0; i < 32u; i++) {
+            if ((a32 >> i) & 1u) {
+                r |= 3ULL << (2u * i);
             }
         }
         break;
@@ -1955,4 +2019,73 @@ void rdna_format_pack(const RdnaFormat *f, const uint32_t in[4],
         stl_le_p(raw + i * 4u, w[i]);
     }
     memcpy(dst, raw, f->bytes);
+}
+
+/* ------------------------------------------------------------------ DPP */
+
+/*
+ * DPP source lane for src0 (RDNA ISA "DPP16"/"DPP8"); rows of 16 lanes,
+ * so it serves wave32 and wave64. Returns false when the
+ * lane must not be written (row/bank mask, or invalid source without
+ * bound_ctrl); *zero = invalid source with bound_ctrl (reads 0).
+ */
+bool rdna_dpp_lane(const RdnaInsn *in, unsigned lane, unsigned *src, bool *zero)
+{
+    uint32_t enc = in->w[0] & 0x1ff, x = in->w[1];
+    unsigned r = lane % 16, row = lane / 16, s;
+    int t;
+
+    *zero = false;
+    if (enc == 233u || enc == 234u) {                   /* DPP8 */
+        *src = (lane & ~7u) + ((x >> (8 + 3 * (lane % 8))) & 7);
+        return true;
+    }
+    {
+        uint32_t ctrl = (x >> 8) & 0x1ff, bound = (x >> 19) & 1;
+
+        if (!(((x >> 28) >> row) & 1) || !(((x >> 24) >> ((lane % 16) / 4)) & 1)) {
+            return false;
+        }
+        if (ctrl < 0x100) {
+            *src = (lane & ~3u) + ((ctrl >> (2 * (lane & 3))) & 3);
+            return true;
+        }
+        if (ctrl >= 0x101 && ctrl <= 0x10f) {
+            t = r + (ctrl & 0xf);
+        } else if (ctrl >= 0x111 && ctrl <= 0x11f) {
+            t = (int)r - (int)(ctrl & 0xf);
+        } else if (ctrl >= 0x121 && ctrl <= 0x12f) {
+            t = (r - (ctrl & 0xf)) & 15;
+        } else if (ctrl == 0x140) {
+            t = 15 - r;
+        } else if (ctrl == 0x141) {
+            t = (r & 8) + 7 - (r & 7);
+        } else if (ctrl >= 0x150 && ctrl <= 0x15f) {
+            t = ctrl & 0xf;
+        } else if (ctrl >= 0x160 && ctrl <= 0x16f) {
+            t = r ^ (ctrl & 0xf);
+        } else {
+            return false;
+        }
+        if (t < 0 || t > 15) {
+            if (!bound) {
+                return false;
+            }
+            *zero = true;
+            t = 0;
+        }
+        s = row * 16 + t;
+        *src = s;
+        return true;
+    }
+}
+
+uint32_t rdna_dpp_mods(const RdnaInsn *in, unsigned i, bool abs_not_neg)
+{
+    uint32_t enc = in->w[0] & 0x1ff, x = in->w[1];
+
+    if (!in->dpp || enc != 250u || i > 1) {
+        return 0;
+    }
+    return (x >> (20 + 2 * i + (abs_not_neg ? 1 : 0))) & 1;
 }

@@ -10,6 +10,7 @@
 #ifndef HW_I386_PROSPERO_H
 #define HW_I386_PROSPERO_H
 
+#include "qemu/thread.h"
 #include "qom/object.h"
 
 #define TYPE_PROSPERO_MACHINE   MACHINE_TYPE_NAME("prospero")
@@ -26,6 +27,11 @@
 #define TYPE_PROSPERO_TITANIA_GLUE "prospero-titania-glue"
 #define TYPE_PROSPERO_REGFN     "prospero-regfn"
 #define TYPE_PROSPERO_PSP_PCI   "prospero-psp-pci"
+#define TYPE_PROSPERO_AZALIA    "prospero-azalia"
+void prospero_audio_thread_priority(void);
+/* PROSPERO_AUDIO_TRACE (azalia.c): one event of a block of sound */
+void prospero_audio_trace(char ev, uint32_t value);
+bool prospero_audio_tracing(void);
 #define TYPE_PROSPERO_PCIFN     "prospero-pci-function"
 #define PROSPERO_SOC_BUS        0x40
 #define TYPE_PROSPERO_ECAM      "prospero-ecam"
@@ -42,6 +48,7 @@ typedef struct ProsperoDcn ProsperoDcn;
 typedef struct ProsperoGpuCp ProsperoGpuCp;
 typedef struct ProsperoGpuSdma ProsperoGpuSdma;
 typedef struct ProsperoGpuEngine {
+    QemuMutex ih_lock;              /* interrupt ring: any thread may post */
     PCIDevice *gpu;
     uint32_t *r;
     bool enabled;
@@ -64,6 +71,7 @@ void prospero_gpu_shader_invalidate(void);
 extern const struct VMStateDescription vmstate_prospero_gpu_engine;
 ProsperoGpuEngine *prospero_gpu_engine_create(PCIDevice *gpu, uint32_t *regs,
                                               bool enabled);
+void prospero_gpu_ih_rptr_write(ProsperoGpuEngine *e, uint32_t v);
 void prospero_gpu_engine_write(ProsperoGpuEngine *e, uint32_t off, uint32_t old);
 void prospero_gpu_engine_doorbell(ProsperoGpuEngine *e, uint32_t off,
                                   uint64_t value, unsigned size);
@@ -71,6 +79,10 @@ char *prospero_gpu_engine_state(ProsperoGpuEngine *e);
 void prospero_gpu_engine_reset(ProsperoGpuEngine *e);
 bool prospero_gpu_ih_push_ex(ProsperoGpuEngine *e, uint8_t client, uint8_t source,
                              uint8_t ring_id, uint8_t vmid, uint32_t context);
+bool prospero_gpu_ih_post(ProsperoGpuEngine *e, uint8_t client, uint8_t source,
+                          uint8_t ring_id, uint8_t vmid, uint32_t context,
+                          bool *msi);
+void prospero_gpu_ih_notify(ProsperoGpuEngine *e);
 bool prospero_gpu_ih_push(ProsperoGpuEngine *e, uint8_t client, uint8_t source,
                          uint32_t context);
 ProsperoDcn *prospero_dcn_create(PCIDevice *gpu, uint32_t *regs,
@@ -109,6 +121,7 @@ void prospero_hv_note_blocker(Object *hv, const char *fmt, ...)
 void prospero_fabric_create(Object *owner, PCIBus *root, PCIBus **soc_bus,
                             PCIBus **gpu_bus);
 void prospero_ecam_create(Object *owner, PCIBus *root);
+bool prospero_rc_smn(PCIDevice *d, uint32_t a, unsigned size);
 PCIDevice *prospero_titania_f0_create(Object *owner, PCIBus *bus);
 PCIDevice *prospero_switchtec_create(Object *owner, PCIBus *bus);
 PCIDevice *prospero_titania_glue_create(Object *owner, PCIBus *bus);
@@ -126,6 +139,7 @@ void prospero_regfn_add_hook(PCIDevice *d, ProsperoRegFnHook hook,
 typedef void (*ProsperoRegFnResetHook)(void *opaque);
 void prospero_regfn_add_reset_hook(PCIDevice *d, ProsperoRegFnResetHook hook,
                                    void *opaque);
+void prospero_regfn_set_lockless_hooks(PCIDevice *d, bool on);
 uint8_t *prospero_regfn_store(PCIDevice *d, int bar);
 MemoryRegion *prospero_regfn_bar_mr(PCIDevice *d, int bar);
 void prospero_regfn_msi(PCIDevice *d, unsigned vector);
@@ -134,7 +148,7 @@ void prospero_ajm_acp_attach(PCIDevice *ajm);
 typedef struct Mp4FwState Mp4FwState;
 extern const VMStateDescription vmstate_prospero_mp4_fw;
 void prospero_regfn_set_mp4(PCIDevice *dev, Mp4FwState *mp4);
-void prospero_salina_gbe_create(Object *owner);
+void prospero_salina_gbe_attach(PCIDevice *fn, PCIDevice *glue);
 void prospero_mp4_fw_attach(PCIDevice *mp4);
 void prospero_salina_usbphy_attach(PCIDevice *fn);
 void prospero_salina_sflash_attach(PCIDevice *glue);

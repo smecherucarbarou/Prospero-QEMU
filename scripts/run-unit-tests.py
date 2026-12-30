@@ -26,11 +26,15 @@ LIB = 'libqemu-x86_64-softmmu.a.p/'
 TESTS = {
     'test-prospero-rdna': (('rdna_ir', 'rdna_spirv'), ()),
     'test-prospero-shader': (None, ('gpu_shader',)),
+    'test-prospero-acv': (('acv_wave', 'acv_vec', 'acv_fast', 'rdna_ir'), ()),
     'test-prospero-tess': (('gpu_tess',), ()),
     'test-prospero-gpu-cp': (None, ()),
     'test-prospero-vk-loss': (None, ('gpu_vk_draw',)),
+    'test-prospero-vk-cache': (None, ('gpu_vulkan',)),
     'test-prospero-dualsense': (('prospero_pad',), ()),
     'test-prospero-surface': (('rdna_ir',), ()),
+    'test-prospero-pipeline-key': (('gpu_vk_pipeline_key',), ()),
+    'test-prospero-dirty': ((), ()),
 }
 
 

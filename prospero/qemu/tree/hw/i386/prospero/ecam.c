@@ -24,6 +24,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qapi/error.h"
 #include "hw/core/sysbus.h"
 #include "hw/pci/pci.h"
@@ -45,6 +46,7 @@ struct ProsperoEcam {
     uint64_t base;
     uint64_t size;
     uint32_t reported;
+    PCIDevice *rc;      /* the root complex, once its SMN window was used */
 };
 
 /* The first accesses are reported (bounded) to show the guest uses ECAM. */
@@ -64,11 +66,31 @@ static PCIDevice *ecam_dev(ProsperoEcam *s, hwaddr addr)
     return pci_find_device(s->root, (addr >> 20) & 0xff, (addr >> 12) & 0xff);
 }
 
+/*
+ * An access to the SMN window of the root complex (00:00.0) needs no BQL.
+ * The first one takes it, finds the device and keeps it.
+ */
+static PCIDevice *ecam_smn(ProsperoEcam *s, hwaddr addr, unsigned size)
+{
+    PCIDevice *d = addr < 0x1000 ? qatomic_load_acquire(&s->rc) : NULL;
+
+    return d && prospero_rc_smn(d, addr, size) ? d : NULL;
+}
+
 static uint64_t ecam_read(void *opaque, hwaddr addr, unsigned size)
 {
     ProsperoEcam *s = opaque;
-    PCIDevice *d = ecam_dev(s, addr);
     uint32_t reg = addr & 0xfff;
+    PCIDevice *d = ecam_smn(s, addr, size);
+
+    if (d) {
+        return d->config_read(d, reg, size);
+    }
+    BQL_LOCK_GUARD();
+    d = ecam_dev(s, addr);
+    if (d && addr < 0x1000 && prospero_rc_smn(d, reg, size)) {
+        qatomic_store_release(&s->rc, d);
+    }
 
     uint64_t v = ~0ULL >> (64 - 8 * size);
 
@@ -82,9 +104,15 @@ static uint64_t ecam_read(void *opaque, hwaddr addr, unsigned size)
 static void ecam_write(void *opaque, hwaddr addr, uint64_t v, unsigned size)
 {
     ProsperoEcam *s = opaque;
-    PCIDevice *d = ecam_dev(s, addr);
     uint32_t reg = addr & 0xfff;
+    PCIDevice *d = ecam_smn(s, addr, size);
 
+    if (d) {
+        d->config_write(d, reg, v, size);
+        return;
+    }
+    BQL_LOCK_GUARD();
+    d = ecam_dev(s, addr);
     ecam_note(s, addr, true, v);
     if (d && reg + size <= pci_config_size(d)) {
         pci_host_config_write_common(d, reg, pci_config_size(d), v, size);
@@ -105,6 +133,7 @@ static void ecam_realize(DeviceState *dev, Error **errp)
 
     memory_region_init_io(&s->mmio, OBJECT(s), &ecam_ops, s,
                           "prospero-ecam", ECAM_SIZE);
+    memory_region_enable_lockless_io(&s->mmio);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->mmio);
 }
 

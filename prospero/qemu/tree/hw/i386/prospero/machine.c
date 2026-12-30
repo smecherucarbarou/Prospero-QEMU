@@ -16,7 +16,10 @@
  *   hv-unsupported=stop|ud action for unknown hypervisor calls
  */
 #include "qemu/osdep.h"
+#include "system/address-spaces.h"
+#include "system/memory.h"
 #include "system/qtest.h"
+#include "qemu/rcu.h"
 #include "qemu/error-report.h"
 #include "qemu/timer.h"
 #include "qemu/units.h"
@@ -226,13 +229,24 @@ static void prospero_init(MachineState *ms)
             "prospero-titania-f6",
         };
 
+        PCIDevice *gbe = NULL;
+
+        /*
+         * One MSI for the Ethernet, SATA0 and USB functions: the kernel then
+         * writes the vector itself. With 32 it writes only the start of the
+         * block it shares with the glue (0xa0), whose first vector is unused:
+         * "Fatal trap 30" on the first interrupt (run 304).
+         */
         for (int f = 2; f <= 6; f++) {
             PCIDevice *d = prospero_regfn_create(OBJECT(ms), names[f - 2],
                                                  soc_bus, PCI_DEVFN(0, f),
                                                  0x104d, 0x9104 + f - 2,
                                                  0x088000, sfn_bars,
-                                                 (f == 3 || f == 6) ? 1 : 32, -1,
+                                                 (f == 2 || f == 3 || f == 6) ? 1 : 32, -1,
                                                  0, 1, true);
+            if (f == 2) {
+                gbe = d;
+            }
             if (f == 3) {
                 prospero_salina_ahci_attach(d, "salina-sata0");
             }
@@ -273,6 +287,8 @@ static void prospero_init(MachineState *ms)
                 prospero_regfn_add_hook(d, salina_rtc_hook, d);
                 prospero_regfn_add_reset_hook(d, salina_rtc_reset, d);
                 prospero_regfn_add_counter_base(d, 4, 0x00d0, 1, 1700000000u);
+                /* Gigabit Ethernet at 40:00.2 (salina_gbe.c). */
+                prospero_salina_gbe_attach(gbe, d);
             }
         }
     }
@@ -285,6 +301,17 @@ static void prospero_init(MachineState *ms)
     gpu = pci_new_multifunction(PCI_DEVFN(0, 0), TYPE_PROSPERO_GPU);
     object_property_add_child(OBJECT(ms), "prospero-gpu", OBJECT(gpu));
     pci_realize_and_unref(gpu, gpu_bus, &error_fatal);
+    /*
+     * 20:00.1: HDMI audio (azalia.c). The driver matches the ID only; the
+     * function number is the usual one of an AMD GPU's audio function.
+     */
+    {
+        PCIDevice *az = pci_new_multifunction(PCI_DEVFN(0, 1),
+                                              TYPE_PROSPERO_AZALIA);
+
+        object_property_add_child(OBJECT(ms), "prospero-azalia", OBJECT(az));
+        pci_realize_and_unref(az, gpu_bus, &error_fatal);
+    }
     prospero_psp_pci_create(OBJECT(ms), gpu_bus, SYS_BUS_DEVICE(psp));
     /*
      * MP4 coprocessor, 1022:13ef (driver "mp4", probe 80dcea10; attach
@@ -339,12 +366,6 @@ static void prospero_init(MachineState *ms)
         /* ACP DSP batch service HLE (ajm_acp.c, ajm_celt.c). */
         prospero_ajm_acp_attach(ajm);
     }
-    /*
-     * Salina2 GBE MDIO command/status register at fixed MMIO 0xc2800000
-     * (salina_gbe.c). Without it the kernel GBE driver's clause-45 PHY poll
-     * never completes and SceSysCore's eventMonitorInit soft-hangs.
-     */
-    prospero_salina_gbe_create(OBJECT(ms));
 }
 
 
@@ -381,6 +402,44 @@ static void prospero_get_virtual_clock_ns(Object *obj, Visitor *v,
     visit_type_int64(v, name, &ns, errp);
 }
 
+typedef struct ProsperoRamLayout {
+    MemoryRegion *ram;
+    GString *ranges;
+} ProsperoRamLayout;
+
+/* Report only CPU-visible slices of the shared RAM block.  The FlatView
+ * resolves the i440FX aliases and excludes any intervening MMIO overlays.
+ * The backing offset identifies shared bytes without exposing host pointers.
+ */
+static bool prospero_ram_range(Int128 start, Int128 len, const MemoryRegion *mr,
+                               hwaddr offset, void *opaque)
+{
+    ProsperoRamLayout *layout = opaque;
+    GString *ranges = layout->ranges;
+
+    if (mr == layout->ram) {
+        g_string_append_printf(ranges, "%s[%" PRIu64 ",%" PRIu64 ",%"
+                               PRIu64 "]", ranges->len ? "," : "",
+                               int128_get64(start), int128_get64(len), offset);
+    }
+    return false;
+}
+
+static char *prospero_get_ram_layout(Object *obj, Error **errp)
+{
+    MachineState *ms = MACHINE(obj);
+    g_autoptr(GString) ranges = g_string_new(NULL);
+    ProsperoRamLayout layout = { .ram = ms->ram, .ranges = ranges };
+
+    if (ms->ram) {
+        RCU_READ_LOCK_GUARD();
+        flatview_for_each_range(address_space_to_flatview(&address_space_memory),
+                                prospero_ram_range, &layout);
+    }
+    return g_strdup_printf("{\"ram_bytes\":%" PRIu64 ",\"ranges\":[%s]}",
+                           ms->ram_size, ranges->str);
+}
+
 static void prospero_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -408,6 +467,10 @@ static void prospero_class_init(ObjectClass *oc, const void *data)
                               prospero_get_virtual_clock_ns, NULL, NULL, NULL);
     object_class_property_set_description(oc, "virtual-clock-ns",
         "Current QEMU virtual clock in nanoseconds");
+    object_class_property_add_str(oc, "uma-ram-layout",
+                                  prospero_get_ram_layout, NULL);
+    object_class_property_set_description(oc, "uma-ram-layout",
+        "Shared RAM size and visible [GPA, bytes, backing offset] ranges (JSON)");
 }
 
 static const TypeInfo prospero_machine_info = {

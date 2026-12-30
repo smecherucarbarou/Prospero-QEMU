@@ -22,6 +22,7 @@
 #include "hw/pci/msi.h"
 #include "hw/pci/pcie.h"
 #include "qemu/timer.h"
+#include "qemu/main-loop.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "hw/ide/ahci.h"
@@ -84,6 +85,7 @@ struct ProsperoRegFn {
     ProsperoRegFnHook hook[4];
     void *hook_opaque[4];
     unsigned nhooks;
+    bool lockless_hooks;
     ProsperoRegFnResetHook reset_hook[4];
     void *reset_opaque[4];
     unsigned nreset_hooks;
@@ -98,7 +100,10 @@ static uint64_t regfn_read(void *o, hwaddr a, unsigned size)
 {
     RegFnBar *b = o;
     ProsperoRegFn *s = b->s;
-    uint64_t v = ldn_le_p(s->store + b->offset + a, size);
+    uint8_t *p = s->store + b->offset + a;
+    uint64_t v = (size == 4 && (a & 3) == 0)
+                 ? (uint64_t)le32_to_cpu(qatomic_read((uint32_t *)p))
+                 : ldn_le_p(p, size);
 
     for (unsigned i = 0; i < s->ncounters; i++) {
         RegFnCounter *c = &s->counters[i];
@@ -112,35 +117,39 @@ static uint64_t regfn_read(void *o, hwaddr a, unsigned size)
         if (a == s->socts_offset) {
             uint64_t t = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 1, 10);
 
-            s->socts_lo = t;
+            qatomic_set(&s->socts_lo, (uint32_t)t);
             return t >> 32;
         }
         if (a == s->socts_offset + 4) {
-            return s->socts_lo;
+            return qatomic_read(&s->socts_lo);
         }
     }
 
-    if (s->logged < REGFN_LOG_MAX) {
-        s->logged++;
+    if (qatomic_read(&s->logged) < REGFN_LOG_MAX &&
+        qatomic_fetch_inc(&s->logged) < REGFN_LOG_MAX) {
         qemu_log_mask(LOG_UNIMP, "%s: BAR%d read  +0x%06" HWADDR_PRIx
                       " (%u) = 0x%" PRIx64 "\n", s->label, b->index, a, size, v);
     }
     return v;
 }
 
-static void regfn_write(void *o, hwaddr a, uint64_t v, unsigned size)
+static void regfn_write_locked(RegFnBar *b, ProsperoRegFn *s, hwaddr a,
+                               uint64_t v, unsigned size)
 {
-    RegFnBar *b = o;
-    ProsperoRegFn *s = b->s;
+    uint8_t *p = s->store + b->offset + a;
 
-    if (s->logged_writes < REGFN_LOG_WRITES_MAX) {
-        s->logged_writes++;
+    if (qatomic_read(&s->logged_writes) < REGFN_LOG_WRITES_MAX &&
+        qatomic_fetch_inc(&s->logged_writes) < REGFN_LOG_WRITES_MAX) {
         qemu_log_mask(LOG_UNIMP, "%s: BAR%d write +0x%06" HWADDR_PRIx
                       " (%u) = 0x%" PRIx64 " t=%" PRId64 "ms\n", s->label,
                       b->index, a, size, v,
                       qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
     }
-    stn_le_p(s->store + b->offset + a, size, v);
+    if (size == 4 && (a & 3) == 0) {
+        qatomic_set((uint32_t *)p, cpu_to_le32((uint32_t)v));
+    } else {
+        stn_le_p(p, size, v);
+    }
     for (unsigned i = 0; i < s->nhooks; i++) {
         s->hook[i](s->hook_opaque[i], b->index, a, v, size,
                    s->store + b->offset);
@@ -149,10 +158,25 @@ static void regfn_write(void *o, hwaddr a, uint64_t v, unsigned size)
         RegFnAck *k = &s->acks[i];
 
         if (k->bar == b->index && a == k->ctl && size == 4) {
-            stl_le_p(s->store + b->offset + k->sts,
-                     (v & k->ctl_mask) ? k->sts_set : k->sts_clear);
+            uint32_t sv = (v & k->ctl_mask) ? k->sts_set : k->sts_clear;
+
+            qatomic_set((uint32_t *)(s->store + b->offset + k->sts),
+                        cpu_to_le32(sv));
         }
     }
+}
+
+static void regfn_write(void *o, hwaddr a, uint64_t v, unsigned size)
+{
+    RegFnBar *b = o;
+    ProsperoRegFn *s = b->s;
+
+    if (!s->lockless_hooks) {
+        BQL_LOCK_GUARD();
+        regfn_write_locked(b, s, a, v, size);
+        return;
+    }
+    regfn_write_locked(b, s, a, v, size);
 }
 
 static const MemoryRegionOps regfn_ops = {
@@ -206,6 +230,7 @@ static void regfn_realize(PCIDevice *pd, Error **errp)
         memory_region_init(&b->container, OBJECT(s), s->label, s->bar_size[i]);
         memory_region_init_io(&b->mr, OBJECT(s), &regfn_ops, b, s->label,
                               s->bar_size[i]);
+        memory_region_enable_lockless_io(&b->mr);
         memory_region_add_subregion(&b->container, 0, &b->mr);
         pci_register_bar(pd, i, PCI_BASE_ADDRESS_SPACE_MEMORY, &b->container);
     }
@@ -228,7 +253,13 @@ static void regfn_realize(PCIDevice *pd, Error **errp)
 
 static void regfn_exit(PCIDevice *pd)
 {
-    g_free(PROSPERO_REGFN(pd)->store);
+    ProsperoRegFn *s = PROSPERO_REGFN(pd);
+
+    if (s->ajm) {
+        prospero_ajm_acp_exit(s->ajm);
+        s->ajm = NULL;
+    }
+    g_free(s->store);
 }
 
 static const Property regfn_props[] = {
@@ -437,6 +468,11 @@ void prospero_regfn_add_reset_hook(PCIDevice *d, ProsperoRegFnResetHook hook,
     assert(s->nreset_hooks < ARRAY_SIZE(s->reset_hook));
     s->reset_hook[s->nreset_hooks] = hook;
     s->reset_opaque[s->nreset_hooks++] = opaque;
+}
+
+void prospero_regfn_set_lockless_hooks(PCIDevice *d, bool on)
+{
+    PROSPERO_REGFN(d)->lockless_hooks = on;
 }
 
 /* The register store behind a BAR (models backing registers with state). */

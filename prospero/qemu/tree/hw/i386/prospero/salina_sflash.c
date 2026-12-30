@@ -83,7 +83,15 @@ static void sf_transfer(uint8_t *st)
 
         memset(rx, 0xff, sizeof(rx));
         if (blk && n) {
-            blk_pread(blk, addr, n, rx, 0);
+            int ret = blk_pread(blk, addr, n, rx, 0);
+
+            if (ret < 0) {
+                /* Discard any partial data. No SPI error bit is known. */
+                memset(rx, 0xff, n);
+                qemu_log_mask(LOG_GUEST_ERROR, "prospero-sflash: command read "
+                              "failed op=0x%02x flash=0x%08x bytes=%u err=%d\n",
+                              op, addr, n, ret);
+            }
         }
         break;
     }

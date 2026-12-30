@@ -1,0 +1,26 @@
+#version 450
+/* Prospero: the reverse of ms_depth.frag, all samples (gpu_vk_ms.c). */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Par { uint at, width, height, samples, z16, sample_no; } p;
+layout(set = 0, binding = 0, std430) writeonly buffer B { uint b[]; };
+layout(set = 0, binding = 1) uniform sampler2DMS t;
+
+void main()
+{
+    uvec2 c = gl_GlobalInvocationID.xy;
+
+    if (c.x >= p.width || c.y >= p.height) {
+        return;
+    }
+    uint i = (c.y * p.width + c.x) * p.samples;
+    for (uint s = 0u; s < p.samples; s += 1u + p.z16) {
+        float z = texelFetch(t, ivec2(c), int(s)).r;
+
+        if (p.z16 != 0u) {
+            float y = texelFetch(t, ivec2(c), int(s + 1u)).r;
+            b[p.at + ((i + s) >> 1)] = uint(z * 65535.0 + 0.5) | uint(y * 65535.0 + 0.5) << 16;
+        } else {
+            b[p.at + i + s] = floatBitsToUint(z);
+        }
+    }
+}

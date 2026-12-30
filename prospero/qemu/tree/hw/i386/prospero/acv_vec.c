@@ -17,8 +17,9 @@
 #include "qemu/host-utils.h"
 #include "acv_wave.h"
 #include "rdna_ir.h"
+#include "acv_fast.h"
 
-static uint32_t rd_scalar(const AcvCore *c, uint32_t code, uint32_t lit)
+uint32_t acv_rd_scalar(const AcvCore *c, uint32_t code, uint32_t lit)
 {
     uint32_t v = 0;
 
@@ -43,11 +44,11 @@ static uint64_t rd_scalar64(const AcvCore *c, uint32_t code, uint32_t lit)
     if (code < ACV_SRC_M0 && code + 1 < ACV_SGPRS) {
         return c->s[code] | ((uint64_t)c->s[code + 1] << 32);
     }
-    v = rd_scalar(c, code, lit);
+    v = acv_rd_scalar(c, code, lit);
     return (code >= 193u && code <= 208u) ? (uint64_t)(int64_t)(int32_t)v : v;
 }
 
-static void wr_scalar(AcvCore *c, uint32_t code, uint32_t v)
+void acv_wr_scalar(AcvCore *c, uint32_t code, uint32_t v)
 {
     if (code <= ACV_SRC_VCC_HI || code == ACV_SRC_M0 ||
         code == ACV_SRC_EXEC_LO || code == ACV_SRC_EXEC_HI) {
@@ -58,7 +59,7 @@ static void wr_scalar(AcvCore *c, uint32_t code, uint32_t v)
 static uint32_t rd_lane(const AcvCore *c, uint32_t code, uint32_t lit,
                         unsigned lane)
 {
-    return code >= 256u ? c->v[code - 256u][lane] : rd_scalar(c, code, lit);
+    return code >= 256u ? c->v[code - 256u][lane] : acv_rd_scalar(c, code, lit);
 }
 
 static uint64_t rd_lane64(const AcvCore *c, uint32_t code, uint32_t lit,
@@ -109,12 +110,16 @@ static bool exec_valu(AcvCore *c, const RdnaInsn *in)
     bool fin = rdna_alu_float_in(in->alu), fout = rdna_alu_float_out(in->alu);
     bool wide = in->dst_wide || (in->src_wide & 1u);
     uint32_t exec = c->s[ACV_SRC_EXEC_LO];
-    uint32_t cin = in->reads_cin ? rd_scalar(c, in->src[2], in->lit) : 0;
+    uint32_t cin = in->reads_cin ? acv_rd_scalar(c, in->src[2], in->lit) : 0;
     uint32_t carry = 0;
+    uint32_t src0[ACV_LANES];       /* DPP reads other lanes: before any write */
 
     if (in->dst + (in->dst_wide ? 1 : 0) >= ACV_VGPRS ||
         (in->dpp && (in->src_wide & 1u))) {
         return false;
+    }
+    for (unsigned lane = 0; in->dpp && lane < ACV_LANES; lane++) {
+        src0[lane] = rd_lane(c, in->src[0], in->lit, lane);
     }
     for (unsigned lane = 0; lane < ACV_LANES; lane++) {
         uint64_t src[3] = { 0, 0, 0 }, val = 0;
@@ -133,7 +138,7 @@ static bool exec_valu(AcvCore *c, const RdnaInsn *in)
                 src[i] = rd_lane64(c, in->src[i], in->lit, lane);
                 continue;
             }
-            src[i] = (i == 0 && in->dpp) ? (zero ? 0 : rd_lane(c, in->src[0], in->lit, sl))
+            src[i] = (i == 0 && in->dpp) ? (zero ? 0 : src0[sl])
                                          : rd_lane(c, in->src[i], in->lit, lane);
             if (in->sdwa && i < 2u) {
                 src[i] = sdwa_select((uint32_t)src[i], in->src_sel[i], in->sext[i]);
@@ -167,7 +172,7 @@ static bool exec_valu(AcvCore *c, const RdnaInsn *in)
         }
     }
     if (in->writes_carry) {
-        wr_scalar(c, in->sdst, carry);
+        acv_wr_scalar(c, in->sdst, carry);
     }
     return true;
 }
@@ -206,7 +211,7 @@ static bool exec_vcmp(AcvCore *c, const RdnaInsn *in)
     if (in->cmpx) {
         c->s[ACV_SRC_EXEC_LO] = result;
     } else {
-        wr_scalar(c, in->sdst, result);
+        acv_wr_scalar(c, in->sdst, result);
     }
     return true;
 }
@@ -218,15 +223,15 @@ static bool exec_lane(AcvCore *c, const RdnaInsn *in)
     switch (in->alu) {
     case RDNA_LANE_READFIRST:
         lane = exec ? ctz32(exec) : 0;
-        wr_scalar(c, in->dst, rd_lane(c, in->src[0], in->lit, lane));
+        acv_wr_scalar(c, in->dst, rd_lane(c, in->src[0], in->lit, lane));
         return true;
     case RDNA_LANE_READ:
-        lane = rd_scalar(c, in->src[1], in->lit) & (ACV_LANES - 1);
-        wr_scalar(c, in->dst, rd_lane(c, in->src[0], in->lit, lane));
+        lane = acv_rd_scalar(c, in->src[1], in->lit) & (ACV_LANES - 1);
+        acv_wr_scalar(c, in->dst, rd_lane(c, in->src[0], in->lit, lane));
         return true;
     case RDNA_LANE_WRITE:
-        lane = rd_scalar(c, in->src[1], in->lit) & (ACV_LANES - 1);
-        c->v[in->dst][lane] = rd_scalar(c, in->src[0], in->lit);
+        lane = acv_rd_scalar(c, in->src[1], in->lit) & (ACV_LANES - 1);
+        c->v[in->dst][lane] = acv_rd_scalar(c, in->src[0], in->lit);
         return true;
     case RDNA_LANE_MBCNT_LO:
     case RDNA_LANE_MBCNT_HI:
@@ -366,7 +371,7 @@ static bool exec_ds(AcvCore *c, const RdnaInsn *in)
 {
     uint32_t exec = c->s[ACV_SRC_EXEC_LO];
 
-    if (in->gds) {
+    if (in->gds || in->add_tid) {
         return false;
     }
     for (unsigned lane = 0; lane < ACV_LANES; lane++) {
@@ -463,7 +468,7 @@ static bool exec_vop3_extra(AcvCore *c, const uint32_t *w, uint32_t avail,
         return false;
     }
     {                                       /* v_permlane16 / v_permlanex16 */
-        uint64_t sel = rd_scalar(c, e1, lit) | ((uint64_t)rd_scalar(c, e2, lit) << 32);
+        uint64_t sel = acv_rd_scalar(c, e1, lit) | ((uint64_t)acv_rd_scalar(c, e2, lit) << 32);
         uint32_t src[ACV_LANES];
 
         memcpy(src, c->v[e0 - 256], sizeof(src));
@@ -482,37 +487,72 @@ static bool exec_vop3_extra(AcvCore *c, const uint32_t *w, uint32_t avail,
     return true;
 }
 
+bool acv_slow_vector(AcvCore *c, const RdnaInsn *in)
+{
+    switch (in->kind) {
+    case RDNA_K_VALU:  return exec_valu(c, in);
+    case RDNA_K_VCMP:  return exec_vcmp(c, in);
+    case RDNA_K_LANE:  return exec_lane(c, in);
+    case RDNA_K_VOP3P: return exec_vop3p(c, in);
+    case RDNA_K_DS:    return exec_ds(c, in);
+    case RDNA_K_NOP:   return true;
+    default:           return false;
+    }
+}
+
+/*
+ * Decoded instructions by address. c->code_gen changes with every write to
+ * instruction memory; the first use after that compares the dwords. Only the
+ * thread that runs the waves comes here.
+ */
+AcvOp acv_ops[ACV_OPS];
+
+static void run_vop3_extra(AcvCore *c, const AcvOp *o)
+{
+    uint32_t len;
+
+    exec_vop3_extra(c, o->w, 5, &len);
+}
+
 bool acv_exec_vector(AcvCore *c, uint32_t pc, uint32_t *len, char *err, size_t errlen)
 {
+    AcvOp *o = &acv_ops[(pc / 4) % ACV_OPS];
     uint32_t avail = (c->imem_size - pc) / 4;
-    const uint32_t *code = (const uint32_t *)(c->imem + pc);
-    uint32_t w[5];
-    RdnaInsn in;
-    bool ok;
+    uint32_t w[5] = { 0 };
 
-    for (unsigned i = 0; i < 5 && i < avail; i++) {
-        w[i] = ldl_le_p(code + i);
+    memcpy(w, c->imem + pc, MIN(avail, 5) * 4);
+    for (unsigned i = 0; i < 5; i++) {
+        w[i] = le32_to_cpu(w[i]);
     }
-    if ((w[0] >> 26) == 0x35 && exec_vop3_extra(c, w, MIN(avail, 5), len)) {
-        c->side_effect = true;
-        return true;
+    if (!o->imem || memcmp(o->w, w, o->len * 4)) {
+        o->imem = NULL;
+        memcpy(o->w, w, sizeof(w));
+        if ((w[0] >> 26) == 0x35 &&
+            exec_vop3_extra(c, w, MIN(avail, 5), &o->len)) {
+            o->fn = run_vop3_extra;
+            goto known;
+        }
+        if (!rdna_decode_insn(w, MIN(avail, 5), 0, &o->in, err, errlen)) {
+            return false;
+        }
+        o->len = o->in.len;
+        acv_dpp_init(&o->in, &o->dpp);
+        o->fn = acv_fast_function(o);
     }
-    if (!rdna_decode_insn(w, MIN(avail, 5), 0, &in, err, errlen)) {
+    if (o->fn) {
+        o->fn(c, o);
+    } else if (!acv_slow_vector(c, &o->in)) {
+        snprintf(err, errlen, "unimplemented vector op (kind %u alu %u)",
+                 o->in.kind, o->in.alu);
         return false;
     }
-    *len = in.len;
-    switch (in.kind) {
-    case RDNA_K_VALU:  ok = exec_valu(c, &in); break;
-    case RDNA_K_VCMP:  ok = exec_vcmp(c, &in); break;
-    case RDNA_K_LANE:  ok = exec_lane(c, &in); break;
-    case RDNA_K_VOP3P: ok = exec_vop3p(c, &in); break;
-    case RDNA_K_DS:    ok = exec_ds(c, &in); break;
-    case RDNA_K_NOP:   ok = true; break;
-    default:           ok = false; break;
+known:
+    if (avail >= 5) {
+        o->imem = c->imem;
+        o->pc = pc;
+        o->code_gen = c->code_gen;
     }
-    if (!ok) {
-        snprintf(err, errlen, "unimplemented vector op (kind %u alu %u)", in.kind, in.alu);
-    }
+    *len = o->len;
     c->side_effect = true;
-    return ok;
+    return true;
 }

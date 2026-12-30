@@ -25,6 +25,7 @@
 #include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "acv_wave.h"
+#include "acv_fast.h"
 
 #define SMEM_ACV_HOST_INTERRUPT 0xe6u
 
@@ -500,7 +501,8 @@ static bool exec_smem(AcvCore *c, const Insn *in)
                 if (!c->mem_rw(c->opaque, c->dma_addr[1], c->imem + tgt, len, true)) {
                     return false;
                 }
-            } else if (!c->mem_rw(c->opaque, c->dma_addr[0], c->imem + tgt, len, false)) {
+            } else if (c->code_gen++,
+                       !c->mem_rw(c->opaque, c->dma_addr[0], c->imem + tgt, len, false)) {
                 return false;
             } else if (dump_env) {
                 /* Diagnostics: keep a copy of code DMA'd into instruction memory. */
@@ -622,6 +624,16 @@ AcvWaveState acv_core_run(AcvCore *c, uint64_t budget)
 {
     while (c->state == ACV_WAVE_RUNNING && budget--) {
         uint32_t pc = c->pc, next;
+        const AcvOp *known = acv_known_op(c, pc);
+
+        if (known && !c->trace_left) {
+            c->insn_pc = pc;
+            known->fn(c, known);
+            c->side_effect = true;
+            c->pc = pc + known->len * 4;
+            c->retired++;
+            continue;
+        }
         Insn in = { 0 };
         bool ok;
 

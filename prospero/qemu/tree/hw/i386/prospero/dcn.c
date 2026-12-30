@@ -47,6 +47,7 @@
  */
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qemu/cutils.h"
 #include "qemu/host-utils.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
@@ -105,7 +106,9 @@
 #define OPP_PIPE_CONTROL(i) (0x13530 + (i) * 0x168)
 /* MPCCn: stride 0x6c */
 #define MPCC_TOP_SEL(i)     (0x11cc4 + (i) * 0x6c)
+#define MPCC_BOT_SEL(i)     (0x11cc8 + (i) * 0x6c)
 #define MPCC_OPP_ID(i)      (0x11ccc + (i) * 0x6c)
+#define MPCC_CONTROL(i)     (0x11cd0 + (i) * 0x6c)
 /* HUBPn: stride 0x370 */
 #define HUBP_SURF_CONFIG(i) (0xea94 + (i) * 0x370)
 #define HUBP_TILING(i)      (0xea9c + (i) * 0x370)
@@ -116,6 +119,9 @@
 #define HUBP_PRI_ADDR(i)    (0xeb28 + (i) * 0x370)
 #define HUBP_VMID(i)        (0xeb24 + (i) * 0x370)
 #define HUBP_PRI_ADDR_HI(i) (0xeb2c + (i) * 0x370)
+#define HUBP_META_ADDR(i)   (0xeb48 + (i) * 0x370)
+#define HUBP_META_HI(i)     (0xeb4c + (i) * 0x370)
+#define HUBP_SURF_CONTROL(i) (0xeb68 + (i) * 0x370)  /* bit 1: DCC */
 #define HUBP_FLIP_CTL(i)    (0xeb6c + (i) * 0x370)
 #define HUBP_FLIP_INT(i)    (0xeb80 + (i) * 0x370)
 #define HUBP_INUSE(i)       (0xeb94 + (i) * 0x370)
@@ -154,6 +160,8 @@ struct ProsperoDcn {
     uint64_t *flip_addr;           /* atomic address captured at submission */
     uint8_t flip_vmid[N_HUBP];    /* address space captured at submission */
     uint8_t inuse_vmid[N_HUBP];   /* address space of EARLIEST_INUSE */
+    uint64_t flip_keys[N_HUBP];   /* DCC keys of the surface, 0: none */
+    uint64_t inuse_keys[N_HUBP];
     QEMUTimer **irq_timers;        /* migrated by gpu.c */
     /* Next edge of each source (-1: off), and what it was computed from. */
     int64_t irq_due[N_OTG][DCN_IRQ_CHANNELS];
@@ -165,6 +173,7 @@ struct ProsperoDcn {
     /* live mode: show a latched frame now, not at the next refresh */
     QEMUBH *show_bh;
     QEMUTimer *show_retry;
+    int show_thread;            /* the only thread that may draw the window */
     ProsperoGpuEngine *engine;
     char state[256];
     uint32_t last_key;
@@ -175,6 +184,13 @@ struct ProsperoDcn {
     uint32_t live_scale;
     int64_t last_scanout_rt_ms;
     uint64_t last_scanout_addr;
+    uint64_t last_below_addr;      /* the same for the planes under it */
+    bool one_plane;                /* PROSPERO_DCN_PLANES=0: only the top one */
+    bool probe_below;              /* host-only, sample private copies */
+    uint8_t *below_buf;
+    uint64_t below_cap;
+    uint32_t *below_gpu_px[N_MPCC];
+    size_t below_gpu_cap[N_MPCC];
     uint32_t *tile_tab;
     uint32_t tile_cpp;
     uint32_t tile_swm;
@@ -189,6 +205,8 @@ struct ProsperoDcn {
     uint32_t fps_win_cnt;          /* window scanouts this interval */
     int64_t fps_last_rt_ms;
     double fps_guest;
+    GString *frame_ms[2];          /* times between flips, between scanouts */
+    int64_t frame_last[2];
     double fps_window;
 };
 
@@ -403,15 +421,62 @@ static void dcn_flip_irq(ProsperoDcn *d, int h)
     }
 }
 
+/*
+ * PROSPERO_TUNE_FILE: a file with a number, read every second, to compare two
+ * ways of doing something within one run. 1: present under the BQL.
+ */
+static void dcn_tune(void)
+{
+    static int last = -1;
+    const char *path = getenv("PROSPERO_TUNE_FILE");
+    g_autofree char *text = NULL;
+    int bits = 0;
+
+    if (path && g_file_get_contents(path, &text, NULL, NULL)) {
+        bits = atoi(text);
+    }
+    dpy_present.hold = bits & 1;
+    if (dpy_present.count) {
+        qemu_log("prospero-present: tune=%d n=%u %.2f ms each\n", MAX(last, 0),
+                 dpy_present.count, dpy_present.us / 1e3 / dpy_present.count);
+        dpy_present.count = 0;
+        dpy_present.us = 0;
+    }
+    last = bits;
+}
+
+/* The FPS log also lists every frame's time in ms: averages hide late ones. */
+static void dcn_frame_time(ProsperoDcn *d, int which)
+{
+    int64_t now = g_get_monotonic_time();
+
+    if (!d->fps_enabled) {
+        return;
+    }
+    if (!d->frame_ms[which]) {
+        d->frame_ms[which] = g_string_new(NULL);
+    }
+    if (!which) {
+        prospero_gpu_prof_frame((now - d->frame_last[0]) / 1000.0);
+    }
+    if (d->frame_last[which]) {
+        g_string_append_printf(d->frame_ms[which], " %.1f",
+                               (now - d->frame_last[which]) / 1000.0);
+    }
+    d->frame_last[which] = now;
+}
+
 static void dcn_latch(ProsperoDcn *d, int h)
 {
     R(HUBP_INUSE(h)) = d->flip_addr[h];
     R(HUBP_INUSE_HI(h)) = d->flip_addr[h] >> 32;
     d->inuse_vmid[h] = d->flip_vmid[h];
+    d->inuse_keys[h] = d->flip_keys[h];
     R(HUBP_FLIP_CTL(h)) &= ~BIT(8);
     dcn_cancel_flip_timer(d, h);
     R(HUBP_FLIP_INT(h)) |= BIT(16);
     d->fps_guest_cnt++;
+    dcn_frame_time(d, 0);
     PROSPERO_TL("latch", h, d->flip_addr[h]);
     if (d->live_mode && d->show_bh) {
         qemu_bh_schedule(d->show_bh);
@@ -523,6 +588,9 @@ static void dcn_submit(ProsperoDcn *d, int h)
     d->flip_vmid[h] = R(HUBP_VMID(h)) & 0xfu;
     d->flip_addr[h] = (uint64_t)(R(HUBP_PRI_ADDR_HI(h)) & 0xffff) << 32 |
                      (R(HUBP_PRI_ADDR(h)) & 0xffffff00u);
+    d->flip_keys[h] = !(R(HUBP_SURF_CONTROL(h)) & BIT(1)) ? 0 :
+                      (uint64_t)(R(HUBP_META_HI(h)) & 0xffff) << 32 |
+                      (R(HUBP_META_ADDR(h)) & 0xffffff00u);
     R(HUBP_FLIP_CTL(h)) |= BIT(8);
     PROSPERO_TL("flip", h, d->flip_addr[h]);
     dcn_schedule_flip(d, h);
@@ -792,6 +860,7 @@ static void dcn_fps_overlay(ProsperoDcn *d, DisplaySurface *s)
         return;
     }
     d->fps_win_cnt++;
+    dcn_frame_time(d, 1);
     if (d->fps_last_rt_ms == 0) {
         d->fps_last_rt_ms = now;
         d->fps_guest_cnt = 0;
@@ -806,6 +875,14 @@ static void dcn_fps_overlay(ProsperoDcn *d, DisplaySurface *s)
         d->fps_last_rt_ms = now;
         qemu_log_mask(LOG_UNIMP, "prospero-dcn-fps: guest=%.1f window=%.1f\n",
                       d->fps_guest, d->fps_window);
+        for (n = 0; n < 2; n++) {
+            if (d->frame_ms[n] && d->frame_ms[n]->len) {
+                qemu_log("prospero-dcn-frames: %s%s\n", n ? "window" : "guest",
+                         d->frame_ms[n]->str);
+                g_string_truncate(d->frame_ms[n], 0);
+            }
+        }
+        dcn_tune();
     }
     if (surface_bits_per_pixel(s) != 32) {
         return;
@@ -1075,10 +1152,493 @@ static bool dcn_surface_ready(ProsperoDcn *d, uint32_t vmid, uint64_t va,
     return true;
 }
 
+/*
+ * A surface with DCC is cleared through its keys alone, one byte for 256 of
+ * the surface; the pixels keep what was drawn before (the system's menus over
+ * an application, run 378). Writes the cleared blocks into buf, a copy of the
+ * tiled surface from byte first on. Other keys are taken as uncompressed.
+ */
+static void dcn_resolve_clears(ProsperoDcn *d, int h, uint32_t fmt,
+                               uint32_t vmid, uint64_t key_base,
+                               uint32_t pitch, bool rx32, uint8_t *buf,
+                               uint64_t first, uint64_t len)
+{
+    uint64_t n = len >> 8;
+    uint64_t bytes = n;
+    g_autofree uint8_t *keys = NULL;
+
+    /* For a cropped viewport the tile row can start inside a metadata
+     * region. Use the full color offset from the surface origin. */
+    if (rx32) {
+        uint32_t rows = ((first + len) >> 16) / DIV_ROUND_UP(pitch, 128u);
+
+        bytes = prospero_surf_rx32_key_bytes(pitch, rows * 128u);
+    }
+
+    if (!key_base || (fmt != 8 && fmt != 10)) {
+        return;
+    }
+    keys = g_try_malloc(bytes);
+    if (!keys || dcn_read_bulk(d, vmid, key_base + (rx32 ? 0 : first >> 8),
+                               keys, bytes)) {
+        if (d->probe_below) {
+            qemu_log("prospero-dcn-probe: HUBP%d keys=0x%" PRIx64
+                     " read_failed=1\n", h, key_base);
+        }
+        dcn_note(d, 0xa00 | h, "HUBP%d DCC keys not readable", h);
+        return;
+    }
+    for (uint64_t i = 0; i < n; i++) {
+        uint32_t alpha = fmt == 8 ? 0xff000000u : 0xc0000000u, pixel;
+
+        uint64_t k = rx32 ? prospero_surf_rx32_key(first + (i << 8), pitch,
+                                                   false) : i;
+
+        switch (keys[k]) {
+        case PS_DCC_CLEAR_0000: pixel = 0; break;
+        case PS_DCC_CLEAR_0001: pixel = alpha; break;
+        case PS_DCC_CLEAR_1110: pixel = ~alpha; break;
+        case PS_DCC_CLEAR_1111: pixel = 0xffffffffu; break;
+        default: continue;
+        }
+        for (uint32_t b = 0; b < 256u; b += 4u) {
+            stl_le_p(buf + (i << 8) + b, pixel);
+        }
+    }
+}
+
+/* True if the keys say that all of the tiled surface is cleared to nothing. */
+static bool dcn_all_clear(ProsperoDcn *d, uint32_t vmid, uint64_t key_base,
+                          uint64_t n)
+{
+    g_autofree uint8_t *keys = NULL;
+
+    if (!key_base) {
+        return false;
+    }
+    keys = g_try_malloc(n);
+    return keys && !dcn_read_bulk(d, vmid, key_base, keys, n) &&
+           buffer_is_zero(keys, n);
+}
+
+/*
+ * The planes under the top one. An MPCC lays its DPP's plane (TOP_SEL) over
+ * the output of another MPCC (BOT_SEL). The system draws its menus on the top
+ * plane, transparent where the foreground application on a lower one shows.
+ */
+typedef struct DcnBelow {
+    int hubp;
+    uint32_t control;           /* MPCC_CONTROL, how it lies on the next one */
+    uint32_t vmid, fmt, swm, w, h, x0, y0, pitch;
+    uint64_t addr, keys;
+    bool swap_rb;
+} DcnBelow;
+
+/* Sample the same output positions before DCC resolution and after blending.
+ * Include the edges: the last visible pixels can lie beyond w*h*4 in a tile.
+ * The low 30 bits of ARGB2101010 include colour in the high byte. */
+enum { PROBE_COLS = 33, PROBE_ROWS = 19 };
+typedef struct DcnBelowProbe {
+    uint32_t before[PROBE_ROWS * PROBE_COLS];
+    unsigned raw_rgb, open, resolved_rgb, changed, out_rgb;
+} DcnBelowProbe;
+
+static void dcn_probe_sample(DcnBelowProbe *p, const DcnBelow *b,
+                             const uint8_t *buf, const uint16_t *left,
+                             const uint8_t *pixels, int stride,
+                             uint32_t out_w, uint32_t out_h)
+{
+    uint32_t mask = b->fmt == 10 ? 0x3fffffffu : 0xffffffu;
+
+    for (unsigned j = 0; j < PROBE_ROWS; j++) {
+        uint32_t y = j * (out_h - 1) / (PROBE_ROWS - 1);
+        uint32_t sy = b->y0 + y * b->h / out_h;
+        const uint32_t *dst = (const uint32_t *)(pixels + (size_t)y * stride);
+
+        for (unsigned i = 0; i < PROBE_COLS; i++) {
+            uint32_t x = i * (out_w - 1) / (PROBE_COLS - 1);
+            uint32_t sx = b->x0 + x * b->w / out_w;
+            uint64_t off = prospero_surf_pixel_offset(sx, sy, b->pitch,
+                                                       4, b->swm);
+            uint32_t rgb = ldl_le_p(buf + off) & mask;
+            unsigned k = j * PROBE_COLS + i;
+
+            if (left) {
+                p->before[k] = dst[x] & 0xffffffu;
+                p->open += left[(size_t)y * out_w + x] != 0;
+                p->raw_rgb += rgb != 0;
+            } else {
+                p->resolved_rgb += rgb != 0;
+                p->changed += p->before[k] != (dst[x] & 0xffffffu);
+                p->out_rgb += (dst[x] & 0xffffffu) != 0;
+            }
+        }
+    }
+}
+
+/* How opaque a pixel of a plane is, 0 to 255. */
+static uint32_t dcn_opacity(uint32_t control, uint32_t alpha)
+{
+    if ((control & 3) != 3) {
+        return 255;                             /* not blended */
+    }
+    switch ((control >> 4) & 3) {
+    case 0:
+        return alpha;
+    case 1:
+        return alpha * (control >> 24) / 255u;  /* GLOBAL_GAIN */
+    default:
+        return (control >> 16) & 0xff;          /* GLOBAL_ALPHA */
+    }
+}
+
+/* The visible planes under MPCC m, from the top down; *addresses tells two
+ * pictures apart. */
+static int dcn_planes_below(ProsperoDcn *d, int m, DcnBelow *list,
+                            uint64_t *addresses)
+{
+    uint32_t seen = 0;
+    int n = 0;
+
+    *addresses = 0;
+    while (!d->one_plane && !(seen & BIT(m)) &&
+           (R(MPCC_CONTROL(m)) & 3) == 3) {
+        DcnBelow *b = &list[n];
+        uint32_t hubp;
+
+        seen |= BIT(m);
+        m = R(MPCC_BOT_SEL(m)) & 0xf;
+        if (m >= N_MPCC || (seen & BIT(m))) {
+            break;
+        }
+        hubp = R(MPCC_TOP_SEL(m)) & 0xf;
+        b->control = R(MPCC_CONTROL(m));
+        if (hubp >= N_HUBP || (R(HUBP_CNTL(hubp)) & 5) ||
+            !dcn_opacity(b->control, 255)) {
+            continue;
+        }
+        b->hubp = hubp;
+        b->vmid = d->inuse_vmid[hubp];
+        b->keys = d->inuse_keys[hubp];
+        b->fmt = R(HUBP_SURF_CONFIG(hubp)) & 0x7f;
+        b->swm = R(HUBP_TILING(hubp)) & 0x1f;
+        b->w = R(HUBP_VP_DIM(hubp)) & 0x3fff;
+        b->h = (R(HUBP_VP_DIM(hubp)) >> 16) & 0x3fff;
+        b->x0 = R(HUBP_VP_START(hubp)) & 0x3fff;
+        b->y0 = (R(HUBP_VP_START(hubp)) >> 16) & 0x3fff;
+        b->pitch = (R(HUBP_PITCH(hubp)) & 0x3fff) + 1;
+        b->addr = (uint64_t)(R(HUBP_INUSE_HI(hubp)) & 0xffff) << 32 |
+                  R(HUBP_INUSE(hubp));
+        b->swap_rb = ((R(HUBPRET_CONTROL(hubp)) >> 22) & 3) == 2;
+        if (!b->w || !b->h || b->w > 3840 || b->h > 2160 ||
+            b->x0 + b->w > b->pitch || (b->fmt != 8 && b->fmt != 10) ||
+            !(b->swm == 0 || (b->swm >= 5 && b->swm <= 11) ||
+              (b->swm >= 21 && b->swm <= 27))) {
+            dcn_note(d, 0x800 | hubp, "HUBP%u below: format %u swizzle %u "
+                     "%ux%u not rendered", hubp, b->fmt, b->swm, b->w, b->h);
+            continue;
+        }
+        *addresses = *addresses * 31 + b->addr + 1;
+        n++;
+    }
+    return n;
+}
+
+/* The bytes of a plane below from its base to the last line shown. */
+static uint64_t dcn_below_span(const DcnBelow *b)
+{
+    uint32_t tw = 1, th = 1, tb = 4;
+
+    if (b->swm) {
+        prospero_surf_tile_dims(4, b->swm, &tw, &th, &tb);
+    }
+    return (uint64_t)DIV_ROUND_UP(b->y0 + b->h, th) *
+           DIV_ROUND_UP(b->pitch, tw) * tb;
+}
+
+/*
+ * Whether the pictures of all planes below are ready (via host GPU scanout
+ * blit directly into d->below_gpu_px[i], avoiding 32 MiB tiled write-back to
+ * RAM, or already in RAM). If a blit is in-flight or RAM write-back is needed,
+ * returns false so the caller retries in 3 ms.
+ */
+static bool dcn_below_ready(ProsperoDcn *d, const DcnBelow *list, int n,
+                            uint32_t out_w, uint32_t out_h,
+                            bool *gpu_ok)
+{
+    size_t need = (size_t)out_w * out_h * 4u;
+
+    for (int i = 0; i < n; i++) {
+        const DcnBelow *b = &list[i];
+
+        gpu_ok[i] = false;
+        if (b->swm != 0 && !b->x0 && !b->y0 && b->w && b->h &&
+            d->engine && d->engine->cp) {
+            ProsperoScanoutReq req = {
+                .pa = b->vmid ? 0 : dcn_bus_address(d, b->addr),
+                .w = b->w, .h = b->h, .pitch = b->pitch, .sw_mode = b->swm,
+                .fmt = b->fmt, .swap_rb = b->swap_rb,
+                .out_w = out_w, .out_h = out_h,
+            };
+
+            if (!b->vmid || dcn_vm_translate(d, b->vmid, b->addr, &req.pa)) {
+                int st;
+
+                if (d->below_gpu_cap[i] < need) {
+                    g_free(d->below_gpu_px[i]);
+                    d->below_gpu_px[i] = g_try_malloc(need);
+                    d->below_gpu_cap[i] = d->below_gpu_px[i] ? need : 0;
+                }
+                if (d->below_gpu_px[i]) {
+                    bql_unlock();
+                    st = prospero_gpu_cp_scanout_image(d->engine->cp, &req,
+                                                       d->below_gpu_px[i],
+                                                       out_w * 4u);
+                    bql_lock();
+                    if (st == 0) {
+                        return false;
+                    }
+                    if (st > 0) {
+                        gpu_ok[i] = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (!dcn_surface_ready(d, b->vmid, b->addr, dcn_below_span(b))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Lays the picture of the top plane, whose alpha is still in the high byte of
+ * each pixel, over the planes below. Each of those is taken to fill the
+ * screen, as the DPP scaler does for applications; its nearest pixel is shown.
+ */
+static void dcn_blend_below(ProsperoDcn *d, DisplaySurface *s, uint32_t control,
+                            const DcnBelow *list, int n, const char *top,
+                            const bool *gpu_ok)
+{
+    uint32_t out_w = surface_width(s), out_h = surface_height(s);
+    uint8_t *pixels = surface_data(s);
+    int stride = surface_stride(s);
+    g_autofree uint16_t *left = g_new(uint16_t, (size_t)out_w * out_h);
+    g_autofree uint32_t *column = g_new(uint32_t, out_w);
+    g_autofree uint32_t *tile = g_new(uint32_t, out_w);
+
+    /*
+     * Up to 18 ms for a 4K picture, 9% of the time in run 483, in which the
+     * GPU thread and the vCPUs waited. Nothing here needs the BQL: only this
+     * thread replaces the surface or uses the buffers, guest memory is read
+     * under RCU, and what the registers say may have changed a moment later
+     * just as well.
+     */
+    if (d->live_mode) {
+        bql_unlock();
+    }
+    /* left: how much of the light from below still gets through, 0 to 255 */
+    for (uint32_t y = 0; y < out_h; y++) {
+        uint32_t *dst = (uint32_t *)(pixels + (size_t)y * stride);
+
+        for (uint32_t x = 0; x < out_w; x++) {
+            uint32_t p = dst[x], a = dcn_opacity(control, p >> 24);
+
+            left[(size_t)y * out_w + x] = 255u - a;
+            if (a != 255u && !(control & 0x40)) {   /* not multiplied yet */
+                p = (((p & 0xff00ff) * a / 255u) & 0xff0000) |
+                    ((p & 0xff) * a / 255u) |
+                    ((((p >> 8) & 0xff) * a / 255u) << 8);
+            }
+            dst[x] = p & 0xffffff;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        const DcnBelow *b = &list[i];
+        uint32_t tw = 1, th = 1, tb = 4, per_row = b->pitch;
+        g_autofree DcnBelowProbe *probe = NULL;
+        bool ready;
+        uint64_t bus = 0, keys = 0;
+        uint64_t len;
+
+        if (gpu_ok && gpu_ok[i] && d->below_gpu_px[i]) {
+            const uint32_t *src_px = d->below_gpu_px[i];
+
+            for (uint32_t y = 0; y < out_h; y++) {
+                uint32_t *dst = (uint32_t *)(pixels + (size_t)y * stride);
+                const uint32_t *src = src_px + (size_t)y * out_w;
+                uint16_t *through = left + (size_t)y * out_w;
+
+                for (uint32_t x = 0; x < out_w; x++) {
+                    uint32_t t = through[x], p, r, g, bl, a, gain;
+
+                    if (!t) {
+                        continue;
+                    }
+                    p = src[x];
+                    if (t == 255u && !dst[x] && (b->control & 3) != 3) {
+                        dst[x] = p & 0xffffff;
+                        through[x] = 0;
+                        continue;
+                    }
+                    bl = p & 0xff;
+                    g = (p >> 8) & 0xff;
+                    r = (p >> 16) & 0xff;
+                    a = dcn_opacity(b->control, p >> 24);
+                    gain = (b->control & 3) == 3 && (b->control & 0x40)
+                           ? t : t * a / 255u;
+                    r = MIN(255u, ((dst[x] >> 16) & 0xff) + r * gain / 255u);
+                    g = MIN(255u, ((dst[x] >> 8) & 0xff) + g * gain / 255u);
+                    bl = MIN(255u, (dst[x] & 0xff) + bl * gain / 255u);
+                    dst[x] = r << 16 | g << 8 | bl;
+                    through[x] = t * (255u - a) / 255u;
+                }
+            }
+            if (d->probe_below) {
+                bus = b->vmid ? b->addr : dcn_bus_address(d, b->addr);
+                qemu_log("prospero-dcn-below: HUBP%d addr=0x%" PRIx64
+                         " %s=0x%" PRIx64 " vmid=%u gpu_scanout=1"
+                         " %ux%u+%u+%u pitch=%u sw=%u fmt=%u swap=%d"
+                         " top=%s ctl=0x%x/0x%x out=%ux%u ms=%" PRId64 "\n",
+                         b->hubp, b->addr, b->vmid ? "va" : "bus", bus,
+                         b->vmid, b->w, b->h, b->x0, b->y0, b->pitch, b->swm,
+                         b->fmt, b->swap_rb, top, control, b->control,
+                         out_w, out_h, g_get_monotonic_time() / 1000);
+            }
+            continue;
+        }
+        if (b->swm) {
+            dcn_ensure_tile_tab(d, 4, b->swm);
+            tw = d->tile_tw;
+            th = d->tile_th;
+            tb = d->tile_tb;
+            per_row = (b->pitch + tw - 1u) / tw;
+        }
+        len = (uint64_t)DIV_ROUND_UP(b->y0 + b->h, th) * per_row * tb;
+        if (d->below_cap < len) {
+            g_free(d->below_buf);
+            d->below_buf = g_try_malloc(len);
+            d->below_cap = d->below_buf ? len : 0;
+        }
+        /* Only a forced picture gets here before this is so. */
+        if (d->live_mode) {
+            bql_lock();
+        }
+        ready = dcn_surface_ready(d, b->vmid, b->addr, len);
+        if (d->live_mode) {
+            bql_unlock();
+        }
+        if (!d->below_buf ||
+            dcn_read_bulk(d, b->vmid, b->addr, d->below_buf, len)) {
+            if (d->probe_below) {
+                qemu_log("prospero-dcn-below: HUBP%d addr=0x%" PRIx64
+                         " vmid=%u ready=%d read_failed=1\n",
+                         b->hubp, b->addr, b->vmid, ready);
+            }
+            dcn_note(d, 0x900 | b->hubp, "HUBP%d below: DMA read failed",
+                     b->hubp);
+            continue;
+        }
+        if (d->probe_below) {
+            probe = g_new0(DcnBelowProbe, 1);
+            bus = b->vmid ? b->addr : dcn_bus_address(d, b->addr);
+            keys = b->keys;
+            dcn_probe_sample(probe, b, d->below_buf, left, pixels, stride,
+                             out_w, out_h);
+        }
+        if (b->swm) {
+            bool rx32 = b->swm == 27 && !(b->addr & 0xffffu);
+
+            dcn_resolve_clears(d, b->hubp, b->fmt, b->vmid, b->keys,
+                               b->pitch, rx32, d->below_buf, 0, len);
+        }
+        for (uint32_t x = 0; x < out_w; x++) {
+            uint32_t sx = b->x0 + (uint32_t)((uint64_t)x * b->w / out_w);
+
+            column[x] = b->swm ? sx % tw : 0;
+            tile[x] = sx / tw * tb;             /* linear: tiles of a pixel */
+        }
+        for (uint32_t y = 0; y < out_h; y++) {
+            uint32_t *dst = (uint32_t *)(pixels + (size_t)y * stride);
+            uint32_t sy = b->y0 + (uint32_t)((uint64_t)y * b->h / out_h);
+            const uint8_t *from = d->below_buf +
+                                  (uint64_t)(sy / th) * per_row * tb;
+            const uint32_t *table = b->swm ? d->tile_tab + (sy % th) * tw : NULL;
+            uint16_t *through = left + (size_t)y * out_w;
+
+            for (uint32_t x = 0; x < out_w; x++) {
+                uint32_t t = through[x], p, r, g, bl, a, gain;
+
+                if (!t) {
+                    continue;
+                }
+                p = ldl_le_p(from + tile[x] + (table ? table[column[x]] : 0));
+                if (t == 255u && b->fmt == 8 && !b->swap_rb && !dst[x] &&
+                    (b->control & 3) != 3) {
+                    dst[x] = p & 0xffffff;      /* the usual case, all of it */
+                    through[x] = 0;
+                    continue;
+                }
+                if (b->fmt == 8) {
+                    bl = p & 0xff; g = (p >> 8) & 0xff; r = (p >> 16) & 0xff;
+                    a = p >> 24;
+                } else {
+                    bl = (p >> 2) & 0xff; g = (p >> 12) & 0xff;
+                    r = (p >> 22) & 0xff; a = (p >> 30) * 85u;
+                }
+                if (b->swap_rb) {
+                    uint32_t swap = r; r = bl; bl = swap;
+                }
+                a = dcn_opacity(b->control, a);
+                gain = (b->control & 3) == 3 && (b->control & 0x40)
+                       ? t : t * a / 255u;
+                r = MIN(255u, ((dst[x] >> 16) & 0xff) + r * gain / 255u);
+                g = MIN(255u, ((dst[x] >> 8) & 0xff) + g * gain / 255u);
+                bl = MIN(255u, (dst[x] & 0xff) + bl * gain / 255u);
+                dst[x] = r << 16 | g << 8 | bl;
+                through[x] = t * (255u - a) / 255u;
+            }
+        }
+        if (probe) {
+            dcn_probe_sample(probe, b, d->below_buf, NULL, pixels, stride,
+                             out_w, out_h);
+            qemu_log("prospero-dcn-below: HUBP%d addr=0x%" PRIx64
+                     " %s=0x%" PRIx64 " vmid=%u ready=%d keys=0x%" PRIx64
+                     " %ux%u+%u+%u pitch=%u sw=%u fmt=%u swap=%d len=0x%" PRIx64
+                     " top=%s ctl=0x%x/0x%x out=%ux%u ms=%" PRId64 " samples=%u"
+                     " raw_rgb=%u resolved_rgb=%u open=%u changed=%u out_rgb=%u\n",
+                     b->hubp, b->addr, b->vmid ? "va" : "bus", bus,
+                     b->vmid, ready, keys, b->w, b->h, b->x0, b->y0, b->pitch,
+                     b->swm, b->fmt, b->swap_rb, len, top, control, b->control,
+                     out_w, out_h, g_get_monotonic_time() / 1000,
+                     (unsigned)ARRAY_SIZE(probe->before),
+                     probe->raw_rgb, probe->resolved_rgb, probe->open,
+                     probe->changed, probe->out_rgb);
+        }
+    }
+    if (d->live_mode) {
+        bql_lock();
+    }
+}
+
 static void dcn_gfx_update(void *opaque)
 {
     ProsperoDcn *d = opaque;
-    int otg = -1, opp, hubp = -1;
+    int otg = -1, opp, hubp = -1, mpcc = 0, n_below;
+    DcnBelow below[N_MPCC];
+    uint64_t below_addr;
+
+    /*
+     * The window is drawn with the BQL released. A vCPU that waits in
+     * aio_poll() meanwhile runs the main context's bottom halves, and would
+     * enter the UI library a second time. Leave the picture to the main loop,
+     * whose timers no other thread runs.
+     */
+    if (qemu_get_thread_id() != d->show_thread) {
+        timer_mod(d->show_retry, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
+        return;
+    }
 
     dcn_sync(d);
 
@@ -1106,6 +1666,7 @@ static void dcn_gfx_update(void *opaque)
 
         if ((R(MPCC_OPP_ID(m)) & 0xf) == opp && top < N_HUBP) {
             hubp = top;
+            mpcc = m;
             break;
         }
     }
@@ -1130,8 +1691,12 @@ static void dcn_gfx_update(void *opaque)
         /* HUBPRET_CONTROL.CROSSBAR_SRC_CR_R: 2 selects the ABGR order */
         bool swap_rb = ((R(HUBPRET_CONTROL(hubp)) >> 22) & 3) == 2;
         DisplaySurface *s;
+        uint32_t control = R(MPCC_CONTROL(mpcc));
+        bool moved;
         uint8_t *row;
         uint32_t vmid = d->inuse_vmid[hubp];
+        uint64_t key_base = d->inuse_keys[hubp];
+        bool rx32 = swm == 27 && (fmt == 8 || fmt == 10) && !(addr & 0xffffu);
         hwaddr bus = vmid ? addr : dcn_bus_address(d, addr);
 
         bool swm_ok = (swm == 0) || (swm >= 5 && swm <= 11) ||
@@ -1148,6 +1713,8 @@ static void dcn_gfx_update(void *opaque)
                  "%ux%u fmt %u pitch %u sw %u at 0x%" PRIx64 " (%s 0x%"
                  HWADDR_PRIx ", vmid %u)", otg, opp, hubp, w, h, fmt, pitch,
                  swm, addr, vmid ? "va" : "bus", bus, vmid);
+        n_below = dcn_planes_below(d, mpcc, below, &below_addr);
+        moved = addr != d->last_scanout_addr || below_addr != d->last_below_addr;
         uint32_t scale = (d->live_scale > 1 && w > 1920 && h > 1080) ?
                          d->live_scale : 1u;
         uint32_t out_w = MAX(1u, w / scale);
@@ -1171,10 +1738,10 @@ static void dcn_gfx_update(void *opaque)
             if (d->live_mode) {
                 if (swm != 0 && w >= 1920) {
                     min_ms = (scale >= 2)
-                             ? (addr != d->last_scanout_addr ? 0 : 150)
-                             : (addr != d->last_scanout_addr ? 125 : 250);
+                             ? (moved ? 0 : 150)
+                             : (moved ? 125 : 250);
                 } else {
-                    min_ms = (addr != d->last_scanout_addr) ? 100 : 250;
+                    min_ms = moved ? 100 : 250;
                 }
             } else if (swm != 0 && w >= 1920) {
                 min_ms = 250;
@@ -1182,6 +1749,19 @@ static void dcn_gfx_update(void *opaque)
             if (min_ms > 0 && (now_rt - d->last_scanout_rt_ms) < min_ms) {
                 return;
             }
+        }
+        bool below_gpu_ok[N_MPCC] = { false };
+
+        if (d->live_mode && !forced && !resized &&
+            !dcn_below_ready(d, below, n_below, out_w, out_h, below_gpu_ok)) {
+            /* keep the last picture; the GPU thread stores or blits it */
+            timer_mod(d->show_retry, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 3);
+            return;
+        }
+        if (d->probe_below && !n_below) {
+            qemu_log("prospero-dcn-probe: top=HUBP%d addr=0x%" PRIx64
+                     " mpcc=%d ctl=0x%x below=0 ms=%" PRId64 "\n",
+                     hubp, addr, mpcc, control, g_get_monotonic_time() / 1000);
         }
         if (d->live_mode && !forced && !resized && swm != 0 && !x0 && !y0 &&
             d->engine && d->engine->cp) {
@@ -1213,18 +1793,34 @@ static void dcn_gfx_update(void *opaque)
             if (st > 0) {
                 d->last_scanout_rt_ms = now_rt;
                 d->last_scanout_addr = addr;
+                d->last_below_addr = below_addr;
                 d->surface_is_black = false;
+                if (n_below) {
+                    dcn_blend_below(d, s, control, below, n_below, "host",
+                                    below_gpu_ok);
+                }
                 dcn_fps_overlay(d, s);
                 dpy_gfx_update_full(d->con);
                 return;
             }
         }
-        if (d->live_mode && !forced && !resized &&
-            !dcn_surface_ready(d, vmid, addr, (uint64_t)pitch * h * cpp)) {
-            return;             /* the GPU thread stores it; next refresh */
+        if (d->live_mode && !forced && !resized) {
+            uint64_t span = (uint64_t)pitch * (y0 + h) * cpp;
+
+            if (swm) {
+                uint32_t tw, th, tb;
+
+                prospero_surf_tile_dims(cpp, swm, &tw, &th, &tb);
+                span = (uint64_t)DIV_ROUND_UP(y0 + h, th) *
+                       DIV_ROUND_UP(pitch, tw) * tb;
+            }
+            if (!dcn_surface_ready(d, vmid, addr, span)) {
+                return;         /* the GPU thread stores it; next refresh */
+            }
         }
         d->last_scanout_rt_ms = now_rt;
         d->last_scanout_addr = addr;
+        d->last_below_addr = below_addr;
         d->surface_is_black = false;
         if (resized) {
             s = qemu_create_displaysurface(out_w, out_h);
@@ -1235,6 +1831,25 @@ static void dcn_gfx_update(void *opaque)
              * Only the latched display descriptor selects scanout pixels. */
             if (!prospero_gpu_cp_flush(d->engine->cp)) {
                 dcn_note(d, 0x700 | hubp, "HUBP%d write-back failed", hubp);
+                return;
+            }
+        }
+        if (n_below && swm != 0 && cpp == 4) {
+            uint32_t tw, th, tb;
+
+            uint64_t nkeys;
+
+            prospero_surf_tile_dims(cpp, swm, &tw, &th, &tb);
+            nkeys = rx32 ? prospero_surf_rx32_key_bytes(pitch, y0 + h) :
+                    (uint64_t)DIV_ROUND_UP(y0 + h, th) *
+                    DIV_ROUND_UP(pitch, tw) * (tb >> 8);
+            if (dcn_all_clear(d, vmid, key_base, nkeys)) {
+                /* The menus are away: only the application shows. */
+                memset(surface_data(s), 0, (size_t)surface_stride(s) * out_h);
+                dcn_blend_below(d, s, control, below, n_below, "clear",
+                                below_gpu_ok);
+                dcn_fps_overlay(d, s);
+                dpy_gfx_update_full(d->con);
                 return;
             }
         }
@@ -1276,6 +1891,8 @@ static void dcn_gfx_update(void *opaque)
                 if (d->scan_buf &&
                     dcn_read_bulk(d, vmid, addr + surf_first, d->scan_buf,
                                   surf_len) == 0) {
+                    dcn_resolve_clears(d, hubp, fmt, vmid, key_base, pitch,
+                                       rx32, d->scan_buf, surf_first, surf_len);
                     surf = d->scan_buf;
                 }
             }
@@ -1371,6 +1988,9 @@ static void dcn_gfx_update(void *opaque)
                     }
                 }
                 dst[x] = r << 16 | g << 8 | b;
+                if (n_below) {
+                    dst[x] |= fmt == 8 ? p & 0xff000000u : 0xff000000u;
+                }
             }
         }
         qemu_log_mask(LOG_UNIMP,
@@ -1378,6 +1998,9 @@ static void dcn_gfx_update(void *opaque)
             "raw_nz=%u rgb_nz=%u max_rgb=%u first_raw=0x%08x\n",
             hubp, addr, w, h, fmt, swm, raw_nz, rgb_nz, max_rgb, first_raw);
         g_free(row);
+        if (n_below) {
+            dcn_blend_below(d, s, control, below, n_below, "ram", below_gpu_ok);
+        }
         dcn_fps_overlay(d, s);
         dpy_gfx_update_full(d->con);
     }
@@ -1435,6 +2058,8 @@ ProsperoDcn *prospero_dcn_create(PCIDevice *gpu, uint32_t *regs,
             d->fps_enabled = (fps_env && *fps_env != '\0') ?
                              strcmp(fps_env, "0") != 0 : d->live_mode;
         }
+        d->one_plane = g_strcmp0(getenv("PROSPERO_DCN_PLANES"), "0") == 0;
+        d->probe_below = g_strcmp0(getenv("PROSPERO_DCN_PROBE"), "1") == 0;
         d->live_scale = 1;
         if (scale_env && *scale_env) {
             long sc = strtol(scale_env, NULL, 10);
@@ -1469,6 +2094,7 @@ ProsperoDcn *prospero_dcn_create(PCIDevice *gpu, uint32_t *regs,
                           dcn_timer_thread, &d->flip[h]) :
             timer_new_ns(QEMU_CLOCK_VIRTUAL, dcn_flip_tick, &d->flip[h]);
     }
+    d->show_thread = qemu_get_thread_id();
     d->show_bh = qemu_bh_new(dcn_show, d);
     d->show_retry = timer_new_ms(QEMU_CLOCK_REALTIME, dcn_show, d);
     d->con = graphic_console_init(DEVICE(gpu), 0, &dcn_gfx_ops, d);
@@ -1483,6 +2109,7 @@ void prospero_dcn_reset(ProsperoDcn *d)
         d->flip_addr[h] = 0;
         d->flip_vmid[h] = 0;
         d->inuse_vmid[h] = 0;
+        d->flip_keys[h] = d->inuse_keys[h] = 0;
     }
     memset(d->otg_start_ns, 0, N_OTG * sizeof(*d->otg_start_ns));
     memset(d->irq_due, 0xff, sizeof(d->irq_due));

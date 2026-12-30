@@ -23,19 +23,21 @@ static inline bool prospero_gpuvm_entry(uint64_t address, uint64_t *entry)
     RCU_READ_LOCK_GUARD();
     mr = address_space_translate(&address_space_memory, address, &translated,
                                  &length, false, MEMTXATTRS_UNSPECIFIED);
-    if (length < 8 || !memory_region_is_ram(mr) ||
-        address_space_read(&address_space_memory, address,
-                           MEMTXATTRS_UNSPECIFIED, entry, 8) != MEMTX_OK) {
+    if (length < 8 || !memory_region_is_ram(mr)) {
         return false;
     }
-    *entry = le64_to_cpu(*entry);
+    *entry = le64_to_cpu(qatomic_read(
+        (uint64_t *)((uint8_t *)memory_region_get_ram_ptr(mr) + translated)));
     return *entry & 1;
 }
 
-static inline bool prospero_gpuvm_system_lookup_leaf(uint64_t root,
-                                                     uint64_t address,
-                                                     bool write, uint64_t *bus,
-                                                     uint64_t *leaf)
+/* Reads one entry of a table; false: not from RAM, or not valid. */
+typedef bool ProsperoGpuvmEntry(uint64_t address, uint64_t *entry);
+
+static inline QEMU_ALWAYS_INLINE bool
+prospero_gpuvm_lookup_leaf_by(ProsperoGpuvmEntry *read, uint64_t root,
+                              uint64_t address, bool write, uint64_t *bus,
+                              uint64_t *leaf)
 {
     uint64_t entry = root, table, size;
     unsigned bfs;
@@ -52,8 +54,7 @@ static inline bool prospero_gpuvm_system_lookup_leaf(uint64_t root,
             return false;
         }
         table = entry & PROSPERO_GPU_TABLE_ADDRESS;
-        if (!prospero_gpuvm_entry(table + ((address >> shift) & 511) * 8,
-                                  &entry)) {
+        if (!read(table + ((address >> shift) & 511) * 8, &entry)) {
             return false;
         }
     }
@@ -72,8 +73,7 @@ static inline bool prospero_gpuvm_system_lookup_leaf(uint64_t root,
         } else {
             return false;
         }
-        if (!prospero_gpuvm_entry(table + ((address & 0x1fffff) / size) * 8,
-                                  &entry)) {
+        if (!read(table + ((address & 0x1fffff) / size) * 8, &entry)) {
             return false;
         }
         if (bfs == 4 && (entry & BIT_ULL(56))) {
@@ -82,8 +82,7 @@ static inline bool prospero_gpuvm_system_lookup_leaf(uint64_t root,
             }
             table = entry & PROSPERO_GPU_TABLE_ADDRESS;
             size = 1 << 13;
-            if (!prospero_gpuvm_entry(table + ((address >> 13) & 7) * 8,
-                                      &entry)) {
+            if (!read(table + ((address >> 13) & 7) * 8, &entry)) {
                 return false;
             }
         }
@@ -105,6 +104,15 @@ static inline bool prospero_gpuvm_system_lookup_leaf(uint64_t root,
            (address & (size - 1));
     *leaf = size;               /* bytes this entry maps contiguously */
     return true;
+}
+
+static inline bool prospero_gpuvm_system_lookup_leaf(uint64_t root,
+                                                     uint64_t address,
+                                                     bool write, uint64_t *bus,
+                                                     uint64_t *leaf)
+{
+    return prospero_gpuvm_lookup_leaf_by(prospero_gpuvm_entry, root, address,
+                                         write, bus, leaf);
 }
 
 static inline bool prospero_gpuvm_system_lookup(uint64_t root, uint64_t address,

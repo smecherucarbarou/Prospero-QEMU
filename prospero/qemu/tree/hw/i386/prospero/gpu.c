@@ -56,6 +56,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/units.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
@@ -66,6 +67,8 @@
 #include "migration/vmstate.h"
 #include "hw/i386/prospero.h"
 #include "acv.h"
+#include "gpu_cp.h"
+#include "gpu_dirty.h"
 #include "gpu_vcn.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(ProsperoGpu, PROSPERO_GPU)
@@ -136,10 +139,52 @@ static void gpu_note(ProsperoGpu *s, uint8_t bar, hwaddr off, uint64_t v,
     }
 }
 
+/*
+ * The interrupt handler of the console's GPU driver reads and writes the
+ * ring's pointers hundreds of times a second, on the CPU that also takes the
+ * sound interrupts. The BQL can be held for 30 ms, and sound cannot wait for
+ * that. `ih_lock` protects what these registers need.
+ */
+#define GPU_IH_RPTR 0x448c
+#define GPU_IH_WPTR 0x4490
+#define GPU_IH_4588 0x4588          /* read by the handler; plain storage here */
+
+static bool gpu_reg_lockless(hwaddr off, unsigned size)
+{
+    return size == 4 && (off == GPU_IH_RPTR || off == GPU_IH_WPTR);
+}
+
+/*
+ * PROSPERO_AUDIO_TRACE: a register access that had to wait for the BQL, which
+ * may hold up a CPU in the middle of a block of sound.
+ */
+static void gpu_trace_bql_wait(int64_t from_ns, hwaddr off)
+{
+    int64_t us;
+
+    if (!from_ns) {
+        return;
+    }
+    us = (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - from_ns) / 1000;
+    if (us >= 500) {
+        prospero_audio_trace('L', us);
+        prospero_audio_trace('o', off);
+    }
+}
+
 static uint64_t gpu_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     ProsperoGpu *s = opaque;
-    uint64_t v = s->regs[off >> 2];
+    uint64_t v;
+
+    if (gpu_reg_lockless(off, size) || (off == GPU_IH_4588 && size == 4)) {
+        return qatomic_read(&s->regs[off >> 2]);
+    }
+    int64_t from = prospero_audio_tracing() ?
+                   qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+    BQL_LOCK_GUARD();
+    gpu_trace_bql_wait(from, off);
+    v = s->regs[off >> 2];
 
     if (off == DENTIST_CNTL) {
         v = gpu_dentist_read(v);
@@ -173,6 +218,7 @@ static void gpu_vm_invalidate(ProsperoGpu *s, uint32_t idx, uint32_t v)
 
             s->regs[ack] = (s->regs[ack] & ~0xffffu) | (v & 0xffff);
             s->invalidations++;
+            prospero_gpu_vm_changed();
             prospero_gpu_shader_invalidate();
         }
     }
@@ -222,14 +268,31 @@ static void gpu_cp_icache(ProsperoGpu *s, uint32_t idx, uint32_t v)
 static void gpu_regs_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 {
     ProsperoGpu *s = opaque;
+    uint32_t old;
 
-    uint32_t old = s->regs[off >> 2];
+    if (gpu_reg_lockless(off, size) && off == GPU_IH_RPTR) {
+        /* the guest has handled interrupts, the ACV's among them */
+        prospero_audio_trace('r', (uint32_t)v);
+        prospero_gpu_ih_rptr_write(s->engine, v);
+        return;
+    }
+    int64_t from = prospero_audio_tracing() ?
+                   qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+    BQL_LOCK_GUARD();
+    gpu_trace_bql_wait(from, off);
+    old = s->regs[off >> 2];
 
     if (off >= PROSPERO_DCN_FIRST && off < PROSPERO_DCN_END) {
         old = prospero_dcn_read(s->dcn, off, old);
     }
 
     s->writes++;
+    if (!(off >= PROSPERO_DCN_FIRST && off < PROSPERO_DCN_END) &&
+        !prospero_acv_owns(off >> 2) &&
+        (off >> 2) != RLC_SAFE_MODE_IDX &&
+        (off >> 2) != 0x27e1u) {
+        prospero_dirty_signal();
+    }
     s->regs[off >> 2] = v;
     if (off == DENTIST_CNTL) {
         s->regs[off >> 2] = v & ~DENTIST_RO;
@@ -242,7 +305,10 @@ static void gpu_regs_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     gpu_cp_icache(s, off >> 2, v);
     gpu_vcn_write(s, off >> 2, v, old);
     if ((off >> 2) == RLC_SAFE_MODE_IDX) {
-        s->regs[RLC_SAFE_MODE_IDX] = (v & 1u) ? 2u : 0u;
+        /* Bit 0 = CMD (self-clearing), bit 1 = MESSAGE (1 = enter, 0 = exit).
+         * 13.20 gc_enter/exit_rlc_safe_mode writes 3 and polls 2, then writes
+         * 1 and polls 0. */
+        s->regs[RLC_SAFE_MODE_IDX] = v & 2u;
     }
     if ((off >> 2) == 0x27e1u) {
         /* GCR_PIO_CNTL (BAR5+0x9f84): bit 31 = READY, bit 30 = RSP_DONE. */
@@ -277,6 +343,8 @@ static void gpu_db_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     if (prospero_acv_doorbell(s->acv, off, v, size)) {
         return;
     }
+    prospero_dirty_signal();
+    BQL_LOCK_GUARD();
     prospero_gpu_engine_doorbell(s->engine, off, v, size);
 }
 
@@ -298,8 +366,11 @@ static void gpu_realize(PCIDevice *pdev, Error **errp)
     pci_config_set_prog_interface(pdev->config, s->class_code & 0xff);
     memory_region_init_io(&s->regs_bar, OBJECT(s), &gpu_regs_ops, s,
                           "prospero-gpu-regs", GPU_REG_BYTES);
+    memory_region_enable_lockless_io(&s->regs_bar);
     memory_region_init_io(&s->doorbell_bar, OBJECT(s), &gpu_db_ops, s,
                           "prospero-gpu-doorbell", GPU_DB_BYTES);
+    /* The audio wave's doorbell only needs that wave's own lock. */
+    memory_region_enable_lockless_io(&s->doorbell_bar);
     pci_register_bar(pdev, 2, PCI_BASE_ADDRESS_SPACE_MEMORY |
                      PCI_BASE_ADDRESS_MEM_TYPE_64, &s->doorbell_bar);
     pci_register_bar(pdev, 5, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->regs_bar);
@@ -328,6 +399,8 @@ static void gpu_reset(DeviceState *dev)
     /* Oberon GB_ADDR_CONFIG (0x263e): 16 pipes (log2=4), 256B interleave (0),
      * 2 compressed frags (log2=1) from 7.00 kernel.elf golden table. */
     s->regs[0x263e] = 0x00000044u;
+    /* Oberon boots in native Gen 2 mode (BAR5+0x80e8, dword 0x203a bits[1:0]). */
+    s->regs[0x203a] = 2u;
     /* GCR_PIO_CNTL (0x27e1, BAR5+0x9f84): bit 31 = READY, bit 30 = RSP_DONE. */
     s->regs[0x27e1] = 0xc0000000u;
     prospero_vcn_reset(true);

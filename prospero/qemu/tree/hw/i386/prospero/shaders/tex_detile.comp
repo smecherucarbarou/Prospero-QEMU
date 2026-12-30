@@ -1,0 +1,122 @@
+#version 450
+/*
+ * Prospero: gather a tiled surface level into linear rows (gpu_vk_detile.c).
+ * The reverse of rt_tile_store.comp: the element at (x, y) of the output is
+ * read from where the swizzle mode put it, through the same in-tile offset
+ * table the CPU path uses. Elements that lie past the end of the level read
+ * as zero, as on the CPU.
+ *
+ * Each invocation writes one output word, so elements narrower than a word
+ * never make two invocations write the same one.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * glslangValidator -V --target-env vulkan1.0 --vn pvk_tex_detile_spv \
+ *     -o tex_detile.spv.h tex_detile.comp
+ */
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer In { uint a[]; };   /* bytes, table */
+layout(std430, binding = 1) writeonly buffer Out { uint o[]; };
+
+layout(push_constant) uniform Par {
+    uint src;           /* word offset of the tiled bytes */
+    uint tab;           /* word offset of the in-tile byte offsets */
+    uint dst;           /* word offset of the output */
+    uint src_bytes;
+    uint width;         /* elements */
+    uint height;
+    uint bpe;           /* 1, 2, 4, 8 or 16 */
+    uint tpr;           /* tiles per row */
+    uint tw_shift;
+    uint tw_mask;
+    uint th_shift;
+    uint th_mask;
+    uint tb;            /* bytes per tile */
+    uint mode;          /* 0: copy; 1: UNORM16 to float; 2: pick bytes */
+    uint words;         /* of output */
+    uint sel;           /* mode 2, a byte per channel: 0..3, 4: 0, 5: 255 */
+};
+
+/* Byte offset of element (x, y) in the tiled level. */
+uint where(uint x, uint y)
+{
+    return ((y >> th_shift) * tpr + (x >> tw_shift)) * tb +
+           a[tab + (y & th_mask) * (tw_mask + 1u) + (x & tw_mask)];
+}
+
+/* The element at linear index e, at most 4 bytes of it, or 0. */
+uint narrow(uint e)
+{
+    uint off = where(e % width, e / width);
+
+    if (off + bpe > src_bytes) {
+        return 0u;
+    }
+    uint w = a[src + (off >> 2)] >> ((off & 3u) * 8u);
+    return bpe == 4u ? w : w & ((1u << (bpe * 8u)) - 1u);
+}
+
+/*
+ * v / 65535 rounded to the nearest float, which a shader's division need not
+ * give: the fraction's bits are v's 16 bits over and over.
+ */
+uint unorm16(uint v)
+{
+    if (v == 0u || v == 65535u) {
+        return v == 0u ? 0u : 0x3f800000u;
+    }
+    uint r = v << 16 | v;
+    uint s = 31u - uint(findMSB(r));            /* leading zeros, < 16 */
+    uint norm = s == 0u ? r : r << s | r >> (32u - s);
+    uint m = (norm >> 8) + ((norm >> 7) & 1u);  /* 24 bits, then rounding */
+
+    /* A carry out of the mantissa goes into the exponent. */
+    return ((127u - (s + 1u)) << 23) + (m - 0x800000u);
+}
+
+/* The RGBA8 texel of an element with 8-bit channels. */
+uint pick(uint v)
+{
+    uint texel = 0u;
+
+    for (uint i = 0u; i < 4u; i++) {
+        uint from = (sel >> (i * 8u)) & 255u;
+        uint c = from < 4u ? (v >> (from * 8u)) & 255u
+                           : from == 4u ? 0u : 255u;
+
+        texel |= c << (i * 8u);
+    }
+    return texel;
+}
+
+void main()
+{
+    uint k = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 64u) +
+             gl_GlobalInvocationID.x;
+
+    if (k >= words) {
+        return;
+    }
+    if (mode != 0u) {
+        o[dst + k] = mode == 1u ? unorm16(narrow(k)) : pick(narrow(k));
+        return;
+    }
+    if (bpe >= 4u) {
+        uint n = bpe >> 2, e = k / n, part = k - e * n;
+        uint off = where(e % width, e / width);
+
+        o[dst + k] = off + bpe > src_bytes ? 0u : a[src + (off >> 2) + part];
+        return;
+    }
+    uint n = 4u / bpe, v = 0u;
+
+    for (uint j = 0u; j < n; j++) {
+        uint e = k * n + j;
+
+        if (e < width * height) {
+            v |= narrow(e) << (j * bpe * 8u);
+        }
+    }
+    o[dst + k] = v;
+}

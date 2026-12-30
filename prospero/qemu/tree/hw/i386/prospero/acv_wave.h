@@ -39,6 +39,7 @@ typedef struct AcvCore {
     uint32_t v[ACV_VGPRS][ACV_LANES];
     uint8_t *imem;
     uint32_t imem_size, inst_lo, inst_hi;
+    uint32_t code_gen;      /* change it after every write to imem */
     uint8_t *lds;
     uint32_t lds_size;
     uint8_t state;          /* AcvWaveState, encoded as a byte in VMState */

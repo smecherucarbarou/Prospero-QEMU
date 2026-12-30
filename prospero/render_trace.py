@@ -15,7 +15,7 @@ import struct
 import tempfile
 import time
 
-from prospero.render_capture import describe, gcvm_context, packets, read_gcvm
+from prospero.render_capture import describe, gcvm_context, gcvm_extents, packets, read_gcvm
 
 
 def fields(line):
@@ -131,17 +131,31 @@ class Streams:
 
 
 def sample(qmp, folder, vmid, target, fence):
-    """Read a 64 KiB prefix using the 16 GiB campaign's system RAM ranges."""
+    """Read a 64 KiB guest RAM prefix. A fence need not write back host images."""
+    def ram_layout():
+        return json.loads(qmp.cmd('qom-get', path='/machine', property='uma-ram-layout'))
+
+    layout = ram_layout()
+    # The PCI hole varies with max-ram-below-4g. Only accept complete
+    # FlatView slices of the shared block, retaining the low BIOS exclusion.
+    ranges = [(max(0x100000, base), base + size, offset - base)
+              for base, size, offset in layout['ranges']
+              if 0 <= offset < offset + size <= layout['ram_bytes']]
+
     def prop(name):
         return qmp.cmd('qom-get', path='/machine/prospero-gpu', property=name)
 
     def context():
         return gcvm_context({off: v for off, v, *_ in json.loads(prop('register-state'))}, vmid)
 
+    def backing(pa, n):
+        for start, end, delta in ranges:
+            if start <= pa < pa + n <= end:
+                return pa + delta
+        raise ValueError('outside guest RAM')
+
     def read(pa, n):
-        if not (0x100000 <= pa < pa + n <= 0xc0000000 or
-                0x100000000 <= pa < pa + n <= 0x440000000):
-            raise ValueError('outside guest RAM')
+        backing(pa, n)
         with tempfile.TemporaryDirectory(dir=folder) as temp:
             path = Path(temp).resolve() / 'ram'
             qmp.cmd('pmemsave', val=pa, size=n, filename=str(path))
@@ -150,18 +164,29 @@ def sample(qmp, folder, vmid, target, fence):
     ctx = context()
 
     def check():
-        data, _ = read_gcvm(read, ctx, fence['fence'], fence['size'])
+        data, spans = read_gcvm(read, ctx, fence['fence'], fence['size'])
         if int.from_bytes(data, 'little') != fence['expected']:
             raise ValueError('fence mismatch or reuse')
+        return spans
 
-    check()
+    fence_extents = check()
     before = prop('scanout')
     data, extents = read_gcvm(read, ctx, target, 65536)
     after = prop('scanout')
-    check()
+    # In-place PTE updates can preserve the root, RAM layout and fence
+    # value. Rewalk the surface without copying its payload a second time.
+    if gcvm_extents(read, ctx, target, len(data)) != extents:
+        raise ValueError('surface mapping changed')
+    if check() != fence_extents:
+        raise ValueError('fence mapping changed')
     if context() != ctx:
         raise ValueError('GCVM context changed')
+    if ram_layout() != layout:
+        raise ValueError('shared RAM layout changed')
     return data, dict(extents=extents, context=ctx, before=before, after=after,
+                      source='guest-ram', ram_layout=layout, fence_extents=fence_extents,
+                      backing_extents=[[backing(pa, n), n] for pa, n in extents],
+                      fence_backing_extents=[[backing(pa, n), n] for pa, n in fence_extents],
                       byte_max=[max(data[i::4]) for i in range(4)])
 
 

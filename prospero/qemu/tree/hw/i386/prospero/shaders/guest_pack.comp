@@ -1,0 +1,130 @@
+#version 450
+/*
+ * The elements a dispatch stored to a typed buffer, as they lie in memory: one
+ * invocation makes one dword, and behind all of them a mask of its bits that
+ * were stored, for guest_merge.comp. A record is eight dwords: four components
+ * as the shader has them, a marker, and what this does not use.
+ * It gives what rdna_format_pack() does for the formats in guest_typed_num().
+ * Regenerate guest_pack.spv.h with
+ *   glslangValidator -V --target-env vulkan1.0 --vn pvk_guest_pack_spv \
+ *       -o guest_pack.spv.h guest_pack.comp
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+layout(local_size_x = 64) in;
+
+const uint NUM_UINT = 0u, NUM_SINT = 1u, NUM_FLOAT = 2u, NUM_UNORM = 3u;
+
+layout(push_constant) uniform Params {
+    uint words, rec_at, skip, records, bytes, ncomp, num, bits;
+} p;
+layout(set = 0, binding = 0, std430) readonly buffer Rec { uint rec[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Dst { uint dst[]; };
+
+/* Round to nearest even, denormals kept. */
+uint half_of(uint x)
+{
+    uint sign = (x >> 16u) & 0x8000u, a = x & 0x7fffffffu, e = a >> 23u;
+    uint mant = a & 0x7fffffu, r, rest, mid;
+
+    if (a > 0x7f800000u) {
+        return sign | 0x7e00u | ((a >> 13u) & 0x1ffu);
+    }
+    if (a >= 0x47800000u) {
+        return sign | 0x7c00u;
+    }
+    if (e >= 113u) {
+        r = ((e - 112u) << 10u) | (mant >> 13u);
+        rest = mant & 0x1fffu;
+        mid = 0x1000u;
+    } else if (e >= 102u) {
+        uint shift = 126u - e;
+
+        mant |= 0x800000u;
+        r = mant >> shift;
+        rest = mant & ((1u << shift) - 1u);
+        mid = 1u << (shift - 1u);
+    } else {
+        return sign;
+    }
+    return sign | (r + uint(rest > mid || (rest == mid && (r & 1u) != 0u)));
+}
+
+uint component(uint v, uint n)
+{
+    uint most = n < 32u ? (1u << n) - 1u : ~0u;
+
+    if (p.num == NUM_UINT) {
+        return min(v, most);
+    }
+    if (p.num == NUM_SINT) {
+        int hi = int(most >> 1u);
+
+        return uint(clamp(int(v), -hi - 1, hi)) & most;
+    }
+    if (p.num == NUM_FLOAT) {
+        return n == 32u ? v : half_of(v);
+    }
+    /* A NaN is 0. */
+    bool above = (v >> 31u) == 0u && v != 0u && v <= 0x7f800000u;
+    precise float f = above ? min(uintBitsToFloat(v), 1.0) : 0.0;
+    precise float scaled = f * float(most);
+    precise float up = scaled + 0.5;
+
+    return uint(up);
+}
+
+/* Dword k of element r. */
+uint element(uint r, uint k)
+{
+    uint at = 0u, w = 0u;
+
+    for (uint i = 0u; i < p.ncomp; i++) {
+        uint n = (p.bits >> (i * 8u)) & 0xffu;
+
+        if (at / 32u == k) {
+            w |= component(rec[p.rec_at + r * 8u + i], n) << (at % 32u);
+        }
+        at += n;
+    }
+    return w;
+}
+
+bool stored(uint r)
+{
+    return r < p.records && rec[p.rec_at + r * 8u + 4u] != 0u;
+}
+
+void main()
+{
+    uint d = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u +
+             gl_GlobalInvocationID.x;
+    uint v = 0u, mask = 0u;
+
+    if (d >= p.words) {
+        return;
+    }
+    if (d >= p.skip) {
+        uint e = d - p.skip;
+
+        if (p.bytes >= 4u) {
+            uint per = p.bytes >> 2u, r = e / per;
+
+            /* All of it has to be in the buffer. */
+            if (stored(r) && p.skip + (r + 1u) * per <= p.words) {
+                v = element(r, e % per);
+                mask = ~0u;
+            }
+        } else {
+            uint each = 4u / p.bytes, bits = p.bytes * 8u;
+
+            for (uint i = 0u; i < each; i++) {
+                if (stored(e * each + i)) {
+                    v |= element(e * each + i, 0u) << (i * bits);
+                    mask |= ((1u << bits) - 1u) << (i * bits);
+                }
+            }
+        }
+    }
+    dst[d] = v;
+    dst[p.words + d] = mask;
+}

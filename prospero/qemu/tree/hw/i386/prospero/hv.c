@@ -276,6 +276,15 @@ static X86HypercallResult hv_dispatch(X86CPU *cpu)
     case 0x1f:
         s->identity_requested = true;
         break;
+    case 0x04:
+    case 0x05:
+        /*
+         * 13.20 kernel 0xc09e40 (VMMCALL 0x4) and 0xc09e60 (VMMCALL 0x5):
+         * argumentless hypercall pair invoked around game-process scheduling
+         * (e.g., 0x6e262f before updating MSR_TSC_AUX and gs:0x878).  No
+         * hypervisor-enforced CPU mode switch is modelled here; return 0.
+         */
+        break;
     case 0x10:
         s->ap_startup_disabled++;
         qemu_log_mask(LOG_UNIMP, "prospero-hv: AP startup disabled (0x10)\n");

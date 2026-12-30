@@ -6,14 +6,18 @@
 # Source: pristine QEMU v11.0.0 exported from third_party/qemu (commit
 # 98b060d), the patch series in prospero/qemu/series, and the new files
 # under prospero/qemu/tree.  Works on Linux and in MSYS2 UCRT64 on Windows.
-# Environment: QEMU_UPSTREAM (git repo with 98b060d), JOBS, PYTHON, GIT,
+# Environment: QEMU_UPSTREAM (git repo with 98b060d), PROSPERO_DATA_ROOT (folder
+# with third_party/, default: this checkout), JOBS, PYTHON, GIT,
 # PROSPERO_VULKAN_SDK (optional Vulkan SDK; by default the backend is compiled
 # against its built-in Vulkan ABI, independent of any SDK on the host),
 # QEMU_IMG=1 (also build qemu-img, in BUILD_DIR/tools), SOURCE_DATE_EPOCH
 # (link time stored in the binaries; default: date of the QEMU commit).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-UPSTREAM=${QEMU_UPSTREAM:-$ROOT/third_party/qemu}
+# third_party/ is not in Git: a worktree takes it from PROSPERO_DATA_ROOT.
+DATA=${PROSPERO_DATA_ROOT:-$ROOT}
+case "$DATA" in [A-Za-z]:*) DATA=$(cygpath -u "$DATA") ;; esac
+UPSTREAM=${QEMU_UPSTREAM:-$DATA/third_party/qemu}
 BUILD=${1:-$ROOT/build/prospero-qemu}
 case "$BUILD" in [A-Za-z]:*) BUILD=$(cygpath -u "$BUILD") ;; esac
 JOBS=${JOBS:-2}
@@ -45,10 +49,8 @@ if [ ! -f "$SRC/.prospero-stamp" ] || [ "$(cat "$SRC/.prospero-stamp")" != "$STA
             cp -a "$UPSTREAM/subprojects/$sub" "$SRC/subprojects/"
         fi
     done
-    # configure needs setuptools and wheel; take local copies if there are any.
-    if compgen -G "$ROOT/third_party/wheels/*.whl" > /dev/null; then
-        cp "$ROOT"/third_party/wheels/*.whl "$SRC/python/wheels/"
-    fi
+    # configure needs setuptools and wheel; take the pinned copies, not PyPI.
+    cp "$DATA"/third_party/wheels/*.whl "$SRC/python/wheels/"
     patches | while read -r p; do
         (cd "$SRC" && patch -p1 -s --no-backup-if-mismatch < "$ROOT/$p")
     done
@@ -64,9 +66,6 @@ cp -R "$ROOT/prospero/qemu/tree/." "$SRC/"
 
 configure_in() {
     local dir=$1 extra=(); shift
-    if compgen -G "$ROOT/third_party/wheels/*.whl" > /dev/null; then
-        extra+=(--disable-download)     # everything needed is here
-    fi
     if [ -f "$dir/build.ninja" ]; then return; fi
     mkdir -p "$dir"
     case "$(uname -s)" in
@@ -83,7 +82,7 @@ configure_in() {
         --target-list=x86_64-softmmu --enable-plugins --disable-docs \
         --disable-werror --disable-gtk --disable-vnc --disable-opengl \
         --disable-spice --disable-curses --disable-libusb --disable-usb-redir \
-        --disable-guest-agent \
+        --disable-guest-agent --disable-download \
         --enable-fdt=internal "${extra[@]}" "$@")
 }
 configure_in "$OUT" --disable-tools

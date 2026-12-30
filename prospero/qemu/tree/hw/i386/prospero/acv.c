@@ -107,8 +107,10 @@ typedef struct AcvCtx {
  * them on the main loop kept the BQL for most of the time once audio played,
  * and any main loop stall over 2 s of guest time made the kernel kill the
  * audio daemon. `lock` protects the waves and both local memories; it nests
- * inside the BQL, so the thread queues host interrupts and delivers them with
- * the BQL only after dropping it. PROSPERO_ACV_THREAD=0 (and qtest, which
+ * inside the BQL. The thread never takes the BQL: the console mixes one block
+ * every 5.3 ms, and the main loop can hold the BQL for longer than that. It
+ * queues host interrupts and posts them after dropping `lock`, because an MSI
+ * may take the BQL on other accelerators. PROSPERO_ACV_THREAD=0 (and qtest, which
  * steps the virtual clock) keeps the timer.
  */
 typedef struct AcvThread {
@@ -122,6 +124,10 @@ typedef struct AcvThread {
         uint32_t payload;
         uint8_t wave, vmid;
     } irq[ACV_THREAD_IRQS];
+    /* log, every 1000 jobs of wave 0: from the doorbell to the wave's halt */
+    int64_t rung_us;
+    uint32_t jobs;
+    int64_t job_us, job_max_us, slices_us;
 } AcvThread;
 
 struct ProsperoAcv {
@@ -139,6 +145,7 @@ struct ProsperoAcv {
     ProsperoGpuEngine *eng;
     QEMUTimer *timer;
     AcvWaveState logged[ACV_WAVES];
+    unsigned state_lines[ACV_WAVES];
     uint64_t q_published[ACV_WAVES];
     /* PROSPERO_ACV_WATCH=1: diagnostic diff of the ACV aperture (observation only). */
     QEMUTimer *watch_timer;
@@ -235,6 +242,7 @@ static void acv_host_dma(ProsperoAcv *a)
         }
         done += n;
     }
+    a->core[wave].code_gen++;
     a->dma_ok++;
     a->dma_bytes += size;
     qemu_log_mask(LOG_UNIMP, "prospero-acv: host DMA vm%u 0x%" PRIx64
@@ -242,11 +250,71 @@ static void acv_host_dma(ProsperoAcv *a)
                   vmid, src, wave, off, size, ldl_le_p(to + off));
     return;
 fault:
+    a->core[wave].code_gen++;
     a->dma_fail++;
     a->status_err |= ACV_ST_HOST_XNACK_ERROR;
     qemu_log_mask(LOG_GUEST_ERROR, "prospero-acv: host DMA fault vm%u src=0x%"
                   PRIx64 " size=0x%x dst=0x%x after 0x%x bytes\n",
                   vmid, src, size, dst, done);
+}
+
+/*
+ * PROSPERO_ACV_RECORD=FILE stores 100 jobs of wave 0, from the 1500th on, with
+ * all their input and output. test-prospero-acv FILE runs them again without a
+ * console: to compare results bit for bit and to measure time.
+ */
+#define ACV_RECORD_FIRST 1500u
+#define ACV_RECORD_JOBS  100u
+
+static FILE *acv_record;
+
+static void acv_record_event(uint32_t type, uint64_t a, uint32_t b,
+                             const void *data, uint32_t len)
+{
+    uint32_t head[5] = { type, (uint32_t)a, (uint32_t)(a >> 32), b, len };
+
+    if (acv_record) {
+        fwrite(head, sizeof(head), 1, acv_record);
+        if (len) {
+            fwrite(data, 1, len, acv_record);
+        }
+    }
+}
+
+static void acv_record_doorbell(AcvCore *c, uint64_t v, unsigned size)
+{
+    static const char *path;
+    static bool read;
+    static unsigned bells, last;
+
+    if (!read) {
+        path = getenv("PROSPERO_ACV_RECORD");
+        read = true;
+    }
+    if (!path || !*path) {
+        return;
+    }
+    bells++;
+    if (!acv_record && !last && bells >= ACV_RECORD_FIRST &&
+        c->state == ACV_WAVE_HALTED) {
+        uint32_t head[4] = { 0x31564341, c->imem_size, c->lds_size,
+                             sizeof(*c) };
+
+        acv_record = fopen(path, "wb");
+        last = bells + ACV_RECORD_JOBS;
+        if (acv_record) {
+            fwrite(head, sizeof(head), 1, acv_record);
+            fwrite(c, sizeof(*c), 1, acv_record);
+            fwrite(c->imem, c->imem_size, 1, acv_record);
+            fwrite(c->lds, c->lds_size, 1, acv_record);
+        }
+    }
+    if (acv_record && bells >= last) {
+        acv_record_event(0, c->retired, 0, c->v, sizeof(c->v));
+        fclose(acv_record);
+        acv_record = NULL;
+    }
+    acv_record_event(1, c->retired, size, &v, sizeof(v));
 }
 
 static bool acv_mem_rw(void *opaque, uint64_t va, void *buf, uint32_t len, bool wr)
@@ -255,6 +323,8 @@ static bool acv_mem_rw(void *opaque, uint64_t va, void *buf, uint32_t len, bool 
     ProsperoAcv *a = x->a;
     unsigned vmid = a->r[ACV_VMID] & 0xfu;
     uint8_t *p = buf;
+    uint64_t va0 = va;
+    uint32_t len0 = len;
 
     /* GFX10 GPU VAs are 48 bits: the 13.20 ACM passes s[4:5] with bit 63
      * set (run 159, va 0x8000000800fffc20); bits 63:48 are not address. */
@@ -281,6 +351,9 @@ static bool acv_mem_rw(void *opaque, uint64_t va, void *buf, uint32_t len, bool 
         va += n;
         p += n;
         len -= n;
+    }
+    if (x->wave == 0) {
+        acv_record_event(wr ? 3 : 2, va0, 0, buf, len0);
     }
     return true;
 }
@@ -313,7 +386,20 @@ bool prospero_acv_doorbell(ProsperoAcv *a, uint32_t off, uint64_t v, unsigned si
     }
     w = (off - ACV_DOORBELL0) / 8;
     c = &a->core[w];
+    if (!a->t && !bql_locked()) {
+        BQL_LOCK_GUARD();
+        return prospero_acv_doorbell(a, off, v, size);
+    }
     acv_lock(a);
+    if (a->t && w == 0 && c->state != ACV_WAVE_RUNNING) {
+        a->t->rung_us = g_get_monotonic_time();
+    }
+    if (w == 0) {
+        acv_record_doorbell(c, v, size);
+    }
+    if (w == 0) {
+        prospero_audio_trace('d', (uint32_t)v);     /* a job is put in */
+    }
     c->s[0] = (uint32_t)v;
     if (size == 8) {
         c->s[1] = (uint32_t)(v >> 32);
@@ -358,6 +444,9 @@ bool prospero_acv_doorbell(ProsperoAcv *a, uint32_t off, uint64_t v, unsigned si
 static void acv_push_interrupt(ProsperoAcv *a, unsigned wave, unsigned vmid,
                                uint32_t payload)
 {
+    if (wave == 0) {
+        prospero_audio_trace('q', payload);
+    }
     if (!a->eng || !prospero_gpu_ih_push_ex(a->eng, ACV_IH_CLIENT, wave, 0,
                                             vmid, payload)) {
         qemu_log_mask(LOG_GUEST_ERROR, "prospero-acv: wave%u host interrupt 0x%08x"
@@ -382,7 +471,7 @@ static void acv_host_interrupt(void *opaque, uint32_t payload)
     acv_push_interrupt(a, x->wave, vmid, payload);
 }
 
-/* Deliver what the thread queued. BQL and ACV lock held. */
+/* Deliver what the thread queued. ACV lock held; the BQL is not needed. */
 static void acv_flush_interrupts(ProsperoAcv *a)
 {
     unsigned i;
@@ -397,15 +486,30 @@ static void acv_flush_interrupts(ProsperoAcv *a)
 static uint64_t acv_realtime(void *opaque)
 {
     /* REFCLK-based real-time counter; the IH timestamp uses the same 100 MHz. */
-    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 10;
+    AcvCtx *x = opaque;
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 10;
+
+    if (x->wave == 0) {
+        acv_record_event(4, now, 0, NULL, 0);
+    }
+    return now;
 }
 
 static void acv_note_state(ProsperoAcv *a, unsigned w)
 {
     AcvCore *c = &a->core[w];
 
+    if (w == 0 && c->state == ACV_WAVE_HALTED) {
+        prospero_audio_trace('h', 0);               /* the job is done */
+    }
+
     if (c->state != a->logged[w]) {
         a->logged[w] = c->state;
+        /* Every job halts and wakes the wave: only the first ones are news. */
+        if ((c->state == ACV_WAVE_HALTED || c->state == ACV_WAVE_RUNNING) &&
+            a->state_lines[w]++ >= 64) {
+            return;
+        }
         qemu_log_mask(LOG_UNIMP, "prospero-acv: wave%u %s pc=0x%x retired=%" PRIu64
                       " interrupts=%" PRIu64 "%s%s\n", w, acv_core_state_name(c->state),
                       c->pc, c->retired, c->interrupts, c->reason[0] ? ": " : "",
@@ -487,28 +591,55 @@ static void acv_tick(void *opaque)
     }
 }
 
+static void acv_count_job(ProsperoAcv *a, int64_t start)
+{
+    AcvThread *t = a->t;
+    int64_t now = g_get_monotonic_time();
+
+    t->slices_us += now - start;
+    if (!t->rung_us || a->core[0].state == ACV_WAVE_RUNNING) {
+        return;
+    }
+    t->job_us += now - t->rung_us;
+    t->job_max_us = MAX(t->job_max_us, now - t->rung_us);
+    t->rung_us = 0;
+    if (++t->jobs == 1000) {
+        qemu_log_mask(LOG_UNIMP, "prospero-acv-jobs: 1000 jobs, mean %" PRId64
+                      " us (%" PRId64 " us running), max %" PRId64 " us\n",
+                      t->job_us / 1000, t->slices_us / 1000, t->job_max_us);
+        t->jobs = 0;
+        t->job_us = t->job_max_us = t->slices_us = 0;
+    }
+}
+
 static void *acv_thread_fn(void *opaque)
 {
     ProsperoAcv *a = opaque;
     AcvThread *t = a->t;
+    static typeof(t->irq[0]) irq[ACV_THREAD_IRQS];
 
     rcu_register_thread();
+    prospero_audio_thread_priority();
     qemu_mutex_lock(&t->lock);
     for (;;) {
+        int64_t start = g_get_monotonic_time();
         bool more = !t->frozen && acv_run_slice(a, ACV_THREAD_INSNS);
 
+        acv_count_job(a, start);
         if (t->nirq) {
+            unsigned n = t->nirq;
+
+            memcpy(irq, t->irq, n * sizeof(irq[0]));
+            t->nirq = 0;
             qemu_mutex_unlock(&t->lock);
-            bql_lock();
-            qemu_mutex_lock(&t->lock);
-            acv_flush_interrupts(a);
-            qemu_mutex_unlock(&t->lock);
-            bql_unlock();
+            for (unsigned i = 0; i < n; i++) {
+                acv_push_interrupt(a, irq[i].wave, irq[i].vmid, irq[i].payload);
+            }
             qemu_mutex_lock(&t->lock);
         } else if (!more) {
             qemu_cond_wait(&t->cond, &t->lock);
         } else if (qatomic_read(&t->waiters)) {
-            /* The lock is not fair: let a BQL holder in. */
+            /* The lock is not fair: let another thread in. */
             qemu_mutex_unlock(&t->lock);
             while (qatomic_read(&t->waiters)) {
                 g_thread_yield();
@@ -546,6 +677,7 @@ static void acv_bind_core(ProsperoAcv *a, unsigned wave)
 
     a->ctx[wave] = (AcvCtx) { .a = a, .wave = wave };
     c->imem = a->local[wave];
+    c->code_gen++;
     c->imem_size = ACV_LOCAL_BYTES;
     c->inst_lo = a->wave[wave].inst_base;
     c->inst_hi = a->wave[wave].inst_limit;

@@ -1,0 +1,42 @@
+#version 450
+/*
+ * What a dispatch changed in a buffer, straight into guest memory: the dwords
+ * of `now` that differ from `old`. The others may have been written by the
+ * guest meanwhile and are left alone, with `keep` also those it did write.
+ * With `mask`, `old` says which bits of `now` go there.
+ * Regenerate guest_merge.spv.h with
+ *   glslangValidator -V --target-env vulkan1.0 --vn pvk_guest_merge_spv \
+ *       -o guest_merge.spv.h guest_merge.comp
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Params {
+    uint words, now_at, old_at, to, keep, mask;
+} p;
+layout(set = 0, binding = 0, std430) readonly buffer Now { uint now[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Old { uint old[]; };
+layout(set = 0, binding = 2, std430) buffer Guest { uint guest[]; };
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u +
+             gl_GlobalInvocationID.x;
+
+    if (i >= p.words) {
+        return;
+    }
+    uint n = now[p.now_at + i], o = old[p.old_at + i];
+
+    if (p.mask != 0u) {
+        if (o == ~0u) {
+            guest[p.to + i] = n;
+        } else if (o != 0u) {
+            guest[p.to + i] = (guest[p.to + i] & ~o) | n;
+        }
+        return;
+    }
+    if (n != o && (p.keep == 0u || guest[p.to + i] == o)) {
+        guest[p.to + i] = n;
+    }
+}

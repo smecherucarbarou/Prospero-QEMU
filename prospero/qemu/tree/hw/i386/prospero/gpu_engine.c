@@ -21,6 +21,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "qemu/lockable.h"
 #include "hw/pci/pci_device.h"
 #include "hw/pci/msi.h"
 #include "system/address-spaces.h"
@@ -265,8 +266,9 @@ static bool ih_write(ProsperoGpuEngine *e, uint64_t address,
     return true;
 }
 
-bool prospero_gpu_ih_push_ex(ProsperoGpuEngine *e, uint8_t client, uint8_t source,
-                             uint8_t ring_id, uint8_t vmid, uint32_t context)
+static bool ih_push_locked(ProsperoGpuEngine *e, uint8_t client, uint8_t source,
+                           uint8_t ring_id, uint8_t vmid, uint32_t context,
+                           bool *msi)
 {
     uint32_t ctl = e->r[IH_CNTL], log = (ctl >> 1) & 31;
     uint32_t wp = e->r[IH_WPTR] & IH_WPTR_OFFSET;
@@ -323,10 +325,41 @@ bool prospero_gpu_ih_push_ex(ProsperoGpuEngine *e, uint8_t client, uint8_t sourc
     }
     e->r[IH_WPTR] = next | (e->r[IH_WPTR] & 1);
     if ((ctl & BIT(17)) && msi_enabled(e->gpu)) {
-        msi_notify(e->gpu, 0);
+        *msi = true;
         e->interrupts++;
     }
     return true;
+}
+
+/*
+ * Any thread may post a vector: `ih_lock` covers the ring. The interrupt is
+ * sent after it is released, because an MSI may need the BQL (not on WHPX).
+ */
+bool prospero_gpu_ih_push_ex(ProsperoGpuEngine *e, uint8_t client, uint8_t source,
+                             uint8_t ring_id, uint8_t vmid, uint32_t context)
+{
+    bool msi = false, ok;
+
+    ok = prospero_gpu_ih_post(e, client, source, ring_id, vmid, context, &msi);
+    if (msi) {
+        prospero_gpu_ih_notify(e);
+    }
+    return ok;
+}
+
+/* In two steps, for a caller that has a lock of its own around the first. */
+bool prospero_gpu_ih_post(ProsperoGpuEngine *e, uint8_t client, uint8_t source,
+                          uint8_t ring_id, uint8_t vmid, uint32_t context,
+                          bool *msi)
+{
+    QEMU_LOCK_GUARD(&e->ih_lock);
+
+    return ih_push_locked(e, client, source, ring_id, vmid, context, msi);
+}
+
+void prospero_gpu_ih_notify(ProsperoGpuEngine *e)
+{
+    msi_notify(e->gpu, 0);
 }
 
 bool prospero_gpu_ih_push(ProsperoGpuEngine *e, uint8_t client, uint8_t source,
@@ -399,7 +432,12 @@ static void run(void *opaque)
     uint64_t encoded_base = pair(e, RB_BASE), base = encoded_base << 8;
     uint32_t size, p[7];
     uint8_t buf[MAX_TRANSFER];
+    int64_t retry_at = 0;
 
+    /* A doorbell can re-enter before the pending poll timer fires. */
+    if (e->poll_active && timer_pending(e->poll_timer)) {
+        retry_at = timer_expire_time_ns(e->poll_timer);
+    }
     timer_del(e->poll_timer);
     if (!e->enabled || !(ctl & 1) || (e->r[SREG(0x2a)] & 1)) {
         return;
@@ -556,9 +594,16 @@ static void run(void *opaque)
                 return;
             }
             if (le32_to_cpu(got) != p[3]) {
+                int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
                 if (!e->poll_active) {
                     e->poll_left = (p[5] >> 16) & 0xfff;
                     e->poll_active = true;
+                } else if (now < retry_at) {
+                    /* Accept an early match, but keep the original deadline
+                     * and retry budget on a mismatch, even on the last wait. */
+                    timer_mod(e->poll_timer, retry_at);
+                    return;
                 }
                 if (!e->poll_left) {
                     e->poll_active = false;
@@ -567,7 +612,7 @@ static void run(void *opaque)
                 e->poll_left--;
                 /* Clock-unit approximation: one interval unit = 1 us.
                  * No guest/host spinning; bounded retries on virtual time. */
-                timer_mod(e->poll_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                timer_mod(e->poll_timer, now +
                           (int64_t)MAX(1, p[5] & 0xffff) * 1000);
                 return;
             }
@@ -589,16 +634,28 @@ static void run(void *opaque)
     }
 }
 
+/* The guest has read the interrupt ring up to here. Any thread, no BQL. */
+void prospero_gpu_ih_rptr_write(ProsperoGpuEngine *e, uint32_t v)
+{
+    QEMU_LOCK_GUARD(&e->ih_lock);
+
+    e->r[IH_RPTR] = v;
+}
+
 void prospero_gpu_engine_write(ProsperoGpuEngine *e, uint32_t off, uint32_t old)
 {
     uint32_t idx = off / 4;
     /* Public IH init writes both pointers while disabled. While enabled,
      * WPTR is hardware-owned. The driver asserts then deasserts CLEAR. */
-    if (idx == IH_WPTR && (e->r[IH_CNTL] & 1)) {
-        e->r[idx] = old;
-    }
-    if (idx == IH_CNTL && (e->r[idx] & BIT(31))) {
-        e->r[IH_WPTR] &= ~1u;
+    if (idx == IH_WPTR || idx == IH_CNTL) {
+        QEMU_LOCK_GUARD(&e->ih_lock);
+
+        if (idx == IH_WPTR && (e->r[IH_CNTL] & 1)) {
+            e->r[idx] = old;
+        }
+        if (idx == IH_CNTL && (e->r[idx] & BIT(31))) {
+            e->r[IH_WPTR] &= ~1u;
+        }
     }
     if (e->cp) {
         prospero_gpu_cp_write(e->cp, off, old);
@@ -667,6 +724,7 @@ ProsperoGpuEngine *prospero_gpu_engine_create(PCIDevice *gpu, uint32_t *regs,
                                               bool enabled)
 {
     ProsperoGpuEngine *e = g_new0(ProsperoGpuEngine, 1);
+    qemu_mutex_init(&e->ih_lock);
     e->gpu = gpu;
     e->r = regs;
     e->enabled = enabled;

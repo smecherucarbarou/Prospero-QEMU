@@ -68,6 +68,7 @@
 #define MP4_A53MM_RINGS     5
 #define MP4_A53MM_MB_RESET  3u
 #define MP4_A53MM_MB_HALT   2u
+#define A53MM_OP_SWITCH_APP       0x57u
 #define A53MM_OP_SET_RING_LOC_FLG 0x58u
 
 #define MP4_MBX_BASE        0xc0000ULL
@@ -1020,10 +1021,29 @@ static bool mp4_a53mm_drain(Mp4FwState *s, unsigned i, uint32_t wp)
             return false;
         }
         op = w0 & 0x7fu;
-        if (i == 0 && op == A53MM_OP_SET_RING_LOC_FLG) {
-            /* Ring-location flags live in controller state only. */
-            qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53mm admin SetRingLocFlg"
+        if (i == 0 && op == A53MM_OP_SWITCH_APP) {
+            /*
+             * 13.20 response dispatcher (K+0x81ae61 -> 0x81b024 -> 0x81b721):
+             * SwitchApp (0x57) completes via type 4 subtype 0, which clears
+             * wait_switch_app (0x3a54ac4) and calls K+0xb7b420 to reset
+             * admin_ring.wp = 0. Reset our rp to 0 to stay in sync.
+             */
+            qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53mm admin SwitchApp"
                           " w0=0x%08x completed\n", w0);
+            msg[0] = 4;
+            if (!mp4_a53mm_post(s, msg)) {
+                return false;
+            }
+            s->mm_ring[i].rp = 0;
+            return true;
+        } else if (i == 0 && (w0 & 0x80u)) {
+            /*
+             * Admin ring 0 commands with bit 7 (IOC) set (0x58 SetRingLocFlg,
+             * 0x54, 0x55, 0x56, 0x51, 0x4f, 0x26, etc.) wait in K+0x7aa9b0
+             * on 0x3a54a98 for a type 1 completion (msg[0] = 1, error = 0).
+             */
+            qemu_log_mask(LOG_UNIMP, "prospero-mp4: a53mm admin opc=0x%02x"
+                          " w0=0x%08x words=%u completed\n", op, w0, n);
             msg[0] = 1;
             if (!mp4_a53mm_post(s, msg)) {
                 return false;
@@ -1041,20 +1061,30 @@ static bool mp4_a53mm_doorbell(Mp4FwState *s, unsigned i, uint32_t value)
 {
     uint32_t cmd = value >> 30, wp = value & 0xffffu;
 
-    if (!s->mm_valid || i >= MP4_A53MM_RINGS || !s->mm_ring[i].words) {
+    if (!s->mm_valid || i >= MP4_A53MM_RINGS) {
         return false;
     }
     if (cmd == MP4_A53MM_MB_RESET) {
         s->mm_ring[i].rp = 0;
-        mp4_a53mm_set_ptr(s, i, 0xc0000000u);
+        /*
+         * 13.20 a53mm_reset_rings: ring 1 (0x3a544a8) is a control-only slot
+         * with cfg[3] nibble == 0 (words == 0); K+0xb7b6d7 checks bits 31, 30,
+         * and 16 (0xc0010000). Rings 2..4 check bit 30 and low 16 bits == 0
+         * (K+0xb7b04f), which 0xc0010000 also satisfies.
+         */
+        mp4_a53mm_set_ptr(s, i, 0xc0010000u);
         return true;
     }
     if (cmd == MP4_A53MM_MB_HALT) {
-        mp4_a53mm_set_ptr(s, i, 0xc0000000u);
+        mp4_a53mm_set_ptr(s, i, 0xc0010000u);
+        return true;
+    }
+    if (!s->mm_ring[i].words) {
+        mp4_a53mm_set_ptr(s, i, (cmd << 30) | 0x40000000u);
         return true;
     }
     if (mp4_a53mm_drain(s, i, wp)) {
-        mp4_a53mm_set_ptr(s, i, cmd << 30);
+        mp4_a53mm_set_ptr(s, i, (cmd << 30) | 0x40000000u);
     }
     return true;
 }

@@ -26,11 +26,11 @@ def gcvm_context(registers, vmid):
     return root & TABLE_ADDRESS, first, last
 
 
-def read_gcvm(read_ram, context, va, length):
-    """Return exact bytes and the physical extents observed during the read.
+def gcvm_extents(read_ram, context, va, length):
+    """Translate a bounded read without fetching its payload.
 
     This models cp_translate and cp_phys_ram_rw, not SDMA/PCI or DCN routing.
-    A live multi-page read is not atomic.
+    Each invocation starts with a fresh table cache.
     """
     root, first, last = context
     if not (0 < length <= 32 << 20 and first <= va >> 12 and
@@ -39,19 +39,24 @@ def read_gcvm(read_ram, context, va, length):
     pages = {}
 
     def table(at, size):
+        nonlocal parent
+        # lookup_gbase requests one entry at a time, root to leaf. Reject
+        # unsupported directories before reading through them, as CP does.
+        if parent & (10 | 1 << 51 | 1 << 54):
+            raise ValueError('unsupported table domain')
         start = at & -4096
         if start not in pages:
             pages[start] = read_ram(start, 4096)
-        return pages[start][at - start:at - start + size]
+        raw = pages[start][at - start:at - start + size]
+        parent = int.from_bytes(raw, 'little')
+        return raw
 
     extents = []
     while length:
+        parent = 0
         entry = lookup_gbase(table, root, va)
         if entry.error or not entry.system:
             raise ValueError(entry.error or 'unsupported local leaf')
-        for step in entry.steps[:-1]:
-            if int(step['entry'], 16) & (10 | 1 << 51 | 1 << 54):
-                raise ValueError('unsupported table domain')
         size = entry.page_size
         allowed = PHYSICAL_ADDRESS | 0xfff | (7 << 48)
         if size == 1 << 21:
@@ -65,13 +70,21 @@ def read_gcvm(read_ram, context, va, length):
             extents.append([entry.physical, chunk])
         va += chunk
         length -= chunk
-    data = bytearray()
+    return extents
+
+
+def read_gcvm(read_ram, context, va, length):
+    """Return exact bytes and observed physical extents. Live reads are non-atomic."""
+    extents = gcvm_extents(read_ram, context, va, length)
+    blocks = []
     for pa, count in extents:
         block = read_ram(pa, count)
         if len(block) != count:
             raise ValueError('incomplete captured RAM')
-        data.extend(block)
-    return bytes(data), extents
+        # Preserve a snapshot of mutable reader buffers. A contiguous
+        # pmemsave already returned immutable bytes, often an entire 4K plane.
+        blocks.append(bytes(block))
+    return (blocks[0] if len(blocks) == 1 else b''.join(blocks)), extents
 
 
 def untile_sw27(data, width, height, pitch, *, pbx=0):
@@ -86,18 +99,18 @@ def untile_sw27(data, width, height, pitch, *, pbx=0):
     if len(data) != columns * ((height + 127) // 128) * 65536:
         raise ValueError('expected complete tile rows')
 
-    # Form a pixel index in a 128x128 tile. A 256-byte microtile holds
-    # 8x8 pixels. The high byte of the byte address selects pipe and bank.
-    spread = [sum(((v >> b) & 1) << (2 * b) for b in range(7)) for v in range(128)]
+    # GFX10 16-pipe 64K_R_X, 4 bytes, 1 sample. Bit selectors in
+    # increasing dword address order, independent of the C implementation.
     rows = []
     for y in range(128):
         row = []
         for x in range(128):
-            high = x >> 3
-            pipe = ((high << 2 | high >> 2) ^ (y >> 3)) & 15
-            bank = ((pipe & 5) << 1) | ((pipe & 10) >> 1)
-            fold = (bank << 4 | pipe) ^ pbx
-            row.append((spread[x] | (spread[y] << 1)) ^ (fold << 6))
+            bits = (x, x >> 1, y, y >> 1, y >> 2, x >> 2,
+                    (x ^ y) >> 3, (x ^ y) >> 4,
+                    (x >> 6) ^ (y >> 5), (x >> 5) ^ (y >> 6),
+                    y >> 3, x >> 4, y >> 6, x >> 6)
+            index = sum((bit & 1) << pos for pos, bit in enumerate(bits))
+            row.append(index ^ ((pbx & 0xcf) << 6))
         rows.append(row)
     src = memoryview(data).cast('I')
     out = bytearray(width * height * 4)

@@ -1,0 +1,44 @@
+#version 450
+/*
+ * The texels a dispatch stored to an image, straight to their places in guest
+ * memory, or all of them from there to a linear copy. `tab` has the place of
+ * each texel, in dwords from the start of the image. Texels of whole dwords
+ * only. The records are those of guest_pack.comp.
+ * [lo, hi) is the part of the image that lies in this piece of memory.
+ * Regenerate guest_texels.spv.h with
+ *   glslangValidator -V --target-env vulkan1.0 --vn pvk_guest_texels_spv \
+ *       -o guest_texels.spv.h guest_texels.comp
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Params {
+    uint texels, rec_at, lo, hi, to, dwords, load;
+} p;
+layout(set = 0, binding = 0, std430) buffer Rec { uint rec[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Tab { uint tab[]; };
+layout(set = 0, binding = 2, std430) buffer Guest { uint guest[]; };
+
+void main()
+{
+    uint r = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u +
+             gl_GlobalInvocationID.x;
+
+    if (r >= p.texels ||
+        (p.load == 0u && rec[p.rec_at + r * 8u + 4u] == 0u)) {
+        return;
+    }
+    for (uint k = 0u; k < p.dwords; k++) {
+        uint d = tab[r] + k;
+
+        if (d < p.lo || d >= p.hi) {
+            continue;
+        }
+        if (p.load != 0u) {
+            rec[r * p.dwords + k] = guest[p.to + d - p.lo];
+        } else {
+            /* 32 bits a component: as the shader has them */
+            guest[p.to + d - p.lo] = rec[p.rec_at + r * 8u + k];
+        }
+    }
+}

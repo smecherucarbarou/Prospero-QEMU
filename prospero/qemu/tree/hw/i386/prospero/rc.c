@@ -43,6 +43,8 @@
 #define PROSPERO_SMN_SLOTS  256
 #define SMN_INDEX           0x60
 #define SMN_DATA            0x64
+#define SMN_INDEX2          0xf8    /* a second pair, only stored here */
+#define SMN_DATA2           0xfc
 #define MP1_MSG             0x03b10a08  /* MP1_C2PMSG_66 (PPSMC) */
 #define MP1_ARG             0x03b10a48  /* MP1_C2PMSG_82 */
 #define MP1_RESP            0x03b10a68  /* MP1_C2PMSG_90 */
@@ -82,6 +84,7 @@ struct ProsperoRc {
     uint32_t val[PROSPERO_SMN_SLOTS];
     uint32_t dropped;
     uint32_t mp1_logged;
+    QemuMutex lock;             /* the SMN fields: ECAM comes without the BQL */
 };
 
 
@@ -154,6 +157,7 @@ static void mp1_message(ProsperoRc *s, uint32_t msg_reg, uint32_t msg)
 static uint32_t rc_config_read(PCIDevice *d, uint32_t a, int len)
 {
     ProsperoRc *s = PROSPERO_RC(d);
+    QEMU_LOCK_GUARD(&s->lock);
 
     if (a == SMN_INDEX && len == 4) {
         return s->index;
@@ -162,12 +166,16 @@ static uint32_t rc_config_read(PCIDevice *d, uint32_t a, int len)
         int i = smn_slot(s, s->index, true, false, 0);
         return i < 0 ? 0 : s->val[i];
     }
+    if ((a == SMN_INDEX2 || a == SMN_DATA2) && len == 4) {
+        return pci_get_long(d->config + a);
+    }
     return pci_default_read_config(d, a, len);
 }
 
 static void rc_config_write(PCIDevice *d, uint32_t a, uint32_t v, int len)
 {
     ProsperoRc *s = PROSPERO_RC(d);
+    QEMU_LOCK_GUARD(&s->lock);
 
     if (a == SMN_INDEX && len == 4) {
         s->index = v;
@@ -184,7 +192,22 @@ static void rc_config_write(PCIDevice *d, uint32_t a, uint32_t v, int len)
         }
         return;
     }
+    if ((a == SMN_INDEX2 || a == SMN_DATA2) && len == 4) {
+        pci_set_long(d->config + a, v);
+        return;
+    }
     pci_default_write_config(d, a, v, len);
+}
+
+/*
+ * The SMN index and data registers, which need no BQL: the memory controller
+ * thread of the 13.20 kernel uses the second pair 6000 times per second.
+ */
+bool prospero_rc_smn(PCIDevice *d, uint32_t a, unsigned size)
+{
+    return (a == SMN_INDEX || a == SMN_DATA || a == SMN_INDEX2 ||
+            a == SMN_DATA2) && size == 4 &&
+           object_dynamic_cast(OBJECT(d), TYPE_PROSPERO_RC);
 }
 
 static char *rc_get_log(Object *obj, Error **errp)
@@ -231,6 +254,7 @@ static const VMStateDescription vmstate_rc = {
 
 static void rc_instance_init(Object *obj)
 {
+    qemu_mutex_init(&PROSPERO_RC(obj)->lock);
     object_property_add_str(obj, "smn-log", rc_get_log, NULL);
 }
 

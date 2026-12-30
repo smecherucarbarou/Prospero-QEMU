@@ -61,6 +61,7 @@ typedef struct VkSampler_T *VkSampler;
 #define VK_DESCRIPTOR_TYPE_STORAGE_IMAGE 3
 #define VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER 6
 #define VK_DESCRIPTOR_TYPE_STORAGE_BUFFER 7
+#define VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC 9
 #define VK_SHADER_STAGE_VERTEX_BIT   0x01u
 #define VK_SHADER_STAGE_FRAGMENT_BIT 0x10u
 #define VK_SHADER_STAGE_COMPUTE_BIT  0x20u
@@ -106,7 +107,17 @@ typedef struct VkSampler_T *VkSampler;
 #define VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO            43
 #define VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER              45
 #define VK_STRUCTURE_TYPE_MEMORY_BARRIER                    46
-#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES 1000207001
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES 1000207000
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR \
+    1000203000
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 1000059006
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT \
+    1000237000
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT \
+    1000238000
+#define VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT 1000238001
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT \
+    1000412000
 #define VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO        1000207002
 #define VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO    1000207003
 #define VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO               1000207004
@@ -148,6 +159,22 @@ typedef struct VkPhysicalDeviceMemoryProperties {
     uint32_t memoryTypeCount; VkMemoryType memoryTypes[32];
     uint32_t memoryHeapCount; VkMemoryHeap memoryHeaps[16];
 } VkPhysicalDeviceMemoryProperties;
+typedef struct VkPhysicalDeviceMemoryProperties2 {
+    int sType; void *pNext; VkPhysicalDeviceMemoryProperties memoryProperties;
+} VkPhysicalDeviceMemoryProperties2;
+typedef struct VkPhysicalDeviceMemoryBudgetPropertiesEXT {
+    int sType; void *pNext;
+    VkDeviceSize heapBudget[16]; VkDeviceSize heapUsage[16];
+} VkPhysicalDeviceMemoryBudgetPropertiesEXT;
+typedef struct VkPhysicalDeviceMemoryPriorityFeaturesEXT {
+    int sType; void *pNext; VkBool32 memoryPriority;
+} VkPhysicalDeviceMemoryPriorityFeaturesEXT;
+typedef struct VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT {
+    int sType; void *pNext; VkBool32 pageableDeviceLocalMemory;
+} VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT;
+typedef struct VkMemoryPriorityAllocateInfoEXT {
+    int sType; const void *pNext; float priority;
+} VkMemoryPriorityAllocateInfoEXT;
 typedef struct VkMemoryRequirements {
     VkDeviceSize size; VkDeviceSize alignment; uint32_t memoryTypeBits;
 } VkMemoryRequirements;
@@ -248,12 +275,21 @@ typedef struct VkSemaphoreWaitInfo {
 typedef struct VkPhysicalDeviceTimelineSemaphoreFeatures {
     int sType; void *pNext; VkBool32 timelineSemaphore;
 } VkPhysicalDeviceTimelineSemaphoreFeatures;
+typedef struct VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR {
+    int sType; void *pNext; VkBool32 fragmentShaderBarycentric;
+} VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR;
+typedef struct VkExtensionProperties {
+    char extensionName[256]; uint32_t specVersion;
+} VkExtensionProperties;
 typedef struct VkShaderModuleCreateInfo {
     int sType; const void *pNext; VkFlags flags; size_t codeSize; const uint32_t *pCode;
 } VkShaderModuleCreateInfo;
 typedef struct VkPipelineCacheCreateInfo {
     int sType; const void *pNext; VkFlags flags; size_t initialDataSize; const void *pInitialData;
 } VkPipelineCacheCreateInfo;
+typedef struct VkPushConstantRange {
+    VkFlags stageFlags; uint32_t offset, size;
+} VkPushConstantRange;
 typedef struct VkPipelineLayoutCreateInfo {
     int sType; const void *pNext; VkFlags flags;
     uint32_t setLayoutCount; const VkDescriptorSetLayout *pSetLayouts;
@@ -412,9 +448,11 @@ typedef void *(*PFN_vkGetInstanceProcAddr)(VkInstance, const char *);
 typedef void *(*PFN_vkGetDeviceProcAddr)(VkDevice, const char *);
 typedef VkResult (*PFN_vkCreateInstance)(const VkInstanceCreateInfo *, const void *, VkInstance *);
 typedef VkResult (*PFN_vkEnumeratePhysicalDevices)(VkInstance, uint32_t *, VkPhysicalDevice *);
+typedef VkResult (*PFN_vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *);
 typedef void (*PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
 typedef void (*PFN_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t *, VkQueueFamilyProperties *);
 typedef void (*PFN_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *);
+typedef void (*PFN_vkGetPhysicalDeviceMemoryProperties2)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2 *);
 typedef VkResult (*PFN_vkCreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo *, const void *, VkDevice *);
 typedef void (*PFN_vkGetDeviceQueue)(VkDevice, uint32_t, uint32_t, VkQueue *);
 typedef VkResult (*PFN_vkCreateCommandPool)(VkDevice, const VkCommandPoolCreateInfo *, const void *, VkCommandPool *);
@@ -425,18 +463,31 @@ typedef void (*PFN_vkCmdBindPipeline)(VkCommandBuffer, int, VkPipeline);
 typedef void (*PFN_vkCmdBindDescriptorSets)(VkCommandBuffer, int, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *);
 typedef void (*PFN_vkCmdBindIndexBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize, int);
 typedef void (*PFN_vkCmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdUpdateBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize,
+                                      VkDeviceSize, const void *);
+typedef void (*PFN_vkCmdDispatchIndirect)(VkCommandBuffer, VkBuffer, VkDeviceSize);
+typedef VkResult (*PFN_vkGetPipelineCacheData)(VkDevice, VkPipelineCache,
+                                               size_t *, void *);
+typedef void (*PFN_vkCmdPushConstants)(VkCommandBuffer, VkPipelineLayout,
+                                       VkFlags, uint32_t, uint32_t,
+                                       const void *);
 typedef void (*PFN_vkCmdBeginRenderPass)(VkCommandBuffer, const VkRenderPassBeginInfo *, int);
 typedef void (*PFN_vkCmdEndRenderPass)(VkCommandBuffer);
 typedef void (*PFN_vkCmdSetViewport)(VkCommandBuffer, uint32_t, uint32_t, const VkViewport *);
 typedef void (*PFN_vkCmdSetScissor)(VkCommandBuffer, uint32_t, uint32_t, const VkRect2D *);
 typedef void (*PFN_vkCmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
 typedef void (*PFN_vkCmdDrawIndexed)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+typedef void (*PFN_vkCmdDrawIndirect)(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdDrawIndexedIndirect)(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdDrawIndirectCount)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdDrawIndexedIndirectCount)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
 typedef void (*PFN_vkCmdClearColorImage)(VkCommandBuffer, VkImage, int, const VkClearColorValue *, uint32_t, const VkImageSubresourceRange *);
 typedef void (*PFN_vkCmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const void *, uint32_t, const void *, uint32_t, const VkImageMemoryBarrier *);
 typedef void (*PFN_vkCmdCopyBufferToImage)(VkCommandBuffer, VkBuffer, VkImage, int, uint32_t, const VkBufferImageCopy *);
 typedef void (*PFN_vkCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, int, VkBuffer, uint32_t, const VkBufferImageCopy *);
 typedef void (*PFN_vkCmdBlitImage)(VkCommandBuffer, VkImage, int, VkImage, int, uint32_t, const VkImageBlit *, int);
 typedef void (*PFN_vkCmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *);
+typedef void (*PFN_vkCmdFillBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t);
 typedef VkResult (*PFN_vkQueueSubmit)(VkQueue, uint32_t, const VkSubmitInfo *, VkFence);
 typedef VkResult (*PFN_vkCreateFence)(VkDevice, const VkFenceCreateInfo *, const void *, VkFence *);
 typedef VkResult (*PFN_vkResetFences)(VkDevice, uint32_t, const VkFence *);
@@ -485,8 +536,115 @@ typedef VkResult (*PFN_vkCreateQueryPool)(VkDevice, const VkQueryPoolCreateInfo 
 typedef void (*PFN_vkCmdResetQueryPool)(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t);
 typedef void (*PFN_vkCmdBeginQuery)(VkCommandBuffer, VkQueryPool, uint32_t, VkFlags);
 typedef void (*PFN_vkCmdEndQuery)(VkCommandBuffer, VkQueryPool, uint32_t);
+typedef void (*PFN_vkCmdWriteTimestamp)(VkCommandBuffer, VkFlags, VkQueryPool, uint32_t);
 typedef VkResult (*PFN_vkGetQueryPoolResults)(VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void *, VkDeviceSize, VkFlags);
 #endif
+
+/* VK_EXT_external_memory_host, under names of our own. */
+typedef struct ProsperoVkExternalBuffer {
+    int sType; const void *pNext; VkFlags handleTypes;
+} ProsperoVkExternalBuffer;
+typedef struct ProsperoVkHostPointerProps {
+    int sType; void *pNext; uint32_t memoryTypeBits;
+} ProsperoVkHostPointerProps;
+typedef struct ProsperoVkImportHost {
+    int sType; const void *pNext; int handleType; void *pHostPointer;
+} ProsperoVkImportHost;
+
+/* VK_EXT_device_fault and VK_NV_device_diagnostic_checkpoints, likewise. */
+typedef struct ProsperoVkFaultFeatures {
+    int sType; void *pNext; VkBool32 deviceFault, deviceFaultVendorBinary;
+} ProsperoVkFaultFeatures;
+/* VK_EXT_subgroup_size_control (core in 1.3) and what 1.1 says of subgroups. */
+typedef struct ProsperoVkSubgroupSizeFeatures {
+    int sType; void *pNext; VkBool32 subgroupSizeControl, computeFullSubgroups;
+} ProsperoVkSubgroupSizeFeatures;
+typedef struct ProsperoVkSubgroupSizeProperties {
+    int sType; void *pNext;
+    uint32_t minSubgroupSize, maxSubgroupSize, maxComputeWorkgroupSubgroups;
+    VkFlags requiredSubgroupSizeStages;
+} ProsperoVkSubgroupSizeProperties;
+typedef struct ProsperoVkSubgroupProperties {
+    int sType; void *pNext;
+    uint32_t subgroupSize; VkFlags supportedStages, supportedOperations;
+    VkBool32 quadOperationsInAllStages;
+} ProsperoVkSubgroupProperties;
+typedef struct ProsperoVkRequiredSubgroupSize {
+    int sType; void *pNext; uint32_t requiredSubgroupSize;
+} ProsperoVkRequiredSubgroupSize;
+/* VkPhysicalDeviceProperties2 or -Features2, with room for the first part. */
+typedef struct ProsperoVkQuery2 {
+    int sType; void *pNext; uint64_t data[256];
+} ProsperoVkQuery2;
+typedef struct ProsperoVkFaultCounts {
+    int sType; void *pNext; uint32_t addresses, vendors; uint64_t binary;
+} ProsperoVkFaultCounts;
+typedef struct ProsperoVkFaultAddress {
+    int type; uint64_t address, precision;
+} ProsperoVkFaultAddress;
+typedef struct ProsperoVkFaultVendor {
+    char description[256]; uint64_t code, data;
+} ProsperoVkFaultVendor;
+typedef struct ProsperoVkFaultInfo {
+    int sType; void *pNext; char description[256];
+    ProsperoVkFaultAddress *addresses;
+    ProsperoVkFaultVendor *vendors;
+    void *binary;
+} ProsperoVkFaultInfo;
+/* VK_EXT_device_address_binding_report, told through VK_EXT_debug_utils. */
+typedef struct ProsperoVkBindingFeatures {
+    int sType; void *pNext; VkBool32 reportAddressBinding;
+} ProsperoVkBindingFeatures;
+/* Vulkan 1.1 core: BaseVertex / BaseInstance / DrawIndex in vertex shaders. */
+typedef struct ProsperoVkDrawParamsFeatures {
+    int sType; void *pNext; VkBool32 shaderDrawParameters;
+} ProsperoVkDrawParamsFeatures;
+/* Vulkan 1.2 core / VK_KHR_8bit_storage: byte SSBO stores (R8_UNORM direct). */
+typedef struct ProsperoVk8BitStorageFeatures {
+    int sType; void *pNext;
+    VkBool32 storageBuffer8BitAccess;
+    VkBool32 uniformAndStorageBuffer8BitAccess;
+    VkBool32 storagePushConstant8;
+} ProsperoVk8BitStorageFeatures;
+/* VK_EXT_primitive_topology_list_restart: restart index on triangle lists. */
+typedef struct ProsperoVkListRestartFeatures {
+    int sType; void *pNext;
+    VkBool32 primitiveTopologyListRestart;
+    VkBool32 primitiveTopologyPatchListRestart;
+} ProsperoVkListRestartFeatures;
+typedef struct ProsperoVkBinding {
+    int sType; void *pNext; VkFlags flags; uint64_t base, size; int unbind;
+} ProsperoVkBinding;
+typedef struct ProsperoVkObject {
+    int sType; const void *pNext; int type; uint64_t handle; const char *name;
+} ProsperoVkObject;
+typedef struct ProsperoVkMessage {
+    int sType; const void *pNext; VkFlags flags; const char *id_name;
+    int32_t id; const char *text; uint32_t nqueue; const void *queue;
+    uint32_t ncmd; const void *cmd; uint32_t nobjects;
+    const ProsperoVkObject *objects;
+} ProsperoVkMessage;
+typedef struct ProsperoVkMessenger {
+    int sType; const void *pNext; VkFlags flags, severity, type;
+    VkBool32 (*callback)(int, VkFlags, const ProsperoVkMessage *, void *);
+    void *opaque;
+} ProsperoVkMessenger;
+typedef VkResult (*PfnProsperoVkMessenger)(VkInstance,
+                                           const ProsperoVkMessenger *,
+                                           const void *, uint64_t *);
+typedef struct ProsperoVkCheckpoint {
+    int sType; void *pNext; int stage; void *marker;
+} ProsperoVkCheckpoint;
+typedef VkResult (*PfnProsperoVkFaultInfo)(VkDevice, ProsperoVkFaultCounts *,
+                                           ProsperoVkFaultInfo *);
+typedef void (*PfnProsperoVkSetCheckpoint)(VkCommandBuffer, const void *);
+typedef void (*PfnProsperoVkCheckpoints)(VkQueue, uint32_t *,
+                                         ProsperoVkCheckpoint *);
+
+typedef VkResult (*PfnProsperoVkSemaphoreValue)(VkDevice, VkSemaphore,
+                                                uint64_t *);
+typedef VkResult (*PfnProsperoVkHostPointer)(VkDevice, int, const void *,
+                                             ProsperoVkHostPointerProps *);
 
 /* Queried through plain arrays so no further structures are needed. */
 typedef void (*PfnProsperoVkFeatures)(VkPhysicalDevice, VkBool32 *);

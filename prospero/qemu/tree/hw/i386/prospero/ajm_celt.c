@@ -1,9 +1,17 @@
 /*
- * Prospero AJM codec jobs: codec 15, "Opus CELT Encoder", on host libopus.
+ * Prospero AJM codec jobs: codecs 15 and 17, the Opus CELT and SILK encoders,
+ * on host libopus, and the dispatch of every codec job (codec 1, the ATRAC9
+ * decoder, is in ajm_at9.c).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * Contract (libSceOpusCeltEnc.sprx / libSceAudioSystem.sprx, 07.00):
+ * Codec ids are the index of the 13.20 kernel's codec name table (image offset
+ * 0xe871c8, 22 entries, looked up by id at 0xc7a190): 1 "ATRAC9 Decoder",
+ * 7 "AC3 Encoder", 10 "Dts Encoder", 15 "Opus CELT Encoder", 17 "Opus SILK
+ * Encoder". libSceOpusSilkEnc, libSceAc3Enc and libSceDtsEnc register the
+ * modules 0x11, 7 and 0xa.
+ *
+ * CELT contract (libSceOpusCeltEnc.sprx / libSceAudioSystem.sprx, 07.00):
  *  - Create (0x2e0..0x4bf) submits a control job, flags 0x6001
  *    (version 1 | RESET 0x2000 | INITIALIZE 0x4000), input sideband =
  *    56-byte settings block, output sideband = { s32 result; s32 internal }.
@@ -23,22 +31,58 @@
  *    encoder's final range is read from +0x50.
  *  - Application 2051 (OPUS_APPLICATION_RESTRICTED_LOWDELAY), rates
  *    8/12/16/24/48 kHz, 2.5..60 ms frames: regular Opus in CELT-only mode.
+ *
+ * SILK contract (libSceOpusSilkEnc.sprx, 13.20; the voice assistant's jobs of
+ * runs 310 and 322):
+ *  - Create (0x2e0) submits flags 0x6001, the 76-byte settings block and an
+ *    8-byte result, and requires result >= 0.
+ *  - settings block (u32), named by the ctl request that sets each word (jump
+ *    table 0x4424): +0x00 application (2048), +0x04 sample rate, +0x08
+ *    channels, +0x0c bitrate, +0x10 VBR constraint, +0x14 VBR, +0x18
+ *    bandwidth, +0x1c maximum bandwidth (1101..1103), +0x20 largest packet,
+ *    +0x24 complexity, +0x28 in-band FEC, +0x2c force channels (0 auto),
+ *    +0x30 DTX, +0x34 packet loss %, +0x38 forced mode (1000, SILK only),
+ *    +0x3c signal (0 auto, 3001), +0x40 and +0x44 zero, +0x48 frame size
+ *    (samples per channel; 10, 20, 40 or 60 ms).
+ *  - A ctl change is a settings job (flags 0x0009) before the next encode job;
+ *    RESET_STATE is flags 0x2001.
+ *  - Encode (flags 0x800000000801): input and output as for CELT, a 0x70-byte
+ *    sideband with the same first 24 bytes, final range at +0x68. The library
+ *    also returns +0x64 to one ctl; what the DSP puts there is not known, so
+ *    it stays 0.
+ *
  * The packets are produced by libopus and are not bit-identical to the
  * DSP's encoder; nothing in the guest depends on the exact bytes.
+ *
+ * Codecs 7 and 10 are refused (FATAL | UNSUPPORTED_FLAG): no AC-3 or DTS
+ * encoder is connected to these jobs (ac3_enc.c and dts_enc.c are not wired
+ * in, and their settings and encode jobs are not modelled), and a successful
+ * create would promise packets that don't come. Audiod asks for each once a boot
+ * (runs 310 and 322), logs "sceAc3EncCreateEncoder() failed: 0x80E00000,
+ * 0x80000080" (the DTS one 0x80FA0000) and does not retry.
  */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/bswap.h"
 #include "ajm_acp.h"
+#include "ajm_at9.h"
 
 #ifdef PROSPERO_HAVE_OPUS
 #include <opus.h>
 #endif
 
 #define AJM_CODEC_ATRAC9_DEC    1u
+#define AJM_CODEC_AC3_ENC       7u
+#define AJM_CODEC_DTS_ENC       10u
 #define AJM_CODEC_OPUS_CELT_ENC 15u
+#define AJM_CODEC_OPUS_SILK_ENC 17u
 #define CELT_SETTINGS_BYTES     56u
+#define SILK_SETTINGS_BYTES     76u
 #define CELT_STREAM_SIDEBAND    0x58u
+#define SILK_STREAM_SIDEBAND    0x70u
+/* libopus's private ctl and value (opus_private.h): force SILK-only. */
+#define OPUS_FORCE_MODE_REQUEST 11002
+#define OPUS_MODE_SILK          1000
 
 typedef struct AjmCodecInstance {
     uint32_t codec;
@@ -46,8 +90,9 @@ typedef struct AjmCodecInstance {
     OpusEncoder *enc;
 #endif
     int32_t fs, channels, frame;
+    uint32_t max_packet;                /* SILK: largest packet, bytes */
     uint64_t total;
-    uint32_t at9_frame, at9_frames;     /* bytes per frame, frames a superframe */
+    AjmAt9 *at9;                        /* codec 1 */
 } AjmCodecInstance;
 
 void prospero_ajm_codec_free(gpointer p)
@@ -59,6 +104,7 @@ void prospero_ajm_codec_free(gpointer p)
         opus_encoder_destroy(in->enc);
     }
 #endif
+    prospero_ajm_at9_free(in->at9);
     g_free(in);
 }
 
@@ -72,6 +118,7 @@ static const AjmBuffer *side(const AjmJob *job, bool out, unsigned nth)
     return NULL;
 }
 
+#ifdef PROSPERO_HAVE_OPUS
 static const AjmBuffer *data(const AjmJob *job, bool out)
 {
     for (unsigned i = 0; i < job->ndata; i++) {
@@ -82,7 +129,6 @@ static const AjmBuffer *data(const AjmJob *job, bool out)
     return NULL;
 }
 
-#ifdef PROSPERO_HAVE_OPUS
 static bool valid_frame(int32_t fs, int32_t frame)
 {
     static const int mult[] = { 1, 2, 4, 8, 16, 24 };
@@ -95,31 +141,44 @@ static bool valid_frame(int32_t fs, int32_t frame)
     return false;
 }
 
+/* A new encoder for a create job; returns AJM result bits. */
+static uint32_t opus_open(AjmCodecInstance *in, int32_t fs, int32_t ch,
+                          int application)
+{
+    int err = OPUS_OK;
+
+    if ((fs != 8000 && fs != 12000 && fs != 16000 && fs != 24000 &&
+         fs != 48000) || (ch != 1 && ch != 2)) {
+        return AJM_RESULT_FATAL | AJM_RESULT_INVALID_PARAMETER;
+    }
+    if (in->enc) {
+        opus_encoder_destroy(in->enc);
+    }
+    in->enc = opus_encoder_create(fs, ch, application, &err);
+    if (!in->enc || err != OPUS_OK) {
+        in->enc = NULL;
+        return AJM_RESULT_FATAL | AJM_RESULT_CODEC_ERROR;
+    }
+    in->fs = fs;
+    in->channels = ch;
+    in->total = 0;
+    return 0;
+}
+
 /* Apply a settings block; returns AJM result bits. */
 static uint32_t celt_apply(AjmCodecInstance *in, const uint32_t *p, bool init)
 {
     int32_t ch = p[0], fs = p[1], bitrate = p[3], mode = p[4], bw = p[5];
     int32_t complexity = p[7], force = p[8], loss = p[9], signal = p[10];
     int32_t frame = p[12], phase = p[13];
-    int err = OPUS_OK;
 
     if (init) {
-        if ((fs != 8000 && fs != 12000 && fs != 16000 && fs != 24000 &&
-             fs != 48000) || (ch != 1 && ch != 2)) {
-            return AJM_RESULT_FATAL | AJM_RESULT_INVALID_PARAMETER;
+        uint32_t result = opus_open(in, fs, ch,
+                                    OPUS_APPLICATION_RESTRICTED_LOWDELAY);
+
+        if (result) {
+            return result;
         }
-        if (in->enc) {
-            opus_encoder_destroy(in->enc);
-        }
-        in->enc = opus_encoder_create(fs, ch, OPUS_APPLICATION_RESTRICTED_LOWDELAY,
-                                      &err);
-        if (!in->enc || err != OPUS_OK) {
-            in->enc = NULL;
-            return AJM_RESULT_FATAL | AJM_RESULT_CODEC_ERROR;
-        }
-        in->fs = fs;
-        in->channels = ch;
-        in->total = 0;
     } else if (!in->enc) {
         return AJM_RESULT_FATAL | AJM_RESULT_NOT_INITIALIZED;
     } else if (fs != in->fs || ch != in->channels) {
@@ -148,11 +207,75 @@ static uint32_t celt_apply(AjmCodecInstance *in, const uint32_t *p, bool init)
     return 0;
 }
 
-static uint32_t celt_encode(AjmAcp *s, AjmCodecInstance *in, const AjmJob *job,
-                            uint32_t *consumed, uint32_t *written)
+static uint32_t silk_apply(AjmCodecInstance *in, const uint32_t *p, bool init)
+{
+    int32_t application = p[0], fs = p[1], ch = p[2], bitrate = p[3];
+    int32_t constraint = p[4], vbr = p[5], bw = p[6], max_bw = p[7];
+    int32_t packet = p[8], complexity = p[9], fec = p[10], force = p[11];
+    int32_t dtx = p[12], loss = p[13], mode = p[14], signal = p[15];
+    int32_t frame = p[18];
+
+    if (application != OPUS_APPLICATION_VOIP) {
+        return (init ? AJM_RESULT_FATAL : 0) | AJM_RESULT_INVALID_PARAMETER;
+    }
+    if (init) {
+        uint32_t result = opus_open(in, fs, ch, OPUS_APPLICATION_VOIP);
+
+        if (result) {
+            return result;
+        }
+    } else if (!in->enc) {
+        return AJM_RESULT_FATAL | AJM_RESULT_NOT_INITIALIZED;
+    } else if (fs != in->fs || ch != in->channels) {
+        return AJM_RESULT_INVALID_PARAMETER;
+    }
+    if ((frame != in->fs / 100 && frame != in->fs / 50 &&
+         frame != in->fs / 25 && frame != in->fs / 50 * 3) ||
+        bitrate <= 0 || constraint < 0 || constraint > 1 ||
+        vbr < 0 || vbr > 1 ||
+        bw < OPUS_BANDWIDTH_NARROWBAND || bw > OPUS_BANDWIDTH_WIDEBAND ||
+        max_bw < OPUS_BANDWIDTH_NARROWBAND ||
+        max_bw > OPUS_BANDWIDTH_WIDEBAND || packet <= 0 ||
+        complexity < 0 || complexity > 10 || fec < 0 || fec > 1 ||
+        force < 0 || force > in->channels || dtx < 0 || dtx > 1 ||
+        loss < 0 || loss > 100 || mode != OPUS_MODE_SILK ||
+        (signal && signal != OPUS_SIGNAL_VOICE) || p[16] || p[17]) {
+        /* A create that fails leaves no encoder to encode with. */
+        if (init) {
+            opus_encoder_destroy(in->enc);
+            in->enc = NULL;
+            return AJM_RESULT_FATAL | AJM_RESULT_INVALID_PARAMETER;
+        }
+        return AJM_RESULT_INVALID_PARAMETER;
+    }
+    in->frame = frame;
+    in->max_packet = packet;
+    force = force ? force : OPUS_AUTO;
+    signal = signal ? signal : OPUS_AUTO;
+    if (opus_encoder_ctl(in->enc, OPUS_SET_BITRATE(bitrate)) != OPUS_OK ||
+        opus_encoder_ctl(in->enc, OPUS_SET_VBR(vbr)) != OPUS_OK ||
+        opus_encoder_ctl(in->enc,
+                         OPUS_SET_VBR_CONSTRAINT(constraint)) != OPUS_OK ||
+        opus_encoder_ctl(in->enc, OPUS_SET_BANDWIDTH(bw)) != OPUS_OK ||
+        opus_encoder_ctl(in->enc, OPUS_SET_MAX_BANDWIDTH(max_bw)) != OPUS_OK ||
+        opus_encoder_ctl(in->enc, OPUS_SET_COMPLEXITY(complexity)) != OPUS_OK ||
+        opus_encoder_ctl(in->enc, OPUS_SET_INBAND_FEC(fec)) != OPUS_OK ||
+        opus_encoder_ctl(in->enc, OPUS_SET_FORCE_CHANNELS(force)) != OPUS_OK ||
+        opus_encoder_ctl(in->enc, OPUS_SET_DTX(dtx)) != OPUS_OK ||
+        opus_encoder_ctl(in->enc, OPUS_SET_PACKET_LOSS_PERC(loss)) != OPUS_OK ||
+        opus_encoder_ctl(in->enc, OPUS_SET_SIGNAL(signal)) != OPUS_OK ||
+        opus_encoder_ctl(in->enc, OPUS_FORCE_MODE_REQUEST,
+                         (opus_int32)OPUS_MODE_SILK) != OPUS_OK) {
+        return AJM_RESULT_INVALID_PARAMETER;
+    }
+    return 0;
+}
+
+static uint32_t encode_run(AjmAcp *s, AjmCodecInstance *in, const AjmJob *job,
+                           uint32_t *consumed, uint32_t *written)
 {
     const AjmBuffer *src = data(job, false), *dst = data(job, true);
-    uint32_t need;
+    uint32_t need, room;
     g_autofree int16_t *pcm = NULL;
     g_autofree uint8_t *pkt = NULL;
     int n;
@@ -167,15 +290,16 @@ static uint32_t celt_encode(AjmAcp *s, AjmCodecInstance *in, const AjmJob *job,
     if (src->len < need) {
         return AJM_RESULT_PARTIAL_INPUT;
     }
+    room = in->max_packet ? MIN(dst->len, in->max_packet) : dst->len;
     pcm = g_malloc(need);
-    pkt = g_malloc(MAX(dst->len, 1));
+    pkt = g_malloc(MAX(room, 1));
     if (!prospero_ajm_buffer_rw(s, src, 0, pcm, need, false)) {
         return AJM_RESULT_FATAL | AJM_RESULT_INVALID_DATA;
     }
     for (uint32_t i = 0; i < need / 2; i++) {
         pcm[i] = (int16_t)le16_to_cpu((uint16_t)pcm[i]);
     }
-    n = opus_encode(in->enc, pcm, in->frame, pkt, (opus_int32)dst->len);
+    n = opus_encode(in->enc, pcm, in->frame, pkt, (opus_int32)room);
     if (n == OPUS_BUFFER_TOO_SMALL) {
         return AJM_RESULT_NOT_ENOUGH_ROOM;
     }
@@ -192,183 +316,63 @@ static uint32_t celt_encode(AjmAcp *s, AjmCodecInstance *in, const AjmJob *job,
 }
 #endif
 
-/*
- * Codec 1, "ATRAC9 Decoder": walks the stream and reports what a decoder
- * would, but the samples are silence (the console's sound output goes nowhere
- * yet). Without an answer the shell retries the same packet 1200 times a
- * second. The first four settings bytes are the stream's config data:
- * 0xfe | rate index:4 | channel index:3 | 0:1 | frame bytes - 1:11 |
- * log2(frames per superframe):2 | 0:3.
- */
-static uint32_t at9_init(AjmAcp *s, AjmCodecInstance *in, const AjmBuffer *b)
-{
-    static const int32_t rate[16] = { 11025, 12000, 16000, 22050, 24000, 32000,
-        44100, 48000, 44100, 48000, 64000, 88200, 96000, 128000, 176400, 192000 };
-    static const uint8_t power[16] = { 6, 6, 7, 7, 7, 8, 8, 8, 6, 6, 7, 7, 7, 8, 8, 8 };
-    static const uint8_t chans[8] = { 1, 2, 2, 6, 8, 4, 0, 0 };
-    uint8_t c[4];
-
-    if (!b || b->len < 4 || !prospero_ajm_buffer_rw(s, b, 0, c, 4, false)) {
-        return AJM_RESULT_FATAL | AJM_RESULT_SIDEBAND_TRUNCATED;
-    }
-    if (c[0] != 0xfe || (c[1] & 1) || !chans[(c[1] >> 1) & 7]) {
-        return AJM_RESULT_FATAL | AJM_RESULT_INVALID_PARAMETER;
-    }
-    in->fs = rate[c[1] >> 4];
-    in->frame = 1 << power[c[1] >> 4];
-    in->channels = chans[(c[1] >> 1) & 7];
-    in->at9_frame = ((c[2] << 3) | (c[3] >> 5)) + 1;
-    in->at9_frames = 1u << ((c[3] >> 3) & 3);
-    in->total = 0;
-    return 0;
-}
-
-static uint32_t at9_run(AjmAcp *s, AjmCodecInstance *in, const AjmJob *job,
-                        uint32_t *consumed, uint32_t *written, uint32_t *frames)
-{
-    static const uint8_t zero[1024];
-    uint32_t len[2] = { 0, 0 }, sf = in->at9_frame * in->at9_frames;
-    uint32_t pcm = (uint32_t)(in->frame * in->channels) * 2, n, left;
-
-    if (!in->at9_frame) {
-        return AJM_RESULT_FATAL | AJM_RESULT_NOT_INITIALIZED;
-    }
-    for (unsigned i = 0; i < job->ndata; i++) {
-        len[job->data[i].out] += job->data[i].len;
-    }
-    if (len[0] < sf) {
-        return AJM_RESULT_PARTIAL_INPUT;
-    }
-    /* 32-bit samples when the output is exactly that long for this input */
-    if (len[1] == len[0] / in->at9_frame * pcm * 2) {
-        pcm *= 2;
-    }
-    n = MIN(len[0] / in->at9_frame, len[1] / pcm);
-    if (!n) {
-        return AJM_RESULT_NOT_ENOUGH_ROOM;
-    }
-    if (!(job->flags & AJM_FLAG_MULTIPLE_FRAMES)) {
-        n = 1;
-    }
-    left = n * pcm;
-    for (unsigned i = 0; i < job->ndata && left; i++) {
-        const AjmBuffer *b = &job->data[i];
-
-        for (uint32_t at = 0; b->out && at < b->len && left;) {
-            uint32_t c = MIN(MIN(b->len - at, left), (uint32_t)sizeof(zero));
-
-            if (!prospero_ajm_buffer_rw(s, b, at, (void *)zero, c, true)) {
-                return AJM_RESULT_FATAL | AJM_RESULT_INVALID_DATA;
-            }
-            at += c;
-            left -= c;
-        }
-    }
-    *frames = n;
-    *consumed = n * in->at9_frame;
-    *written = n * pcm;
-    in->total += (uint64_t)n * in->frame;
-    return 0;
-}
-
-static bool at9_job(AjmAcp *s, AjmCodecInstance *in, const AjmJob *job,
-                    const AjmBuffer *rs)
-{
-    uint32_t result = 0, consumed = 0, written = 0, frames = 0, n = 8;
-    uint8_t sb[72] = { 0 };
-    static unsigned logged;
-
-    if (job->flags & AJM_FLAG_INITIALIZE) {
-        result = at9_init(s, in, side(job, false, 0));
-    } else if (job->flags & AJM_FLAG_RESET) {
-        in->total = 0;
-    }
-    if (!result && job->has_run && data(job, false)) {
-        result = at9_run(s, in, job, &consumed, &written, &frames);
-    }
-    stl_le_p(sb, result);
-    if (job->flags & AJM_FLAG_SIDEBAND_STREAM) {
-        stl_le_p(sb + n, consumed);
-        stl_le_p(sb + n + 4, written);
-        stq_le_p(sb + n + 8, in->total);
-        n += 16;
-    }
-    if (job->flags & AJM_FLAG_SIDEBAND_FORMAT) {
-        static const uint32_t mask[9] = { 0, 4, 3, 0, 0x33, 0, 0x3f, 0, 0x63f };
-
-        stl_le_p(sb + n, in->channels);
-        stl_le_p(sb + n + 4, mask[MIN(in->channels, 8)]);
-        stl_le_p(sb + n + 8, in->fs);
-        stl_le_p(sb + n + 16, in->frame ? (uint64_t)in->at9_frame * 8 * in->fs /
-                                          in->frame : 0);
-        n += 24;
-    }
-    n += job->flags & AJM_FLAG_SIDEBAND_GAPLESS ? 8 : 0;
-    if (job->flags & AJM_FLAG_MULTIPLE_FRAMES) {
-        stl_le_p(sb + n, frames);
-        n += 8;
-    }
-    if (job->flags & AJM_FLAG_GET_CODEC_INFO) {
-        stl_le_p(sb + n, in->at9_frame * in->at9_frames);
-        stl_le_p(sb + n + 4, in->at9_frames);
-        stl_le_p(sb + n + 8, in->at9_frame);
-        stl_le_p(sb + n + 12, in->frame);
-        n += 16;
-    }
-    if (logged < 24u || result) {
-        logged++;
-        if (logged < 200u) {
-            qemu_log_mask(LOG_UNIMP, "prospero-ajm: atrac9 instance %u flags 0x%"
-                          PRIx64 "%s result 0x%x in %u out %u frames %u total %"
-                          PRIu64 " sideband %u/%u\n", job->instance, job->flags,
-                          job->has_run ? " run" : "", result, consumed, written,
-                          frames, in->total, rs->len, n);
-        }
-    }
-    return prospero_ajm_buffer_rw(s, rs, 0, sb, MIN(rs->len, n), true);
-}
-
 bool prospero_ajm_codec_job(AjmAcp *s, GHashTable *instances, const AjmJob *job)
 {
-    AjmCodecInstance *in = g_hash_table_lookup(instances,
-                                               GUINT_TO_POINTER(job->instance));
+    gpointer key = GUINT_TO_POINTER(job->instance);
+    AjmCodecInstance *in = g_hash_table_lookup(instances, key);
     const AjmBuffer *rs = side(job, true, 0), *settings = side(job, false, 0);
-    uint32_t result = 0, consumed = 0, written = 0;
-    uint8_t sb[CELT_STREAM_SIDEBAND] = { 0 };
+    uint32_t codec = job->codec != UINT32_MAX ? job->codec :
+                     in ? in->codec : UINT32_MAX;
+    uint32_t result = 0, consumed = 0, written = 0, size = CELT_STREAM_SIDEBAND;
+    uint8_t sb[SILK_STREAM_SIDEBAND] = { 0 };
+    uint64_t total = 0;
 
     if (!rs) {
         return false;               /* every codec job reports a result */
     }
-    if (!in) {
-        in = g_new0(AjmCodecInstance, 1);
-        in->codec = job->codec;
-        g_hash_table_insert(instances, GUINT_TO_POINTER(job->instance), in);
+    /* An instance fragment given to another codec starts over. */
+    if (in && in->codec != codec) {
+        g_hash_table_remove(instances, key);
+        in = NULL;
     }
-    if (job->codec != UINT32_MAX) {
-        in->codec = job->codec;
-    }
-    if (in->codec == AJM_CODEC_ATRAC9_DEC) {
-        return at9_job(s, in, job, rs);
-    }
-    if (in->codec != AJM_CODEC_OPUS_CELT_ENC) {
-        qemu_log_mask(LOG_UNIMP, "prospero-ajm: codec %u jobs not implemented\n",
-                      in->codec);
+    if (codec != AJM_CODEC_ATRAC9_DEC && codec != AJM_CODEC_OPUS_CELT_ENC &&
+        codec != AJM_CODEC_OPUS_SILK_ENC) {
+        qemu_log_mask(LOG_UNIMP,
+                      "prospero-ajm: codec %u jobs not implemented%s\n",
+                      codec, codec == AJM_CODEC_AC3_ENC ? " (AC-3 encoder)" :
+                      codec == AJM_CODEC_DTS_ENC ? " (DTS encoder)" : "");
         result = AJM_RESULT_FATAL | AJM_RESULT_UNSUPPORTED_FLAG;
         goto out;
     }
+    if (!in) {
+        in = g_new0(AjmCodecInstance, 1);
+        in->codec = codec;
+        g_hash_table_insert(instances, key, in);
+    }
+    if (codec == AJM_CODEC_ATRAC9_DEC) {
+        if (!in->at9) {
+            in->at9 = prospero_ajm_at9_new();
+        }
+        return prospero_ajm_at9_job(s, in->at9, job, rs);
+    }
+    if (codec == AJM_CODEC_OPUS_SILK_ENC) {
+        size = SILK_STREAM_SIDEBAND;
+    }
 #ifdef PROSPERO_HAVE_OPUS
     {
-        uint32_t p[CELT_SETTINGS_BYTES / 4];
+        bool silk = codec == AJM_CODEC_OPUS_SILK_ENC;
+        uint32_t need = silk ? SILK_SETTINGS_BYTES : CELT_SETTINGS_BYTES;
+        uint32_t p[SILK_SETTINGS_BYTES / 4];
         bool init = job->flags & AJM_FLAG_INITIALIZE;
         bool codec_sb = job->flags & AJM_FLAG_SIDEBAND_CODEC_MASK;
 
         if (init || codec_sb) {
-            if (!settings || settings->len < CELT_SETTINGS_BYTES ||
-                !prospero_ajm_buffer_rw(s, settings, 0, p, sizeof(p), false)) {
+            if (!settings || settings->len < need ||
+                !prospero_ajm_buffer_rw(s, settings, 0, p, need, false)) {
                 result = AJM_RESULT_FATAL | AJM_RESULT_SIDEBAND_TRUNCATED;
                 goto out;
             }
-            for (unsigned i = 0; i < ARRAY_SIZE(p); i++) {
+            for (unsigned i = 0; i < need / 4; i++) {
                 p[i] = le32_to_cpu(p[i]);
             }
         }
@@ -377,29 +381,30 @@ bool prospero_ajm_codec_job(AjmAcp *s, GHashTable *instances, const AjmJob *job)
             in->total = 0;
         }
         if (init || codec_sb) {
-            result = celt_apply(in, p, init);
+            result = silk ? silk_apply(in, p, init) : celt_apply(in, p, init);
         }
         if (!(result & AJM_RESULT_FATAL) && (job->has_run || data(job, false))) {
-            result |= celt_encode(s, in, job, &consumed, &written);
+            result |= encode_run(s, in, job, &consumed, &written);
         }
-        if (in->enc && rs->len >= CELT_STREAM_SIDEBAND) {
+        if (in->enc && rs->len >= size) {
             opus_uint32 range = 0;
 
             opus_encoder_ctl(in->enc, OPUS_GET_FINAL_RANGE(&range));
-            stl_le_p(sb + 0x50, range);
+            stl_le_p(sb + (silk ? 0x68 : 0x50), range);
         }
     }
 #else
     result = AJM_RESULT_FATAL | AJM_RESULT_CODEC_ERROR;   /* built without libopus */
 #endif
 out:
+    total = in ? in->total : 0;
     stl_le_p(sb + 0, result);
     stl_le_p(sb + 4, 0);
     stl_le_p(sb + 8, consumed);
     stl_le_p(sb + 0xc, written);
-    stq_le_p(sb + 0x10, in->total);
+    stq_le_p(sb + 0x10, total);
     qemu_log_mask(LOG_UNIMP, "prospero-ajm: codec %u instance %u flags 0x%" PRIx64 "%s "
-                  "result 0x%x in %u out %u\n", in->codec, job->instance,
+                  "result 0x%x in %u out %u\n", codec, job->instance,
                   job->flags, job->has_run ? " run" : "", result, consumed, written);
-    return prospero_ajm_buffer_rw(s, rs, 0, sb, MIN(rs->len, sizeof(sb)), true);
+    return prospero_ajm_buffer_rw(s, rs, 0, sb, MIN(rs->len, size), true);
 }

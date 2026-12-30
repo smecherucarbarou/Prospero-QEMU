@@ -26,6 +26,7 @@
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "hw/i386/prospero.h"
+#include "gpu_dirty.h"
 #include "gpu_cp.h"
 #include "gpu_sdma.h"
 
@@ -246,6 +247,7 @@ static SdmaResult exec_packet(ProsperoGpuSdma *s, uint32_t eng, uint32_t n,
         value = ldl_le_p(buf);
         if (compare_poll(func, value & p[4], p[3] & p[4])) {
             q->polling = false;
+            prospero_dirty_signal();
             return SDMA_OK;
         }
         if (!q->polling) {

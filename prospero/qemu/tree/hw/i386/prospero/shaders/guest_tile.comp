@@ -1,0 +1,60 @@
+#version 450
+/*
+ * Linear rows into the GFX10 tiled layout of a plane, for a copy to guest
+ * memory. One invocation makes one dword of the tiled plane, so elements of 1
+ * and 2 bytes work as well. What no pixel reaches keeps what `dst` had.
+ * tab[i]: the element that lies at element i of a tile, y << 16 | x.
+ * Regenerate guest_tile.spv.h with
+ *   glslangValidator -V --target-env vulkan1.0 --vn pvk_guest_tile_spv \
+ *       -o guest_tile.spv.h guest_tile.comp
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Params {
+    uint width, height, bpe, tpr, tw_shift, th_shift, tb, words;
+} p;
+layout(set = 0, binding = 0, std430) readonly buffer Src { uint src[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Tab { uint tab[]; };
+layout(set = 0, binding = 2, std430) buffer Dst { uint dst[]; };
+
+void main()
+{
+    uint d = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u +
+             gl_GlobalInvocationID.x;
+    uint tile = d / (p.tb >> 2u), at = (d << 2u) & (p.tb - 1u);
+    uvec2 origin = uvec2((tile % p.tpr) << p.tw_shift,
+                         (tile / p.tpr) << p.th_shift);
+
+    if (d >= p.words) {
+        return;
+    }
+    if (p.bpe >= 4u) {
+        uint t = tab[at / p.bpe];
+        uvec2 xy = origin + uvec2(t & 0xffffu, t >> 16u);
+
+        if (xy.x < p.width && xy.y < p.height) {
+            dst[d] = src[(xy.y * p.width + xy.x) * (p.bpe >> 2u) +
+                         ((at % p.bpe) >> 2u)];
+        }
+        return;
+    }
+    uint bits = p.bpe * 8u, one = (1u << bits) - 1u, v = 0u, have = 0u;
+
+    for (uint i = 0u; i < 4u; i += p.bpe) {
+        uint t = tab[(at + i) / p.bpe];
+        uvec2 xy = origin + uvec2(t & 0xffffu, t >> 16u);
+
+        if (xy.x < p.width && xy.y < p.height) {
+            uint s = (xy.y * p.width + xy.x) * p.bpe;
+
+            v |= ((src[s >> 2u] >> ((s & 3u) * 8u)) & one) << (i * 8u);
+            have |= one << (i * 8u);
+        }
+    }
+    if (have == ~0u) {
+        dst[d] = v;
+    } else if (have != 0u) {
+        dst[d] = v | (dst[d] & ~have);
+    }
+}

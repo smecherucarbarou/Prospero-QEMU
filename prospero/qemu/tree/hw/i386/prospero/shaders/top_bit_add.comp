@@ -1,0 +1,22 @@
+#version 450
+/*
+ * perf-max: each dword keeps only its bit 31, as a number, plus a constant:
+ * the store of the compositor's delay program (delay_store) on a target that
+ * is still on the host GPU. Regenerate top_bit_add.spv.h with
+ *   glslangValidator -V --target-env vulkan1.0 --vn pvk_top_bit_add_spv \
+ *       -o top_bit_add.spv.h top_bit_add.comp
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Params { uint words, add; } p;
+layout(set = 0, binding = 0, std430) buffer Mem { uint mem[]; };
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+
+    if (i < p.words) {
+        mem[i] = (mem[i] >> 31u) + p.add;
+    }
+}

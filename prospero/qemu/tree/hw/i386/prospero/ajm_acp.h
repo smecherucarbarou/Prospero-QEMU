@@ -10,9 +10,10 @@
 typedef struct AjmAcp AjmAcp;
 extern const VMStateDescription vmstate_prospero_ajm;
 void prospero_regfn_set_ajm(PCIDevice *dev, AjmAcp *ajm);
+void prospero_ajm_acp_exit(AjmAcp *s);
 
 #define AJM_BUF_FRAGS 64u
-#define AJM_JOB_BUFS  4u
+#define AJM_JOB_BUFS  16u
 
 /* Job result bits (sResult.result), PS4/PS5 AJM ABI. */
 #define AJM_RESULT_NOT_INITIALIZED  0x00000001u
@@ -31,12 +32,15 @@ void prospero_regfn_set_ajm(PCIDevice *dev, AjmAcp *ajm);
 #define AJM_FLAG_RESET              0x00002000u
 #define AJM_FLAG_INITIALIZE         0x00004000u
 #define AJM_FLAG_MULTIPLE_FRAMES    0x00001000u
+#define AJM_FLAG_RESAMPLE           0x00010000u
+#define AJM_FLAG_SIDEBAND_RESAMPLE  (1ull << 44)
 #define AJM_FLAG_SIDEBAND_GAPLESS   (1ull << 45)
 #define AJM_FLAG_SIDEBAND_FORMAT    (1ull << 46)
 #define AJM_FLAG_SIDEBAND_STREAM    (1ull << 47)
 
 typedef struct AjmBuffer {
-    bool out;
+    bool out, direct;
+    uint64_t va;            /* direct: in the game's memory */
     uint32_t start, end, count, len;
     uint16_t frag[AJM_BUF_FRAGS];
 } AjmBuffer;

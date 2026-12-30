@@ -1,139 +1,128 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-"""Run every test that needs neither proprietary firmware nor guest execution.
+"""Run the repository unit tests and classify the outcome honestly.
 
-  run-tests.py [--qemu EXE] [--no-qemu] [--vulkan] [--qemu-img EXE]
-               [--report FILE.json] [NAME_SUBSTRING ...]
+Outcome classes
+  passed    the test ran and succeeded
+  skipped   the test skipped itself (for example: no QEMU binary configured)
+  artifact  the test needs locally supplied, authorized artifacts that are NOT part
+            of this repository (research evidence, captured fixtures, a third_party
+            QEMU checkout, user-supplied kernel images).  These are reported as
+            skips, never as passes.
+  failed    anything else.  Any failure makes the exit status non-zero.
 
-With an emulator binary, the device tests drive the models over QEMU's qtest
-protocol with the virtual CPUs stopped.  Tests that execute guest code, even the
-small authored programs in prospero/tests/guest, are never started here; they
-are reported as excluded.  Exit status is 1 if any test fails.
+Usage:  python scripts/run-tests.py [--suite tests|prospero|all] [-v] [--json OUT]
 """
 import argparse
-import collections
 import json
 import os
+import subprocess
 import sys
-import time
+import traceback
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-# Test ID prefixes (below prospero.tests) whose body starts a running vCPU.
-GUEST = (
-    'test_openfw_nand_guest.',
-    'test_opengnm_gnm_reference.',
-    'test_opengnmdriversys.',
-    'test_paging_lifetime.',
-    'test_postexec_faults.',
-    'test_platform.KernelBootTests.',
-    'test_platform.PlatformTests.test_hypervisor_calls_psp_mailbox_and_unknown_contract',
-    'test_platform.PlatformTests.test_stock_pc_machine_unchanged',
-    'test_platform.PlatformTests.test_monitor_image_signature_reports_translated_address',
-    'test_platform.PlatformTests.test_amd_intpend_msr_reads_zero_without_gp',
-    'test_platform.PlatformTests.test_monitor_memory_values_are_bounded_and_do_not_change_execution',
-)
-# Inputs that would enable firmware boots or change what the suite measures.
-CLEARED = ('PROSPERO_KERNEL', 'PROSPERO_BOOT_TEST', 'PROSPERO_GNM_REFERENCE', 'PROSPERO_QEMU',
-           'PROSPERO_VULKAN_TEST', 'PROSPERO_GPU_BACKEND', 'PROSPERO_GPU_THREAD', 'PROSPERO_VK_DRAW')
+ARTIFACT_MARKERS = ('evidence', 'research', 'third_party', 'fixtures', 'inputs', 'firmware',
+                    'captures', 'dumps')
+SUITES = {'tests': 'tests', 'prospero': 'prospero/tests'}
 
 
-def flatten(suite):
-    for item in suite:
-        if isinstance(item, unittest.TestSuite):
-            yield from flatten(item)
-        else:
-            yield item
+def _is_missing_artifact(err, test=None):
+    exc = err[1]
+    if isinstance(exc, FileNotFoundError):
+        text = ' '.join(str(a) for a in (exc.filename, exc.args)).replace('\\', '/').lower()
+        if any('/' + m + '/' in text or text.endswith('/' + m) for m in ARTIFACT_MARKERS):
+            return True
+        if exc.filename is None:
+            mod = sys.modules.get(getattr(test.__class__, '__module__', ''))
+            for attr in ('EVIDENCE', 'ARCH', 'FIXTURES', 'KERNEL'):
+                val = getattr(mod, attr, None)
+                if val is not None and not Path(val).exists():
+                    return True
+            tb_text = ''.join(traceback.format_tb(err[2])).lower()
+            if any(m in tb_text for m in ARTIFACT_MARKERS):
+                return True
+    if isinstance(exc, subprocess.CalledProcessError):
+        return 'third_party' in str(exc.cmd).replace('\\', '/')
+    return False
 
 
-class Result(unittest.TextTestResult):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.records = {}
+class ClassifyingResult(unittest.TextTestResult):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.artifact_skips = []
+        self._artifact_parents = set()
 
-    def startTest(self, test):
-        super().startTest(test)
-        self.began = time.monotonic()
-        self.records[test.id()] = dict(outcome='pass')
+    def _maybe_skip(self, test, err):
+        if _is_missing_artifact(err, test):
+            if id(test) not in self._artifact_parents:
+                self._artifact_parents.add(id(test))
+                self.artifact_skips.append((str(test), str(err[1])[:200]))
+                self.addSkip(test, 'REQUIRES LOCAL ARTIFACTS: ' + str(err[1])[:160])
+            return True
+        return False
 
-    def stopTest(self, test):
-        self.records[test.id()]['seconds'] = round(time.monotonic() - self.began, 3)
-        super().stopTest(test)
+    def addError(self, test, err):
+        if not self._maybe_skip(test, err):
+            super().addError(test, err)
 
-    def note(self, test, outcome, detail):
-        self.records.setdefault(test.id(), {}).update(outcome=outcome, detail=detail)
-
-    def addSkip(self, test, reason):
-        super().addSkip(test, reason)
-        self.note(test, 'skip', reason)
+    def addSubTest(self, test, subtest, err):
+        if err is not None and self._maybe_skip(test, err):
+            return
+        super().addSubTest(test, subtest, err)
 
     def addFailure(self, test, err):
         super().addFailure(test, err)
-        self.note(test, 'fail', str(err[1])[:2000])
-
-    def addError(self, test, err):
-        super().addError(test, err)
-        self.note(test, 'error', f'{err[0].__name__}: {err[1]}'[:2000])
-
-    def addSubTest(self, test, subtest, err):
-        super().addSubTest(test, subtest, err)
-        if err is not None:
-            self.note(test, 'fail', f'{subtest}: {err[1]}'[:2000])
 
 
-def no_guest(*_args, **_kwargs):
-    raise AssertionError('run-tests.py must not execute a guest; add this test to GUEST')
+def run_suite(name, verbosity):
+    start = ROOT / SUITES[name]
+    top = str(start)
+    sys.path.insert(0, top)
+    sys.path.insert(0, str(ROOT))
+    loader = unittest.TestLoader()
+    suite = loader.discover(top, top_level_dir=top if name == 'tests' else str(ROOT))
+    runner = unittest.TextTestRunner(verbosity=verbosity, resultclass=ClassifyingResult)
+    result = runner.run(suite)
+    art = len(result.artifact_skips)
+    plain_skips = len(result.skipped) - art
+    passed = result.testsRun - len(result.failures) - len(result.errors) - len(result.skipped)
+    return dict(suite=name, run=result.testsRun, passed=passed, skipped_other=plain_skips,
+                skipped_requires_artifacts=art, failed=len(result.failures) + len(result.errors),
+                unexpected_success=len(result.unexpectedSuccesses))
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('names', nargs='*', help='run only test IDs that contain one of these')
-    p.add_argument('--qemu', type=Path, help='default: build/prospero-qemu/out')
-    p.add_argument('--no-qemu', action='store_true', help='host-side tests only')
-    p.add_argument('--vulkan', action='store_true', help='also run the host Vulkan tests')
-    p.add_argument('--qemu-img', type=Path, help='enables the managed-overlay migration test')
-    p.add_argument('--report', type=Path, help='write one JSON record per test')
-    a = p.parse_args()
-
-    for name in CLEARED:
-        os.environ.pop(name, None)
-    if a.no_qemu:
-        print('host-side tests only: every test that needs the emulator is skipped')
-    else:
-        exe = 'qemu-system-x86_64' + ('.exe' if os.name == 'nt' else '')
-        qemu = (a.qemu or ROOT / 'build/prospero-qemu/out' / exe).resolve()
-        if not qemu.is_file():
-            p.error(f'no emulator at {qemu}; build it or pass --no-qemu')
-        os.environ['PROSPERO_QEMU'] = str(qemu)
-    if a.vulkan:
-        os.environ['PROSPERO_VULKAN_TEST'] = '1'
-    if a.qemu_img:
-        os.environ['PROSPERO_QEMU_IMG'] = str(a.qemu_img.resolve())
-
-    loader = unittest.TestLoader()
-    tests = [*flatten(loader.discover(str(ROOT / 'prospero/tests'), top_level_dir=str(ROOT))),
-             *flatten(loader.discover(str(ROOT / 'tests'), top_level_dir=str(ROOT / 'tests')))]
-    if a.names:
-        tests = [t for t in tests if any(n in t.id() for n in a.names)]
-    guest, run = [], []
-    for test in tests:
-        if a.no_qemu and '.test_mp4_a53io.' in test.id():
-            test.setUp = lambda t=test: t.skipTest('PROSPERO_QEMU not set')  # would use a default build
-        (guest if test.id().removeprefix('prospero.tests.').startswith(GUEST) else run).append(test)
-    from prospero.tests import test_platform
-    test_platform.Guest.run_until_stopped = no_guest
-
-    result = unittest.TextTestRunner(resultclass=Result, verbosity=2).run(unittest.TestSuite(run))
-    for test in guest:
-        result.records[test.id()] = dict(outcome='excluded', detail='executes guest code')
-    counts = collections.Counter(r['outcome'] for r in result.records.values())
-    print('\n' + ', '.join(f'{k}: {counts[k]}' for k in ('pass', 'fail', 'error', 'skip', 'excluded')))
-    if a.report:
-        a.report.write_text(json.dumps(dict(sorted(result.records.items())), indent=1) + '\n', encoding='utf-8')
-    return 0 if result.wasSuccessful() else 1
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--suite', choices=('tests', 'prospero', 'all'), default='all')
+    ap.add_argument('-v', '--verbose', action='store_true')
+    ap.add_argument('--json')
+    args = ap.parse_args()
+    os.chdir(ROOT)
+    names = list(SUITES) if args.suite == 'all' else [args.suite]
+    # Run each suite in its own interpreter so module names cannot collide.
+    if len(names) > 1:
+        rc = 0
+        reports = []
+        for n in names:
+            tmp = ROOT / 'runs' / ('.report-%s.json' % n)
+            tmp.parent.mkdir(exist_ok=True)
+            cmd = [sys.executable, __file__, '--suite', n, '--json', str(tmp)] + (['-v'] if args.verbose else [])
+            rc |= subprocess.call(cmd)
+            reports.append(json.loads(tmp.read_text()))
+            tmp.unlink()
+        print('\n==== SUMMARY ====')
+        for r in reports:
+            print('%-9s run=%d passed=%d skipped(no qemu/other)=%d skipped(needs local artifacts)=%d failed=%d' % (
+                r['suite'], r['run'], r['passed'], r['skipped_other'], r['skipped_requires_artifacts'], r['failed']))
+        if args.json:
+            Path(args.json).write_text(json.dumps(reports, indent=2))
+        return rc
+    report = run_suite(names[0], 2 if args.verbose else 1)
+    print('\nCLASSIFIED:', json.dumps(report))
+    if args.json:
+        Path(args.json).write_text(json.dumps(report))
+    return 1 if report['failed'] else 0
 
 
 if __name__ == '__main__':

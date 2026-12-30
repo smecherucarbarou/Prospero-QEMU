@@ -435,16 +435,6 @@ def main(argv=None):
                    help='wall-clock limit in seconds, counted after loading a resume checkpoint')
     p.add_argument('--budget-mib', type=float, default=100, help='diagnostic output budget per run')
     p.add_argument('--mpbs-selector', type=lambda v: int(v, 0), default=0x20)
-    p.add_argument('--authmgr-hle', action='store_true',
-                   help='EXPERIMENTAL opt-in HLE AuthMgr backend for authorized plaintext test executables (no fabricated crypto)')
-    p.add_argument('--experimental-omsc-auth', type=Path,
-                   help='SIMULATED authorization for the compiled-in SHA-256-pinned OMSC build only')
-    p.add_argument('--experimental-syscore-auth', type=Path,
-                   help='SIMULATED authid 0x4800000000000007 for the SHA-256-pinned recovered SceSysCore only (no crypto); requires --authmgr-hle')
-    p.add_argument('--experimental-shellcore-auth', type=Path,
-                   help='SIMULATED identity 0x4800000000000010 for the SHA-256-pinned recovered /system/vsh/SceShellCore.elf only (no crypto); requires --authmgr-hle')
-    p.add_argument('--experimental-shellui-auth', type=Path,
-                   help='SIMULATED identity 0x480000000000000f (the ShellUI SELF exinfo authid) for the full-image SHA-256-pinned plaintext /system_ex/app/NPXS40087/eboot.bin only; every loaded block must match the pin (no crypto); requires --authmgr-hle')
     p.add_argument('--system-ex-img', type=Path,
                    help='attach a read-only /system_ex FAT32 image as salina-usb1 (/dev/da2)')
     p.add_argument('--boot-info', action='append', default=[],
@@ -547,26 +537,6 @@ def main(argv=None):
         p.error('resume gets its entire storage graph from the checkpoint')
     if args.checkpoint_compatibility and not args.resume:
         p.error('--checkpoint-compatibility requires --resume')
-    if args.experimental_omsc_auth:
-        if not args.authmgr_hle:
-            p.error('--experimental-omsc-auth requires --authmgr-hle')
-        if not args.experimental_omsc_auth.is_file():
-            p.error('--experimental-omsc-auth image does not exist')
-    if args.experimental_syscore_auth:
-        if not args.authmgr_hle:
-            p.error('--experimental-syscore-auth requires --authmgr-hle')
-        if not args.experimental_syscore_auth.is_file():
-            p.error('--experimental-syscore-auth image does not exist')
-    if args.experimental_shellcore_auth:
-        if not args.authmgr_hle:
-            p.error('--experimental-shellcore-auth requires --authmgr-hle')
-        if not args.experimental_shellcore_auth.is_file():
-            p.error('--experimental-shellcore-auth image does not exist')
-    if args.experimental_shellui_auth:
-        if not args.authmgr_hle:
-            p.error('--experimental-shellui-auth requires --authmgr-hle')
-        if not args.experimental_shellui_auth.is_file():
-            p.error('--experimental-shellui-auth image does not exist')
     if args.system_ex_img and not args.system_ex_img.is_file():
         p.error('--system-ex-img image does not exist')
 
@@ -593,20 +563,6 @@ def launch(args):
     stamp = dt.datetime.now().strftime('%Y%m%d-%H%M%S')
     run = Path(args.out or ROOT / 'runs' / ('prospero-' + stamp)).resolve()
     run.mkdir(parents=True, exist_ok=False)
-    if args.authmgr_hle:
-        os.environ['PROSPERO_AUTHMGR_HLE'] = '1'
-    os.environ.pop('PROSPERO_EXPERIMENTAL_OMSC_AUTH_IMAGE', None)
-    if args.experimental_omsc_auth:
-        os.environ['PROSPERO_EXPERIMENTAL_OMSC_AUTH_IMAGE'] = str(args.experimental_omsc_auth.resolve())
-    os.environ.pop('PROSPERO_EXPERIMENTAL_SYSCORE_AUTH_IMAGE', None)
-    if args.experimental_syscore_auth:
-        os.environ['PROSPERO_EXPERIMENTAL_SYSCORE_AUTH_IMAGE'] = str(args.experimental_syscore_auth.resolve())
-    os.environ.pop('PROSPERO_EXPERIMENTAL_SHELLCORE_AUTH_IMAGE', None)
-    if args.experimental_shellcore_auth:
-        os.environ['PROSPERO_EXPERIMENTAL_SHELLCORE_AUTH_IMAGE'] = str(args.experimental_shellcore_auth.resolve())
-    os.environ.pop('PROSPERO_EXPERIMENTAL_SHELLUI_AUTH_IMAGE', None)
-    if args.experimental_shellui_auth:
-        os.environ['PROSPERO_EXPERIMENTAL_SHELLUI_AUTH_IMAGE'] = str(args.experimental_shellui_auth.resolve())
     cache, manifest, loader = prepare_inputs(args)
     rom_args = gpu_rom_arguments(manifest, args.qemu_arg)
     with ExitStack() as resources:

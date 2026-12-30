@@ -650,7 +650,7 @@ static void test_spirv_descriptor_carry(void)
 
 static void test_spirv_ps_loop(void)
 {
-    /* Backward branch in PS (as in NPXS40087/eboot.bin bf[66] pc=208). */
+    /* Backward branch in a pixel shader. */
     static const uint32_t code[] = { 0xbf82ffffu, S_ENDPGM };
     RdnaSpirvOptions ps_opt = { .stage = PROSPERO_STAGE_PS, .rsrc2 = 2u << 1 };
     RdnaSpirvOptions vs_opt = { .stage = PROSPERO_STAGE_VS, .rsrc2 = 2u << 1 };

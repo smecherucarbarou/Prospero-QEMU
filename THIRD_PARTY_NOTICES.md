@@ -22,6 +22,11 @@ respective upstream licenses:
    - **Usage:** Header-only Vulkan API definitions used when building the host
      Vulkan capability probe and GPU laboratory tests under `gpu/`.
 
+3. **LibAtrac9** (`prospero/qemu/tree/hw/i386/prospero/libatrac9/`, Copyright (c) 2018 Alex Barney)
+   - **License:** `MIT` (full text in `prospero/qemu/tree/hw/i386/prospero/libatrac9/LICENSE`).
+   - **Usage:** Vendored ATRAC9 audio decoder linked as a static helper library
+     for the AJM audio job manager (`ajm_at9.c`).
+
 ## Optional Historical Research References
 
 These entries are **not** required to build Prospero-QEMU or run synthetic tests.

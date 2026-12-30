@@ -60,7 +60,9 @@ With the emulator built, add the device tests:
 PROSPERO_QEMU="$PWD/build/prospero-qemu/out/qemu-system-x86_64" python scripts/run-tests.py --suite prospero
 ```
 
-The C unit tests run separately:
+The C unit tests run separately (11 suites covering RDNA/SPIR-V, software shader
+evaluation, ACV, tessellation, command processor, Vulkan cache/loss/pipeline
+keys, DualSense, surfaces, and dirty-page tracking):
 
 ```bash
 python scripts/run-unit-tests.py --build build/prospero-qemu/out
@@ -68,6 +70,13 @@ python scripts/run-unit-tests.py --build build/prospero-qemu/out
 
 On Windows, keep the UCRT64 `bin` directory on `PATH` so the executable finds
 its DLLs.
+
+## Linux Host Checks & KVM (Work In Progress)
+
+Offline Linux host/source/artifact checks are available via `scripts/linux-host.py`
+(and unit-tested in `tests/test_linux_host.py`). Linux KVM acceleration is
+currently **work in progress** and not yet enabled in `machine.c`; see
+[docs/KVM_WIP.md](KVM_WIP.md) and [docs/analysis/linux-host.md](analysis/linux-host.md).
 
 ## Guest programs
 

@@ -1,18 +1,21 @@
 # Architecture
 
 Prospero-QEMU is a patch series plus a set of new source files on top of
-upstream QEMU v11.0.0. The guest CPU runs under TCG. The `prospero` machine
-adds the SoC and southbridge devices.
+upstream QEMU v11.0.0. The guest CPU runs under TCG or Windows Hyper-V (WHPX),
+with Linux KVM acceleration currently work in progress (see [KVM_WIP.md](KVM_WIP.md)).
+The `prospero` machine adds the SoC and southbridge devices.
 
 ```text
 prospero.run ──► boot handoff ──► qemu-system-x86_64 -machine prospero
      │                                   │
      └── QMP + prospero-mon plugin ◄─────┤
-                                         ├── CPU: TCG with Family 17h patches
+                                         ├── CPU: TCG / WHPX (KVM WIP) + Family 17h patches
                                          ├── HV / IOMMU
                                          ├── PCIe root complex, ECAM, fabric
-                                         ├── PSP mailbox + SBL front end
+                                         ├── PSP mailbox + SBL front end (minimal, non-crypto)
                                          ├── Titania storage, Salina peripherals, MP4
+                                         ├── Audio: ACV, AJM (ATRAC9/CELT/AC-3/DTS), Azalia
+                                         ├── Video: VCN HEVC (D3D11 on Windows)
                                          └── GPU ── command processor ──┬── software interpreter
                                                 │                       └── Vulkan backend
                                                 └── DCN display + interrupt ring
@@ -36,9 +39,11 @@ after start.
 | Software shader interpreter and rasterizer | `gpu_shader.c` |
 | Tessellator | `gpu_tess.c` |
 | RDNA to SPIR-V translator | `rdna_spirv.c` |
-| Vulkan compute and graphics | `gpu_vulkan.c`, `gpu_vk_draw.c` |
-| Surface layouts, DCC clear codes, BC formats | `gpu_surface.c` |
+| Vulkan compute, graphics, detile/tile & guest sync | `gpu_vulkan.c`, `gpu_vk_draw.c`, `gpu_vk_detile.c`, `gpu_vk_guest.c`, `gpu_vk_ms.c`, `gpu_vk_pipeline_key.c`, `shaders/` |
+| Dirty-page & GPU-owned RAM tracking | `gpu_dirty.c`, `gpu_dirty_core.h`, `gpu_owed.c` |
+| Surface layouts, DCC clear codes, BC formats | `gpu_surface.c`, `gpu_swizzle.h` |
 | SDMA engines | `gpu_sdma.c` |
+| VCN video decoder (HEVC Main / Main 10) | `gpu_vcn.c`, `gpu_vcn_dec.c`, `gpu_vcn_d3d11.c` |
 | Bounded SDMA0 and interrupt ring transport | `gpu_engine.c`, `gpu_vm.h` |
 
 Both shader paths share one decoder. Work the Vulkan path cannot translate
@@ -51,6 +56,7 @@ Runtime switches:
 | --- | --- |
 | `PROSPERO_VK_DRAW=0` | Send all draws to the interpreter |
 | `PROSPERO_GPU_BACKEND=sw` | Use the software path for compute |
+| `PROSPERO_HDMI_RES=1080p\|1440p` | Opt-in VERDE HDMI EDID advertisement via `salina_emc.c` (default unset = native 4K) |
 
 `-global prospero-gpu.synthetic-engines=on` enables the laboratory SDMA0 engine
 used by the synthetic tests. It is off by default.

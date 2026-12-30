@@ -274,6 +274,44 @@ class TestGpuEngine(display.TestProsperoGpuDcn):
         self.assertFalse(self.state()['ib_active'])
         self.assertFalse(self.state()['poll_waiting'])
 
+    def test_engine_early_doorbell_preserves_poll_budget_and_deadline(self):
+        self.configure(doorbell=True)
+        words = poll_packet(SRC, 5, retries=2, interval=4) + fence_packet(FENCE, 77)
+        self.qt.write_mem(RING, pack(words))
+        end = len(words) * 4
+        self.qt.writeq(DB + 0x200, end)
+        for remaining in (1, 0):
+            self.qt.clock_step(3999)
+            for _ in range(3):
+                self.qt.writeq(DB + 0x200, end)
+                state = self.state()
+                self.assertTrue(state['poll_waiting'])
+                self.assertEqual(state['poll_retries_left'], remaining)
+                self.assertEqual(state['blocker'], '')
+            self.qt.clock_step(1)
+            if remaining:
+                self.assertEqual(self.state()['poll_retries_left'], 0)
+        self.assertIn('retry limit', self.state()['blocker'])
+        self.assertFalse(self.state()['poll_waiting'])
+        self.assertEqual(self.reg(0x2083), 0)
+        self.assertEqual(self.qt.read_mem(FENCE, 4), bytes(4))
+
+    def test_engine_early_wptr_can_satisfy_poll_before_last_retry(self):
+        self.configure()
+        end = self.submit(poll_packet(SRC, 5, retries=1) + fence_packet(FENCE, 77))
+        self.qt.clock_step(1000)
+        self.reg(0x2085, end)
+        self.assertTrue(self.state()['poll_waiting'])
+        self.assertEqual(self.state()['poll_retries_left'], 0)
+        self.qt.write_mem(SRC, pack([5]))
+        self.reg(0x2085, end)
+        self.assertFalse(self.state()['poll_waiting'])
+        self.assertEqual(self.reg(0x2083), end)
+        self.assertEqual(self.qt.read_mem(FENCE, 4), pack([77]))
+        self.qt.clock_step(4000)
+        self.assertEqual(self.state()['packets'], 2)
+        self.assertEqual(self.state()['blocker'], '')
+
     def test_engine_poll_timeout_disable_and_reset_cancel_execution(self):
         self.configure()
         end = self.submit(poll_packet(SRC, 5, retries=2) + fence_packet(FENCE, 77))

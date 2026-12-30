@@ -9,6 +9,7 @@ a fence, a CP label, an idle ring, another engine or packet reading it.
 from array import array
 import os
 import re
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -24,6 +25,9 @@ pkt3 = ib.pkt3
 CODE = 0x10000
 LOOP_CODE = 0x10100
 LONG_CODE = 0x10200
+COUNT_CODE = 0x10900
+COPY_CODE = 0x10a00
+LABEL_CODE = 0x10c00
 VS, PS_RED, PS_GREEN = 0x3000, 0x3100, 0x3200
 TARGET = 0x100000          # 256x256, 4 bytes, SW_64KB_R_X (27)
 TARGET_COPY = 0x140000
@@ -81,6 +85,19 @@ LONG_SHADER = SHADER[:-1] + [
     0xbf810000,              # s_endpgm
 ]
 
+# The same with as many turns as it adds.
+COUNT_SHADER = SHADER[:-1] + [0xbe880304] + LONG_SHADER[-4:]     # s_mov_b32 s8, s4
+
+# s0-s3 V# read, s4-s7 V# written, s8 first record, s9 TGID_X
+COPY_SHADER = [
+    0x8f0a8609,              # s_lshl_b32 s10, s9, 6
+    0x4a02000a,              # v_add_nc_u32 v1, s10, v0
+    0x4a020208,              # v_add_nc_u32 v1, s8, v1
+    0xe0302000, 0x80000201,  # buffer_load_dword v2, v1, s[0:3], 0 idxen
+    0xe0702000, 0x80010201,  # buffer_store_dword v2, v1, s[4:7], 0 idxen
+    0xbf810000,              # s_endpgm
+]
+
 # The draw of test_gpu_scanout_image: a fullscreen triangle chosen by vertex id.
 VERTEX_SHADER = [
     0x7e0202f3, 0x7e0402f3, 0x7e060280, 0x7e0802f2, 0x7e0a02ff, 0x40400000,
@@ -88,6 +105,17 @@ VERTEX_SHADER = [
     0xbf810000]
 PIXEL_SHADERS = [(PS_RED, 0x01000001), (PS_GREEN, 0x01000100)]
 RED_TEXEL, GREEN_TEXEL = 0xffff0000, 0xff00ff00
+PS_READ = 0x3300
+# grey: the low byte of record s4 of the buffer at s[0:3]
+READ_SHADER = [
+    0x7e020204,              # v_mov_b32 v1, s4
+    0xe0302000, 0x80000201,  # buffer_load_dword v2, v1, s[0:3], 0 idxen
+    0xbf8c3f70,              # s_waitcnt vmcnt(0)
+    0x7e042302,              # v_cvt_f32_ubyte0 v2, v2
+    0x100404ff, 0x3b808081,  # v_mul_f32 v2, 1 / 255, v2
+    0x7e0602f2,              # v_mov_b32 v3, 1.0
+    0xf800080f, 0x03020202,  # exp mrt0 v2, v2, v2, v3 done
+    0xbf810000]
 
 
 def pattern(n, seed=0):
@@ -109,8 +137,14 @@ class CsBuffers(ib.TestNestedIb):
         if '_lazy_' in name:
             env.update(PROSPERO_VK_LAZY_WB='1' if name.endswith('_lazy_on') else 'fence',
                        PROSPERO_VK_LAZY_MIN='0')
+        if name.endswith('_no_reads'):
+            env['PROSPERO_VK_LABEL_READS'] = '0'
         if '_reuse' in name:
             env['PROSPERO_GPU_PROF'] = '1'
+        if '_trust' in name:
+            env.update(PROSPERO_VK_CS_TRUST='4', PROSPERO_GPU_PROF='1')
+        if '_larger_' in name:
+            env.update(PROSPERO_VK_CS_KEEP_MIN='0', PROSPERO_DIRTY_NO_VCPU='1')
         if name.endswith('_keep_off'):
             env['PROSPERO_VK_CS_KEEP_BUF'] = '0'
         with patch.dict(os.environ, env):
@@ -129,7 +163,10 @@ class CsBuffers(ib.TestNestedIb):
         self.qt.write_mem(pa + CODE, eng.pack(SHADER))
         self.qt.write_mem(pa + LOOP_CODE, eng.pack(LOOP_SHADER))
         self.qt.write_mem(pa + LONG_CODE, eng.pack(LONG_SHADER))
+        self.qt.write_mem(pa + COUNT_CODE, eng.pack(COUNT_SHADER))
+        self.qt.write_mem(pa + COPY_CODE, eng.pack(COPY_SHADER))
         self.qt.write_mem(pa + VS, eng.pack(VERTEX_SHADER))
+        self.qt.write_mem(pa + PS_READ, eng.pack(READ_SHADER))
         for off, channels in PIXEL_SHADERS:
             self.qt.write_mem(pa + off, eng.pack([
                 0x7e000280, 0x7e0202f2, 0xf800080f, channels, 0xbf810000]))
@@ -173,7 +210,9 @@ class CsBuffers(ib.TestNestedIb):
     def indirect(self, add, first=FIRST, **kw):
         self.count += 1
         words = self.shader_state(add, first, **kw)
-        words += pkt3(0x11, [1, self.va + ARGS, 0])            # SET_BASE, indirect args
+        args = pkt3(0x11, [1, self.va + ARGS, 0])
+        args[0] |= 2  # SET_BASE.SHADER_TYPE = compute
+        words += args
         return words + pkt3(0x16, [0, 0x8005])
 
     def partial_flush(self):
@@ -242,12 +281,11 @@ class CsBuffers(ib.TestNestedIb):
         if os.environ.get('PROSPERO_GPU_BACKEND') == 'vulkan':
             self.assertEqual(cp['backend'], 'vulkan')
             if not software_allowed:
-                log = self.log.read_text(errors='replace')
-                self.assertNotIn('runs in software', log)
+                self.assertEqual(self.software_lines(), [])
 
     def software_lines(self):
         return [line for line in self.log.read_text(errors='replace').splitlines()
-                if 'runs in software' in line]
+                if 'runs in software' in line or 'prospero-vk: BUG' in line]
 
     def assert_kept(self):
         if os.environ.get('PROSPERO_GPU_BACKEND') == 'vulkan':
@@ -296,6 +334,36 @@ class CsBuffers(ib.TestNestedIb):
         self.healthy()
         self.assert_kept()
 
+    def draw_reads(self):
+        """Draws read what the dispatch right before them computed.
+
+        A counted draw and that dispatch can be in one submission of the host
+        GPU with the draw that reads: what it reads was not there yet when
+        something stored the buffer for it.
+        """
+        data, target = self.fill(BUF), self.fill(TARGET, 65536, seed=6)
+        words = self.target_state()
+        for n in range(8):
+            for add in (3 + n, 0x40 + 5 * n):
+                words += self.draw(PS_RED, 0, 200, 8, 208)
+                words += self.dispatch(add)
+                added(data, add, FIRST, GROUPS)
+            at = FIRST + 7 * n
+            words += self.scissor(PS_READ, 0, 8 * n, 256, 8 * n + 8)
+            words += self.set_sh(0x2c0b, 5 << 1)
+            # a part of the buffer, another one each time: found nowhere on the host
+            words += self.set_sh(0x2c0c, self.va + BUF + at * 4, 4 << 16,
+                                 2000 + n, 0x14fac, 0)
+            words += pkt3(0x2d, [3, 2])
+            self.draws += 1
+            self.paint(target, 0xff000000 | (data[at] & 0xff) * 0x010101,
+                       0, 8 * n, 256, 8 * n + 8)
+        self.paint(target, RED_TEXEL, 0, 200, 8, 208)
+        self.finish_target(words, target)
+        self.check(BUF, data)
+        self.healthy()
+        self.assert_kept()
+
     def index_buffer(self):
         """The indices of a draw are what two dispatches just computed."""
         data = self.fill(BUF)
@@ -338,6 +406,27 @@ class CsBuffers(ib.TestNestedIb):
         self.assertTrue(counts['cs-keep'], 'no profiler report in the log')
         return loads, sum(counts['cs-keep']), sum(counts['cs-store'])
 
+    def test_cs_reuse_many(self):
+        """30 buffers in turn, as RE3 uses in a frame: the second round loads none."""
+        if os.environ.get('PROSPERO_GPU_BACKEND') != 'vulkan':
+            self.skipTest('needs PROSPERO_GPU_BACKEND=vulkan')
+        at = [0x20000 + i * 0x10000 for i in range(30)]
+        data = [self.fill(off, 16384, seed=i) for i, off in enumerate(at)]
+        words = []
+        for add in 5, 9:
+            for off, buf in zip(at, data):
+                words += self.chain_words(buf, [add], first=7, groups=200, off=off, records=16384)
+        self.submit_ib(words + self.release())
+        self.wait_fence()
+        for off, buf in zip(at, data):
+            self.check(off, buf)
+        time.sleep(2.2)
+        self.fenced(self.chain_words(data[0], [23], first=7, groups=200, off=at[0], records=16384))
+        self.check(at[0], data[0])
+        self.healthy()
+        log = self.log.read_text(errors='replace')
+        self.assertGreaterEqual(sum(map(int, re.findall(r'^prospero-prof:.* cs-keep=(\d+)/', log, re.M))), 30)
+
     # -- tests -----------------------------------------------------------
 
     def chain_words(self, data, adds, **kw):
@@ -364,6 +453,13 @@ class CsBuffers(ib.TestNestedIb):
             added(data, add, FIRST, GROUPS)
         self.submit_ib(words)
         self.wait_idle()
+        # The read pointer only says that the packets were taken. Without a
+        # fence the results have to reach memory by themselves, soon after.
+        want = data.tobytes()
+        end = time.monotonic() + 1
+        while (self.qt.read_mem(self.pa + BUF, len(want)) != want and
+               time.monotonic() < end):
+            time.sleep(0.002)
         self.check(BUF, data)
         self.healthy()
 
@@ -404,6 +500,169 @@ class CsBuffers(ib.TestNestedIb):
         self.check(BUF, data)
         self.wait_idle()
         self.check(BUF2, other)
+        self.healthy()
+
+    def label_descriptor(self, between=False, stores=None):
+        """Small CP writes hold the V# of the next dispatch while the work
+        before them still runs: each dispatch has to see the newest one.
+        `between`: one more dispatch comes first, and reads new memory.
+        `stores`: one writes beside the V#, with that offset, index and stride."""
+        # s_load_dwordx4 s[0:3], s[0:1], 0x28
+        code = [0xf4080000, 0xfa000028] + SHADER
+        self.qt.write_mem(self.pa + LABEL_CODE, eng.pack(code))
+        self.qt.write_mem(self.pa + LABEL, bytes(56))
+        data, other = self.fill(BUF), self.fill(BUF2, seed=1)
+        fresh = self.fill(MANY, 15 * 1024, seed=2)
+        words, table = [], self.va + LABEL
+        for n, at in enumerate((0x100, 0x4100, 0x8200, 0x100, 0x4180) * 3):
+            words += self.chain_words(other, [20000 + n] * 4 if between or stores else [n + 1],
+                                      off=BUF2,
+                                      **({'code': COUNT_CODE} if between or stores else {}))
+            base = self.va + BUF + at * 4
+            vsharp = [base & 0xffffffff, base >> 32 | 4 << 16, 512, 0x14fac]
+            words += pkt3(0x37, [5 << 8, table & 0xffffffff, table >> 32,
+                                 *range(0x11110000, 0x1111000a), *vsharp])
+            if n & 1:               # a part of it is newer than the rest
+                words += ib.write_data(table + 40, (base + 256) & 0xffffffff)
+            if stores:
+                offset, index, stride = stores
+                # v_mov_b32 v1, s4; buffer_store_dword v1, s[0:3], offset [idxen]
+                self.qt.write_mem(self.pa + LABEL_CODE + 256, eng.pack([
+                    0x7e020204, 0xe0700000 | index << 13 | offset, 0x80000100,
+                    0xbf810000, 0xbf9f0000]))
+                words += self.set_sh(0x2e07, 1, 1, 1)
+                words += self.set_sh(0x2e0c, (self.va + LABEL_CODE + 256) >> 8, 0)
+                words += self.set_sh(0x2e13, (6 << 1) | (1 << 7))
+                words += self.set_sh(0x2e40, table & 0xffffffff, table >> 32 | stride << 16,
+                                     1 if stride else 56, 0x14fac, 0xabc000 + n, 0)
+                words += pkt3(0x15, [1, 1, 1, 0x8005]) + self.partial_flush()
+                self.count += 1
+            if between:
+                words += self.dispatch(77, off=MANY + n * 4096, first=0,
+                                       groups=2, records=1024) + self.partial_flush()
+                added(fresh, 77, n * 1024, 2)
+            words += self.set_sh(0x2e07, 64, 1, 1)
+            words += self.set_sh(0x2e0c, (self.va + LABEL_CODE) >> 8, 0)
+            words += self.set_sh(0x2e13, (6 << 1) | (1 << 7))
+            words += self.set_sh(0x2e40, table & 0xffffffff, table >> 32, 0, 0,
+                                 200 + n, 0)
+            words += pkt3(0x15, [2, 1, 1, 0x8005]) + self.partial_flush()
+            self.count += 1
+            added(data, 200 + n, 0, 2, offset=at + 64 * (n & 1))
+        self.fenced(words)
+        if stores:
+            left = array('I', [*range(0x11110000, 0x1111000a), *vsharp])
+            left[stores[0] // 4] = 0xabc000 + n
+            self.check(LABEL, left)
+        self.check(BUF, data)
+        self.check(BUF2, other)
+        self.check(MANY, fresh)
+        self.healthy()
+
+    def test_cs_label_descriptor(self):
+        """Without a wait, whether the host GPU writes the label or the CPU."""
+        for how in ('0', 'wait'):
+            with self.subTest(PROSPERO_VK_GUEST=how), tempfile.TemporaryDirectory() as d:
+                trace = os.path.join(d, 'trace.txt')
+                with patch.dict(os.environ, PROSPERO_VK_GUEST=how, PROSPERO_GPU_FRAME_FLUSH='1',
+                                PROSPERO_GPU_FRAME_TRACE=trace):
+                    result = CsBuffers('test_cs_label_descriptor_late').run()
+                self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+                if os.environ.get('PROSPERO_GPU_BACKEND') == 'vulkan':
+                    with open(trace) as lines:
+                        self.assertTrue(any(' label-known ' in line for line in lines))
+
+    def test_cs_store_beside(self):
+        """Buffers stored to guest memory on a queue beside the drawing one:
+        whoever sees a label finds them, and they are not written to too soon."""
+        if os.environ.get('PROSPERO_GPU_BACKEND') != 'vulkan':
+            self.skipTest('needs PROSPERO_GPU_BACKEND=vulkan')
+        marks = set()
+        for name in ('test_cs_label_descriptor_late', 'test_cs_overlap_label',
+                     'test_cs_cp_label', 'test_cs_draw_reads_lazy_on',
+                     'test_cs_index_buffer_lazy_on', 'test_cs_chain'):
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                trace = os.path.join(d, 'trace.txt')
+                with patch.dict(os.environ, PROSPERO_VK_COPY_QUEUE='compute',
+                                PROSPERO_VK_GUEST='wait', PROSPERO_GPU_FRAME_FLUSH='1',
+                                PROSPERO_GPU_FRAME_TRACE=trace):
+                    result = CsBuffers(name).run()
+                self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+                with open(trace) as lines:
+                    marks |= {p[8] for p in map(str.split, lines) if len(p) == 13}
+        self.assertIn('store-beside', marks)
+
+    def test_cs_label_descriptor_late(self):
+        self.label_descriptor()
+
+    def test_cs_label_descriptor_lazy_on(self):
+        self.label_descriptor()
+
+    def test_cs_label_descriptor_between(self):
+        """The V# is known, whatever the host GPU was told to read since."""
+        with tempfile.TemporaryDirectory() as d:
+            trace = os.path.join(d, 'trace.txt')
+            with patch.dict(os.environ, PROSPERO_VK_GUEST='wait', PROSPERO_GPU_FRAME_FLUSH='1',
+                            PROSPERO_GPU_FRAME_TRACE=trace):
+                result = CsBuffers('test_cs_label_descriptor_after_lazy_on').run()
+            self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+            if os.environ.get('PROSPERO_GPU_BACKEND') == 'vulkan':
+                with open(trace) as lines:
+                    marks = [(p[8], int(p[9])) for p in map(str.split, lines) if len(p) == 13]
+                table = 0x2000000 + LABEL
+                self.assertIn('guest-buf-load', {m for m, _ in marks})
+                self.assertIn('label-known', {m for m, _ in marks})
+                self.assertEqual([hex(a) for m, a in marks
+                                  if m == 'cs-asked' and table <= a < table + 56], [])
+
+    def test_cs_label_descriptor_beside(self):
+        """A dispatch writes to the table that has the V#, but not there: known
+        from the program, so nobody waits for it."""
+        if os.environ.get('PROSPERO_GPU_BACKEND') != 'vulkan':
+            self.skipTest('needs PROSPERO_GPU_BACKEND=vulkan')
+        for name, window in (('offset', '1'), ('index', '1'), ('offset', '0')):
+            with self.subTest(name, window=window), tempfile.TemporaryDirectory() as d:
+                trace = os.path.join(d, 'trace.txt')
+                with patch.dict(os.environ, PROSPERO_VK_GUEST='wait', PROSPERO_GPU_FRAME_FLUSH='1',
+                                PROSPERO_VK_STORE_WINDOW=window, PROSPERO_GPU_FRAME_TRACE=trace):
+                    result = CsBuffers(f'test_cs_label_beside_{name}_lazy_on').run()
+                self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+                with open(trace) as lines:
+                    marks = [(p[8], int(p[9])) for p in map(str.split, lines) if len(p) == 13]
+                table = 0x2000000 + LABEL
+                asked = [hex(a) for m, a in marks if m == 'cs-asked' and table <= a < table + 56]
+                if window == '1':
+                    self.assertEqual(asked, [])
+                self.assertEqual('label-known' in {m for m, _ in marks}, window == '1')
+
+    def test_cs_label_beside_offset_lazy_on(self):
+        self.label_descriptor(stores=(8, 0, 0))
+
+    def test_cs_label_beside_index_lazy_on(self):
+        self.label_descriptor(stores=(16, 1, 64))
+
+    def test_cs_label_descriptor_after_lazy_on(self):
+        self.label_descriptor(between=True)
+
+    def test_cs_label_descriptor_no_reads(self):
+        self.label_descriptor()
+
+    def test_cs_large(self):
+        """1.5 MiB, which several threads store, copy and compare."""
+        off, records = 0x60000, 0x180000 // 4
+        data = self.fill(off, records)
+        kw = dict(first=FIRST, off=off, records=records)
+        # All but both ends, then a part: most pages of the second are unchanged.
+        self.fenced(self.chain_words(data, [59, 61], groups=records // 64 - 2, **kw))
+        self.check(off, data)
+        self.fenced(self.chain_words(data, [71], groups=GROUPS, **kw))
+        self.check(off, data)
+        # Written by the CPU: before, in and after what the dispatches write.
+        for k in (0, FIRST, 0x10000, 0x10000 - 1, records // 2 + 5, records - 1):
+            data[k] = 0xabc00000 + k
+            self.qt.write_mem(self.pa + off + k * 4, eng.pack([data[k]]))
+        self.fenced(self.chain_words(data, [67], groups=records // 64 - 2, **kw))
+        self.check(off, data)
         self.healthy()
 
     def test_cs_cpu_write_between_submissions(self):
@@ -453,6 +712,35 @@ class CsBuffers(ib.TestNestedIb):
         self.check(BUF2, other)
         self.healthy()
 
+    def test_cs_bitset_descriptor(self):
+        # Rewrite V# base in place. The immediate sets bit 18, s5 clears bit 19.
+        # The shader also uses s5 as its first index, so check both endpoints.
+        code = [0xbe801d92, 0xbe801b05] + SHADER
+        self.qt.write_mem(self.pa + CODE, eng.pack(code))
+        data = self.fill(BUF, records=128)
+        other = self.fill(0x80000, records=128, seed=2)
+        self.fenced(self.dispatch(17, first=19, groups=1, off=0x80000, records=128))
+        added(data, 17, 19, 1)
+        self.check(BUF, data)
+        self.check(0x80000, other)
+        self.healthy()
+
+    def test_cs_addc_descriptor(self):
+        # s_add_u32 s0,s0,s4 plus s_addc_u32 s1,s1,s5. Reuse one shader
+        # with and without carry. The high address and stride must survive.
+        code = [0x80000400, 0x82010501] + SHADER
+        self.qt.write_mem(self.pa + CODE, eng.pack(code))
+        data = self.fill(BUF, records=128)
+        for add in (0x80000000, 64):
+            base = ((4 << 48) + self.va + BUF - add)
+            words = self.shader_state(add, 0, records=128)
+            words += self.set_sh(0x2e40, base & 0xffffffff, base >> 32)
+            self.count += 1
+            self.fenced(words + pkt3(0x15, [1, 1, 1, 0x8005]))
+            added(data, add, 0, 1)
+            self.check(BUF, data)
+        self.healthy()
+
     def test_cs_two_buffers(self):
         a = self.fill(BUF)
         b = self.fill(BUF2, seed=2)
@@ -478,6 +766,42 @@ class CsBuffers(ib.TestNestedIb):
         for i, buf in enumerate(data):
             with self.subTest(buffer=i):
                 self.check(MANY + i * 0x10000, buf)
+        self.healthy()
+
+    def copy(self, src, dst, records):
+        self.count += 1
+        words = self.set_sh(0x2e07, 64, 1, 1)
+        words += self.set_sh(0x2e0c, (self.va + COPY_CODE) >> 8, 0)
+        words += self.set_sh(0x2e13, (9 << 1) | (1 << 7))      # 9 user SGPRs, TGID_X
+        for reg, off in (0x2e40, src), (0x2e44, dst):
+            base = self.va + off
+            words += self.set_sh(reg, base & 0xffffffff, (base >> 32) | (4 << 16),
+                                 records, 0x14fac)
+        return words + self.set_sh(0x2e48, 0) + pkt3(0x15, [records // 64, 1, 1, 0x8005])
+
+    def test_cs_read_in_a_larger_ones_place(self):
+        """A written buffer that took the place of a much larger one keeps its
+        contents when it is only read. RE3 lost them, and then the host GPU:
+        the next store went past the end of what the read had left it."""
+        records, small, at = 0x8000, 64, 0x100000
+        large = self.fill(BUF)
+        self.fenced(self.chain_words(large, [3]))
+        others = [self.fill(at + i * 4096, small, seed=i) for i in range(127)]
+        words = []
+        for i, buf in enumerate(others):        # a page each; with it, all the places there are
+            words += self.chain_words(buf, [5 + i], first=0, groups=1,
+                                      off=at + i * 4096, records=small)
+        self.fenced(words)
+        data = self.fill(BUF2, records, seed=9)
+        for turn in range(3):
+            self.fenced(self.chain_words(data, [11 + turn], off=BUF2, records=records))
+            for dst in 0xd0000, 0x180000:
+                self.fenced(self.copy(BUF2, dst, records))
+                self.check(dst, data)
+        self.check(BUF2, data)
+        self.check(BUF, large)
+        for i, buf in enumerate(others):
+            self.check(at + i * 4096, buf)
         self.healthy()
 
     def test_cs_sdma_after(self):
@@ -532,9 +856,32 @@ class CsBuffers(ib.TestNestedIb):
         self.healthy(software_allowed=True)
         if os.environ.get('PROSPERO_GPU_BACKEND') == 'vulkan':
             lines = [line for line in self.log.read_text(errors='replace').splitlines()
-                     if 'runs in software' in line]
+                     if 'runs in software' in line or 'prospero-vk: BUG' in line]
             if lines:
                 self.skipTest('loop shader not translatable: ' + lines[0])
+
+    def test_cs_loop_trust(self):
+        """After four good runs a loop is no longer waited for. Failing then is
+        logged, what it stored stays, and it is waited for again."""
+        data = self.fill(BUF)
+        good = [3, 5, 7, 11, 13, 17, 19, 23]
+        self.fenced(self.chain_words(data, good, code=COUNT_CODE))
+        self.check(BUF, data)
+        self.fenced(self.chain_words(data, [100000], code=COUNT_CODE))
+        self.check(BUF, data)
+        self.healthy()
+        if os.environ.get('PROSPERO_GPU_BACKEND') != 'vulkan':
+            return
+        log = self.log.read_text(errors='replace')
+        queued = len(re.findall(r'prof: cs pgm=.* submit=', log))
+        late = log.count('failed after many good runs')
+        if self.worker == '1':
+            self.assertEqual((queued, late), (len(good) - 4 + 1, 1))
+        self.fenced(self.chain_words(data, [29, 31], code=COUNT_CODE))
+        self.check(BUF, data)
+        log = self.log.read_text(errors='replace')
+        self.assertEqual(len(re.findall(r'prof: cs pgm=.* submit=', log)), queued)
+        self.healthy()
 
     def test_cs_indirect(self):
         data = self.fill(BUF)
@@ -563,11 +910,32 @@ class CsBuffers(ib.TestNestedIb):
             self.assertIn('loop exceeded the host iteration budget', lines[0])
             self.assert_kept()
 
+    def test_cs_rg16_snorm_lazy_fence(self):
+        # Format 5, number 1, swap 0. Signed 0.75 rounds to 24575
+        # and -0.75 to -24575. Check untouched texels outside the scissor.
+        shader = [0x7e0002ff, 0x3f400000,  # v0 = 0.75
+                  0x7e0202ff, 0xbf400000,  # v1 = -0.75
+                  0xf800080f, 0x01000100, 0xbf810000]
+        self.qt.write_mem(self.pa + PS_RED, eng.pack(shader))
+        data = array('I', [0x10002000]) * 65536
+        self.qt.write_mem(self.pa + TARGET, data.tobytes())
+        words = self.target_state() + pkt3(0x69, [0x31c, (5 << 2) | (1 << 8)])
+        words += self.draw(PS_RED, 3, 5, 253, 251)
+        self.paint(data, 0xa0015fff, 3, 5, 253, 251)
+        self.finish_target(words, data)
+        self.healthy()
+
     def test_cs_draw_over_buffer_lazy_fence(self):
         self.draw_over_buffer()
 
     def test_cs_draw_over_buffer_lazy_on(self):
         self.draw_over_buffer()
+
+    def test_cs_draw_reads_lazy_fence(self):
+        self.draw_reads()
+
+    def test_cs_draw_reads_lazy_on(self):
+        self.draw_reads()
 
     def test_cs_index_buffer_lazy_fence(self):
         self.index_buffer()

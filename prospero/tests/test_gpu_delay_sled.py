@@ -15,6 +15,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from prospero.tests import test_gpu_cp_ib as ib
 from prospero.tests import test_gpu_engine as eng
@@ -78,10 +79,10 @@ class DelaySledBase(ib.TestGpuCpIb):
         else:
             os.environ['PROSPERO_GPU_BACKEND'] = self._backend_env
 
-    def run_sled(self, loops, index):
+    def run_sled(self, loops, index, shader=SHADER):
         self.assertEqual(len(CODE), TABLE)
         table = [(TABLE - t) * 4 for t in TARGETS]
-        self.qt.write_mem(SHADER, eng.pack(CODE + table))
+        self.qt.write_mem(shader, eng.pack(CODE + table))
         values = [(i * 0x9e3779b1) & 0xffffffff
                   for i in range(GROUPS * LANES + UNTOUCHED)]
         self.qt.write_mem(DATA, eng.pack(values))
@@ -89,7 +90,7 @@ class DelaySledBase(ib.TestGpuCpIb):
         vsharp = [DATA, 4 << 16, len(values),
                   4 | 5 << 3 | 6 << 6 | 7 << 9 | 20 << 12 | 1 << 24]
         ring = ib.pkt3(0x76, [0x2e07 - 0x2c00, LANES, 1, 1])
-        ring += ib.pkt3(0x76, [0x2e0c - 0x2c00, SHADER >> 8, 0])
+        ring += ib.pkt3(0x76, [0x2e0c - 0x2c00, shader >> 8, 0])
         ring += ib.pkt3(0x76, [0x2e12 - 0x2c00, 0, 7 << 1 | 1 << 7])
         ring += ib.pkt3(0x76, [0x2e40 - 0x2c00, *vsharp, 100, loops, index])
         ring += ib.pkt3(0x15, [GROUPS, 1, 1, 1 | (1 << 15)])
@@ -123,6 +124,37 @@ class TestDelaySledVulkan(DelaySledBase):
             self.run_sled(3, index)
         self.run_sled(0, 0)
         self.assertEqual(self.software_runs(), [])
+
+    def test_repeated_sled_is_not_run_again(self):
+        """After one good run the store alone is left, with the same result."""
+        self.tearDown()
+        with patch.dict(os.environ, PROSPERO_GPU_PROF='1'):
+            self.setUp()
+        runs = lambda: self.log.read_text(errors='replace').count('prof: cs pgm=')
+        for loops, index, expected in ((3, 0, 1), (3, 0, 1), (2, 0, 1),
+                                       (4, 0, 2),       # more rounds
+                                       (4, 1, 3), (0, 1, 3),    # another jump
+                                       (4, 0, 4)):
+            self.run_sled(loops, index)
+            self.assertEqual(runs(), expected, (loops, index))
+        self.assertEqual(self.software_runs(), [])
+        self.run_sled(3, 4)                             # leaves the sled
+        self.assertEqual(len(self.software_runs()), 1)
+
+    def test_sled_copies_share_one_host_shader(self):
+        # Each copy reads its own address, which must not be part of the host
+        # shader: the driver may need seconds to compile one.
+        with tempfile.TemporaryDirectory() as dump:
+            self.tearDown()
+            os.environ['PROSPERO_VK_DUMP_SPV'] = dump
+            try:
+                self.setUp()
+                for i in range(12):
+                    self.run_sled(3, i % 4, SHADER + i * 0x1000)
+                self.assertEqual(self.software_runs(), [])
+                self.assertEqual(len(list(Path(dump).glob('*.spv'))), 1)
+            finally:
+                os.environ.pop('PROSPERO_VK_DUMP_SPV', None)
 
     def test_jump_outside_the_sled_uses_the_interpreter(self):
         self.run_sled(3, 4)

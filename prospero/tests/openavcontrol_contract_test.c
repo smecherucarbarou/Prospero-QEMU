@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: MIT */
 /* Host-only boundary checks. No guest firmware or QEMU is executed here. */
 #include <assert.h>
 #include <string.h>
@@ -30,7 +29,7 @@ int64_t omsc_sys6(int64_t num, int64_t a1, int64_t a2, int64_t a3,
         assert(calls < 16);
         ioctls[calls] = (uint32_t)a2;
         admin_methods[calls] = a2 == 0x80208218 ? word((const uint8_t *)(uintptr_t)a3) : 0;
-        if (admin_methods[calls] == 0x10) {
+        if (admin_methods[calls] == 0xa) {
             const uint8_t *request = (const uint8_t *)(uintptr_t)a3;
             uint64_t payload;
             memcpy(&payload, request + 16, sizeof payload);
@@ -90,8 +89,8 @@ int main(void)
     assert((sum & 255) == 0 && edid[126] == 0);
 
     assert(openav_program_sdr_mode(5, 6) == 0);
-    assert(ioctls[0] == 0xc0089a0d && admin_methods[1] == 0x10);
-    assert(admin_methods[calls - 1] == 0x11);
+    assert(ioctls[0] == 0xc0089a0d && admin_methods[1] == 0xa);
+    assert(admin_methods[calls - 1] == 0xb); /* FINISH, selector 0 = OTG0 */
     calls = 0;
     fail_call = 1;
     assert(openav_program_sdr_mode(5, 6) == 5 && calls == 1);

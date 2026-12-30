@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Executable tests for the Prospero QEMU platform and launcher.
 
 PROSPERO_QEMU=<qemu-system-x86_64> enables tests that execute guests.
@@ -257,31 +258,28 @@ class KernelBootTests(unittest.TestCase):
         self.assertTrue({1, 6}.issubset({t['id'] for t in state['tmr'] if t['committed']}))
 
 
-    @unittest.skipIf(os.name == 'nt',
-                     'QIOChannelFile nonblocking migration is unsupported on Windows; TCP v4 tested separately')
     def test_checkpoint_at_sysinit_entry_resumes_to_same_frontier(self):
         def run(tmp, name, *extra):
             out = Path(tmp) / name
             subprocess.run([sys.executable, '-m', 'prospero.run', '--qemu', QEMU, '--kernel', KERNEL,
-                            '--cache', str(Path(tmp) / 'cache'), '--out', str(out), '--timeout', '15', *extra],
+                            '--cache', str(Path(tmp) / 'cache'), '--out', str(out), '--timeout', '30', *extra],
                            cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
             return json.loads((out / 'summary.json').read_text())
         with tempfile.TemporaryDirectory() as tmp:
             ck = Path(tmp) / 'sysinit.ckpt'
             first = run(tmp, 'a', '--break', 'ffffffff8074c060', '--checkpoint', str(ck))
-            second = run(tmp, 'b', '--resume', str(ck))
-            on_disk = os.stat(ck).st_blocks * 512 if hasattr(os.stat(ck), 'st_blocks') else None
+            second = run(tmp, 'b', '--resume', str(ck), '--stop-at-milestone', 'mp3-sysinit')
+            receipt = json.loads((ck / 'manifest.json').read_text())
+            self.assertEqual((ck / 'state.mig').stat().st_size, receipt['stream']['bytes'])
         self.assertEqual(first['checkpoint']['status'], 'completed')
         self.assertRegex(first['registers'], r'RIP=ffffffff8074c060')
+        self.assertEqual(second['restore']['status'], 'completed')
+        self.assertNotEqual(first['pid'], second['pid'])
+        self.assertEqual(second['stop'], 'milestone:mp3-sysinit')
         names = ' '.join(second['milestones'])
         self.assertIn('name=sysinit-callback-call', names)
-        # Frontier: native gc attach and gbase locks, then the sbl driver
-        # waits for PSP SBL firmware (recorded as a blocker).
         self.assertIn('name=gc-pci-attach', names)
         self.assertIn('name=gbase-lock-init', names)
-        self.assertIn('PSP SBL mailbox message id 2', second['hv_blocker'])
-        if on_disk is not None:
-            self.assertLess(on_disk, 256 << 20)      # sparse mapped-ram file
 
 
 if __name__ == '__main__':

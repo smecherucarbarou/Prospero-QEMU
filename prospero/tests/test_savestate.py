@@ -236,6 +236,44 @@ class TestCheckpoints(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "device boundary"):
             savestate.migration_status(Failed())
 
+    def test_incremental_milestone_and_bounded_tail(self):
+        path = self.root / "monitor.log"
+        tail = run.MilestoneTail(path, "target")
+        self.assertFalse(tail.found())
+        path.write_bytes(b"hit name=target\nmilestone t=0 name=target-extra\nmilestone t=1 name=tar")
+        self.assertFalse(tail.found())
+        with path.open("ab") as monitor:
+            monitor.write(b"get\r\n")
+        self.assertTrue(tail.found())
+        self.assertFalse(tail.found())
+        self.assertEqual(run.tail_bytes(path, 8), b"target\r\n")
+
+    def test_hit_tail_accepts_signature_probe_lines_only_when_requested(self):
+        path = self.root / "monitor.log"
+        path.write_bytes(b"image-hit name=draw addr=0x1\nhit name=drawx n=1 t=1\n")
+        tail = run.MilestoneTail(path, "draw", hits=True)
+        self.assertFalse(tail.found())
+        with path.open("ab") as monitor:
+            monitor.write(b"hit name=draw n=1 t=2 icount=3\n")
+        self.assertFalse(run.MilestoneTail(path, "draw").found())
+        self.assertTrue(tail.found())
+
+    def test_stop_after_milestone_option_parses(self):
+        self.assertIn("--stop-after-milestone", Path(run.__file__).read_text(encoding="utf-8"))
+
+    def test_livelock_sampling_is_opt_in_and_read_only(self):
+        src = Path(run.__file__).read_text(encoding="utf-8")
+        self.assertIn("--livelock-interval", src)
+        self.assertIn("if args.livelock_interval > 0 else None", src)
+        self.assertIn("q.hmp('info registers -a')", src)
+        self.assertIn("livelock.jsonl", src)
+
+    def test_monitor_maxlines_is_forwarded_only_when_set(self):
+        src = Path(run.__file__).read_text(encoding="utf-8")
+        self.assertIn("--monitor-maxlines", src)
+        self.assertIn("if args.monitor_maxlines > 0:", src)
+        self.assertIn("',maxlines=%d' % args.monitor_maxlines", src)
+
 
 if __name__ == "__main__":
     unittest.main()

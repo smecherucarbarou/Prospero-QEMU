@@ -28,6 +28,7 @@ import unittest
 from pathlib import Path
 
 from prospero.run import Qmp
+from prospero.tests import remove_tempdir
 
 QEMU = os.environ.get('PROSPERO_QEMU')
 
@@ -209,7 +210,7 @@ class TestProsperoGpuDcn(unittest.TestCase):
                 self.proc.wait(timeout=5)
             self.proc = None
         if getattr(self, 'tmpdir', None) is not None:
-            self.tmpdir.cleanup()
+            remove_tempdir(self.tmpdir)
             self.tmpdir = None
 
     def _cfgr(self, bus, dev, fn, off):
@@ -381,6 +382,83 @@ class TestProsperoGpuDcn(unittest.TestCase):
         self.assertEqual((sw2, sh2), (w, h))
         self.assertEqual(tuple(pix2[(8 * sw2 + 8) * 3:(8 * sw2 + 8) * 3 + 3]), (0, 0, 255))
         self.assertEqual(tuple(pix2[(48 * sw2 + 8) * 3:(48 * sw2 + 8) * 3 + 3]), (255, 0, 0))
+
+    def test_3b_lower_planes_show_through_the_top_one(self):
+        """As in run 377: the menus on HUBP0 over a hidden plane over the application's,
+        which is smaller and stretched to the screen."""
+        def mpcc(m, top, bottom, control):
+            for at, value in ((0, top), (4, bottom), (8, 0), (12, control)):
+                self.qt.writel(GPU_BAR5 + MPCC_TOP_SEL_0 + m * 0x6c + at, value)
+
+        def plane(n, w, h, at, pixels):
+            self.qt.write_mem(FB_PA + at, struct.pack(f'<{w * h}I', *pixels))
+            base = GPU_BAR5 + n * 0x370
+            for reg, value in ((HUBP_SURF_CONFIG_0, 8), (HUBP_TILING_0, 0),
+                               (HUBP_VP_START_0, 0), (HUBP_VP_DIM_0, h << 16 | w),
+                               (HUBP_PITCH_0, w - 1), (HUBP_CNTL_0, 0), (HUBPRET_CONTROL_0, 0),
+                               (HUBP_PRI_ADDR_HI_0, FB_VM + at >> 32),
+                               (HUBP_PRI_ADDR_0, FB_VM + at & 0xffffffff)):
+                self.qt.writel(base + reg, value)
+
+        def picture(name):
+            w, _, pixels = self._dump(name)
+            return [tuple(pixels[(y * w + x) * 3:(y * w + x) * 3 + 3])
+                    for x, y in ((8, 8), (24, 8), (40, 8), (56, 8), (8, 56))]
+
+        self._program_scanout(64, 64, fmt=8)
+        # columns: clear, half clear, solid, clear but with a colour of its own
+        columns = (0x00000000, 0x80ff0000, 0xff00ff00, 0x00ffffff)
+        plane(0, 64, 64, 0, [columns[x // 16] for y in range(64) for x in range(64)])
+        plane(1, 32, 32, 0x100000,
+              [0xff0000ff if y < 16 else 0xff646464 for y in range(32) for x in range(32)])
+        plane(2, 64, 64, 0x200000, [0xffffffff] * 4096)
+        mpcc(0, 0, 2, 0xffff0413)
+        mpcc(2, 2, 1, 0xff000423)               # hidden: global alpha 0
+        mpcc(1, 1, 0xf, 0xffff0411)
+        self.assertEqual(picture('planes'), [(0, 0, 255), (128, 0, 127), (0, 255, 0),
+                                             (0, 0, 255), (100, 100, 100)])
+        mpcc(2, 2, 1, 0xffff0423)               # now opaque, it hides the lowest plane
+        self.assertEqual(picture('covered')[0], (255, 255, 255))
+        mpcc(0, 0, 0xf, 0xffff0411)             # not blended: the top plane alone
+        self.assertEqual(picture('alone')[:3], [(0, 0, 0), (255, 0, 0), (0, 255, 0)])
+
+    def test_3c_a_plane_cleared_through_its_dcc_keys(self):
+        """Run 378: the system cleared its menus in the DCC keys, over old black pixels."""
+        surface, keys, below = 0x100000, 0x200000, 0x300000
+        self._program_scanout(64, 64, fmt=8)
+        self.qt.write_mem(FB_PA + surface, struct.pack('<I', 0xff000000) * 0x4000)
+        # 8x8 pixels a key; in mode 27 pixel (8, 0) is at 0x100 and (0, 8) at 0x200,
+        # both before the pipe and bank bits, which are flipped by bits 3 to 6
+        self.qt.write_mem(FB_PA + keys, b'\xff' + b'\0' * 255)
+        self.qt.write_mem(FB_PA + below, struct.pack('<I', 0xff0000ff) * 4096)
+        for n, tiling, pitch, at in ((1, 0, 64, below), (0, 27, 128, surface)):
+            base = GPU_BAR5 + n * 0x370
+            for reg, value in ((HUBP_SURF_CONFIG_0, 8), (HUBP_TILING_0, tiling),
+                               (HUBP_VP_START_0, 0), (HUBP_VP_DIM_0, 64 << 16 | 64),
+                               (HUBP_PITCH_0, pitch - 1), (HUBP_CNTL_0, 0),
+                               (HUBPRET_CONTROL_0, 0), (0xeb68, 0 if n else 0x406),
+                               (HUBP_FLIP_CTL_0, 1 << 1),       # flips at once
+                               (0xeb4c, FB_VM + keys >> 32), (0xeb48, FB_VM + keys & 0xffffffff),
+                               (HUBP_PRI_ADDR_HI_0, FB_VM + at >> 32),
+                               (HUBP_PRI_ADDR_0, FB_VM + at & 0xffffffff)):
+                self.qt.writel(base + reg, value)
+        for m, values in ((0, (0, 1, 0, 0xffff0413)), (1, (1, 0xf, 0, 0xffff0411))):
+            for i, value in enumerate(values):
+                self.qt.writel(GPU_BAR5 + MPCC_TOP_SEL_0 + m * 0x6c + 4 * i, value)
+
+        def colours(name):
+            w, _, pixels = self._dump(name)
+            return [tuple(pixels[(y * w + x) * 3:(y * w + x) * 3 + 3])
+                    for x, y in ((0, 0), (7, 7), (8, 0), (0, 8), (60, 60))]
+
+        black, blue, white = (0, 0, 0), (0, 0, 255), (255, 255, 255)
+        self.assertEqual(colours('keys'), [black, black, blue, blue, blue])
+        self.qt.write_mem(FB_PA + keys, b'\xc0' * 256)             # cleared to opaque white
+        self.assertEqual(colours('white'), [white] * 5)
+        self.qt.write_mem(FB_PA + keys, b'\0' * 256)
+        self.qt.writel(GPU_BAR5 + 0xeb68, 0)                       # no DCC: the pixels
+        self.qt.writel(GPU_BAR5 + HUBP_PRI_ADDR_0, FB_VM + surface & 0xffffffff)
+        self.assertEqual(colours('pixels'), [black] * 5)
 
     def test_4_dpg_pattern_mode_and_disable_returns_black(self):
         w, h = 64, 64

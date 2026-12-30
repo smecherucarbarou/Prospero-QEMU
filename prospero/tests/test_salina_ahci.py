@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 from prospero.run import Qmp
+from prospero.tests import remove_tempdir
 from prospero.tests.test_titania_nvme import _QTest, _free_port
 
 
@@ -46,7 +47,11 @@ class TestSalinaAhci(unittest.TestCase):
     def _stop(proc):
         if proc.poll() is None:
             proc.terminate()
-            proc.wait(timeout=10)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
 
     @staticmethod
     def _cfgw(qt, bus, slot, function, offset, value):
@@ -68,7 +73,7 @@ class TestSalinaAhci(unittest.TestCase):
 
     def test_running_engines_and_identify_survive_migration(self):
         temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
+        self.addCleanup(remove_tempdir, temporary)
         work = Path(temporary.name)
         src, outgoing = self._launch(work, 'source')
         self._cfgw(src, 0, 1, 1, 0x18, 0x00404000)

@@ -7,6 +7,7 @@ software backend and PROSPERO_VK_DRAW_ASYNC=0 are the references.
 """
 import os
 import struct
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -25,7 +26,7 @@ class Base(vs.Base):
         with patch.dict(os.environ, PROSPERO_VK_DRAW_ASYNC=self.asynchronous):
             super().setUp()
 
-    def many(self):
+    def many(self, times=1):
         va, pa = ib.TestNestedIb.map_vmid2(self)
         self.qt.write_mem(pa + 0x3000, eng.pack(vs.VS))
         for at, channels in ((0x3100, 0x01000001), (0x3200, 0x01000100)):
@@ -40,7 +41,7 @@ class Base(vs.Base):
         words += ib.pkt3(0x69, [0x3b0, (SIZE - 1) << 14 | (SIZE - 1)])
         words += ib.pkt3(0x79, [0x242, 4])
         samples = 0
-        for n in range(DRAWS):              # each one is a row shorter
+        for n in [*range(DRAWS)] * times:   # each one is a row shorter
             words += ib.pkt3(0x69, [0x0c, 0, (SIZE - n) << 16 | SIZE])
             words += ib.pkt3(0x76, [8, (va + (0x3200 if n & 1 else 0x3100)) >> 8, 0, 0, 0])
             words += ib.pkt3(0x2d, [3, 2])
@@ -75,10 +76,30 @@ class TestDrawsWaited(Base):
 class TestDrawsAsync(TestDrawsWaited):
     asynchronous = '1'
 
+    def test_batches(self):
+        """Many draws of one submission count their samples, each its own."""
+        trace = tempfile.mktemp('.txt')
+        self.tearDown()
+        self.doCleanups()
+        self.addCleanup(lambda: os.path.exists(trace) and os.unlink(trace))
+        with patch.dict(os.environ, PROSPERO_GPU_FRAME_TRACE=trace,
+                        PROSPERO_GPU_FRAME_FLUSH='1'):
+            self.setUp()
+            self.many(times=4)
+        self.assertEqual(self.software_runs(), [])
+        kinds = []
+        with open(trace) as lines:
+            for p in map(str.split, lines):
+                if len(p) == 13 and p[4] == 'B':
+                    kinds.append(p[8])
+        self.assertEqual(kinds.count('draw'), 4 * DRAWS)
+        self.assertLess(kinds.count('submit'), DRAWS)
+
 
 def load_tests(_loader, _tests, _pattern):
     return unittest.TestSuite([c('test_many') for c in (
-        TestDrawsSoftware, TestDrawsWaited, TestDrawsAsync)])
+        TestDrawsSoftware, TestDrawsWaited, TestDrawsAsync)] +
+        [TestDrawsAsync('test_batches')])
 
 
 if __name__ == '__main__':

@@ -145,20 +145,92 @@ static void test_vs_ps_shared_raw_buffer(void)
     d.ps.buf[0].span = 0x4000;
 
     /* Exact same raw buffer shared between VS write and PS read is allowed. */
-    g_assert_null(check_vs_writes(&d));
+    g_assert_null(check_writes(&d));
 
     /* Partial overlap must still fail closed. */
     d.ps.buf[0].base = 0x100100;
-    g_assert_nonnull(check_vs_writes(&d));
+    g_assert_nonnull(check_writes(&d));
 
     /* Typed or raw_ptr overlap must still fail closed. */
     d.ps.buf[0].base = 0x100000;
     d.ps.spv.buffers[0].typed = true;
-    g_assert_nonnull(check_vs_writes(&d));
+    g_assert_nonnull(check_writes(&d));
 
     d.ps.spv.buffers[0].typed = false;
     d.ps.spv.buffers[0].raw_ptr = true;
-    g_assert_nonnull(check_vs_writes(&d));
+    g_assert_nonnull(check_writes(&d));
+
+    /* A buffer the PS writes is nothing else's, and needs the feature. */
+    d.ps.spv.buffers[0].raw_ptr = false;
+    d.vs.spv.buffers[0].written = false;
+    d.ps.spv.buffers[0].written = true;
+    g_assert_nonnull(check_writes(&d));
+    g_pvk.features[PVK_FEAT_FRAGMENT_STORES] = 1;
+    g_assert_nonnull(check_writes(&d));
+    d.vs.buf[0].base = 0x200000;
+    g_assert_null(check_writes(&d));
+}
+
+static unsigned destroyed_pipes;
+static uintptr_t last_pipe;
+
+static void destroy_test_pipe(VkDevice dev, VkPipeline pipe,
+#if PROSPERO_HAVE_OFFICIAL_VK_H
+                              const VkAllocationCallbacks *a)
+#else
+                              const void *a)
+#endif
+{
+    destroyed_pipes++;
+    last_pipe = (uintptr_t)pipe;
+}
+
+static void test_graphics_cache(void)
+{
+    PvkPipeKey key = { .vs_hash = 42 };
+
+    memset(&g_pvk, 0, sizeof(g_pvk));
+    g_pvk.ready = true;
+    g_pvk.destroy_pipeline = destroy_test_pipe;
+    for (unsigned i = 1; i <= PVK_MAX_PIPELINES; i++) {
+        key.constants[3] = i;
+        pipeline_keep(&key, (VkPipeline)(uintptr_t)i);
+    }
+    key.constants[3] = 1;
+    g_assert_cmpuint((uintptr_t)pipeline_find(&key), ==, 1);
+    key.constants[3] = PVK_MAX_PIPELINES + 1;
+    pipeline_keep(&key, (VkPipeline)(uintptr_t)(PVK_MAX_PIPELINES + 1));
+    g_assert_cmpuint(destroyed_pipes, ==, 1);
+    g_assert_cmpuint(last_pipe, ==, 2);
+    key.constants[3] = 1;
+    g_assert_cmpuint((uintptr_t)pipeline_find(&key), ==, 1);
+    key.constants[3] = 2;
+    g_assert_false(pipeline_find(&key));
+    key.constants[3] = 1;
+    pipeline_keep(&key, (VkPipeline)(uintptr_t)700);
+    g_assert_cmpuint(last_pipe, ==, 1);
+    g_assert_cmpuint(destroyed_pipes, ==, 2);
+    g_assert_cmpuint((uintptr_t)pipeline_find(&key), ==, 700);
+    g_assert_cmpuint(g_hash_table_size(g_pipe_index), ==, PVK_MAX_PIPELINES);
+}
+
+static void test_pipeline_jobs(void)
+{
+    PvkPipeJob *j = &g_pipe_jobs[0];
+    PvkPipeKey key = { .pass = PVK_UNUSED };
+    VkShaderModule vs = (VkShaderModule)(uintptr_t)1;
+    VkShaderModule ps = (VkShaderModule)(uintptr_t)2;
+    VkShaderModule gs = (VkShaderModule)(uintptr_t)3;
+
+    pipeline_job_fill(j, &key, vs, ps, gs);
+    g_assert_true(pvk_module_busy(vs));
+    qatomic_set(&j->state, JOB_BUILDING);
+    g_assert_true(pvk_module_busy(ps));
+    g_assert_true(pvk_module_busy(gs));
+    g_assert_false(pvk_module_busy((VkShaderModule)(uintptr_t)4));
+    qatomic_store_release(&j->state, JOB_DONE);
+    g_assert_false(pvk_module_busy(vs));
+    qatomic_set(&j->state, JOB_FREE);
 }
 
 int main(int argc, char **argv)
@@ -172,5 +244,7 @@ int main(int argc, char **argv)
                     test_color_format_10_11_11_float);
     g_test_add_func("/prospero/vk-loss/vs-ps-shared-raw-buffer",
                     test_vs_ps_shared_raw_buffer);
+    g_test_add_func("/prospero/vk-cache/graphics", test_graphics_cache);
+    g_test_add_func("/prospero/vk-cache/jobs", test_pipeline_jobs);
     return g_test_run();
 }

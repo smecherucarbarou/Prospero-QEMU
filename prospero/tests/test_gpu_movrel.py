@@ -45,7 +45,7 @@ class MovrelSoftware(cd.Base):
 
     def test_unknown_instruction(self):
         """The draw is skipped, the queue goes on."""
-        self.assertEqual(self.color(program(0, 0x50, 1, V)), cd.OLD * self.size)
+        self.assertEqual(self.color(program(0, 0x7f, 1, V)), cd.OLD * self.size)
         self.assertEqual(self.state()['cp']['blocked_queues'], 0)
         self.assertEqual(self.color(cd.PS), cd.RED * self.size)
 

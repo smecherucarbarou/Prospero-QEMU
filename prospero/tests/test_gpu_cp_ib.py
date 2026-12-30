@@ -180,6 +180,129 @@ class TestNestedIb(TestGpuCpIb):
         self.reg(0x2880 + 2, 7)
         return va, pa
 
+    @staticmethod
+    def ib_list_entry(pre, pre_size, body, body_size):
+        return ([0] * 4 + [pre, 0, pre_size, 0] + [0] * 4 +
+                [body, 0, body_size, 0] + [0, 0, 0xffffffff, 0])
+
+    def test_agc_ib_list_uses_separate_address_spaces(self):
+        # Two submissions share a VMID 0 descriptor ring. Only the child
+        # buffers and their writes are mapped in the selected VMID.
+        va, pa = self.map_vmid2()
+        table = [0, 10, 0, 0]
+        ring = []
+        for i in range(2):
+            off = i * 0x200
+            pre = write_data(va + 0x1000 + 8 * i, 10 * i + 1)
+            body = write_data(va + 0x1004 + 8 * i, 10 * i + 2)
+            self.qt.write_mem(pa + off, eng.pack(pre))
+            self.qt.write_mem(pa + off + 256, eng.pack(body))
+            table += self.ib_list_entry(va + off, len(pre), va + off + 256, len(body))
+            ring += indirect_buffer(IB, (2 << 24) | 0xa01fff)
+            ring += write_data(OUT + 4 * i, i + 1)
+        self.qt.write_mem(IB, eng.pack(table))
+        self.assertEqual(self.gfx_drain(ring), len(ring))
+        self.assertEqual(self.qt.read_mem(pa + 0x1000, 16), eng.pack([1, 2, 11, 12]))
+        self.assertEqual(self.qt.read_mem(IB, 8), eng.pack([10, 10]))
+        self.assertEqual(self.qt.read_mem(OUT, 8), eng.pack([1, 2]))
+
+    def test_agc_ib_list_wrap(self):
+        va, pa = self.map_vmid2()
+        capacity = 0x1fff
+        ring = []
+        # All four splits, and a record ending exactly at index zero.
+        for i in range(5):
+            base = IB + i * 0x20000
+            start = capacity - i - 1
+            offset = i * 512
+            self.qt.write_mem(pa + offset, eng.pack(write_data(va + 4096 + i * 8, 1)))
+            self.qt.write_mem(pa + offset + 256, eng.pack(write_data(va + 4100 + i * 8, 2)))
+            entry = self.ib_list_entry(va + offset, 5, va + offset + 256, 5)
+            self.qt.write_mem(base, eng.pack([start, 4 - i, 0, 0]))
+            for j in range(5):
+                slot = (start + j) % capacity
+                self.qt.write_mem(base + 16 * (1 + slot), eng.pack(entry[4*j:4*j+4]))
+            ring += indirect_buffer(base, 0x02a01fff)
+        ring += write_data(OUT, 1)
+        self.assertEqual(self.gfx_drain(ring), len(ring))
+        for i in range(5):
+            self.assertEqual(self.qt.read_mem(IB + i * 0x20000, 8), eng.pack([4 - i] * 2))
+        self.assertEqual(self.qt.read_mem(pa + 4096, 40), eng.pack([1, 2] * 5))
+
+    def test_agc_ib_list_wait_does_not_repeat_preamble_or_publish_early(self):
+        va, pa = self.map_vmid2()
+        pre = write_data(va + 0x1000, 1)
+        body = pkt3(0x3c, [0x13, va + 0x1008, 0, 7, 0xffffffff, 1])
+        body += write_data(va + 0x1004, 3)
+        self.qt.write_mem(pa, eng.pack(pre))
+        self.qt.write_mem(pa + 256, eng.pack(body))
+        table = [0, 5, 0, 0] + self.ib_list_entry(va, len(pre), va + 256, len(body))
+        self.qt.write_mem(IB, eng.pack(table))
+        self.gfx_submit(indirect_buffer(IB, 0x02a01fff) + write_data(OUT, 9))
+        if self.worker == '1':
+            self.wait_for(lambda: self.state()['cp']['waiting_queues'])
+        cp = self.state()['cp']
+        self.assertEqual(cp['waiting_queues'], 1)
+        self.assertEqual(cp['waits'], [dict(queue='gfx0.1.0', vmid=2, depth=1,
+                                            pc=va + 256, value=0, packet=body[:7])])
+        self.assertEqual(self.qt.read_mem(pa + 0x1000, 8), eng.pack([1, 0]))
+        self.assertEqual(self.qt.read_mem(IB, 4), bytes(4))
+        self.assertEqual(self.qt.read_mem(OUT, 4), bytes(4))
+        self.qt.write_mem(pa + 0x1000, eng.pack([2, 0, 7]))
+        self.qt.clock_step(1_000_000)
+        if self.worker == '1':
+            self.wait_for(lambda: self.qt.read_mem(OUT, 4) == eng.pack([9]))
+        self.assertEqual(self.qt.read_mem(pa + 0x1000, 8), eng.pack([2, 3]))
+        self.assertEqual(self.qt.read_mem(IB, 4), eng.pack([5]))
+        self.assertEqual(self.qt.read_mem(OUT, 4), eng.pack([9]))
+
+    def test_agc_ib_list_waits_for_guest_publication(self):
+        va, pa = self.map_vmid2()
+        self.qt.write_mem(pa, eng.pack(pkt3(0x10, [0])))
+        self.qt.write_mem(pa + 256, eng.pack(write_data(va + 0x1000, 7)))
+        self.gfx_submit(indirect_buffer(IB, 0x02a01fff) + write_data(OUT, 9))
+        if self.worker == '1':
+            self.wait_for(lambda: self.state()['cp']['waiting_queues'])
+        self.assertEqual(self.state()['cp']['waiting_queues'], 1)
+        self.assertEqual(self.reg(HQD_CSMD_RPTR), 0)
+        self.assertEqual(self.qt.read_mem(OUT, 4), bytes(4))
+        entry = self.ib_list_entry(va, 2, va + 256, 5)
+        self.qt.write_mem(IB + 16, eng.pack(entry))
+        self.qt.write_mem(IB + 4, eng.pack([5]))
+        self.qt.clock_step(1_000_000)
+        if self.worker == '1':
+            self.wait_for(lambda: self.qt.read_mem(OUT, 4) == eng.pack([9]))
+        self.assertEqual(self.qt.read_mem(pa + 0x1000, 4), eng.pack([7]))
+        self.assertEqual(self.qt.read_mem(IB, 4), eng.pack([5]))
+        self.assertEqual(self.qt.read_mem(OUT, 4), eng.pack([9]))
+
+    def test_agc_ib_list_rejects_bad_terminator_before_preamble(self):
+        va, pa = self.map_vmid2()
+        self.qt.write_mem(pa, eng.pack(write_data(va + 0x1000, 7)))
+        table = [0, 5, 0, 0] + self.ib_list_entry(va, 5, va, 5)
+        table[-2] = 0
+        self.qt.write_mem(IB, eng.pack(table))
+        self.gfx_submit(indirect_buffer(IB, 0x02a01fff) + write_data(OUT, 9))
+        if self.worker == '1':
+            self.wait_for(lambda: self.state()['cp']['blocked_queues'])
+        self.assertEqual(self.state()['cp']['blocked_queues'], 1)
+        self.assertEqual(self.qt.read_mem(pa + 0x1000, 4), bytes(4))
+        self.assertEqual(self.qt.read_mem(IB, 4), bytes(4))
+        self.assertEqual(self.qt.read_mem(OUT, 4), bytes(4))
+
+    def test_agc_ib_list_unmapped_child_cannot_use_ring_mapping(self):
+        va, pa = self.map_vmid2()
+        self.qt.write_mem(pa, eng.pack(pkt3(0x10, [0])))
+        self.qt.write_mem(IB + 256, eng.pack(write_data(OUT, 1)))
+        table = [0, 5, 0, 0] + self.ib_list_entry(va, 2, IB + 256, 5)
+        self.qt.write_mem(IB, eng.pack(table))
+        self.gfx_submit(indirect_buffer(IB, 0x02a01fff) + write_data(OUT + 4, 9))
+        if self.worker == '1':
+            self.wait_for(lambda: self.state()['cp']['blocked_queues'])
+        self.assertEqual(self.state()['cp']['blocked_queues'], 1)
+        self.assertEqual(self.qt.read_mem(IB, 4), bytes(4))
+        self.assertEqual(self.qt.read_mem(OUT, 8), bytes(8))
+
     def test_agc_nested_vmid(self):
         va, pa = self.map_vmid2()
         child = pkt3(0x2d, [0, 2]) + write_data(va + 0x2000, 0xfeed)

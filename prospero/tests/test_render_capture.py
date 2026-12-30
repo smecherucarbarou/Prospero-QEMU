@@ -14,10 +14,11 @@ class TestRenderCapture(unittest.TestCase):
         indices = words(*range(16384))
         full = untile_sw27(indices, 128, 128, 128)
         self.assertEqual(sorted(struct.unpack('<16384I', full)), list(range(16384)))
-        self.assertEqual(full[:16], words(0, 1, 4, 5))
+        self.assertEqual(full[:20], words(0, 1, 2, 3, 32))
+        self.assertEqual(full[512:516], words(4))
         raw = indices + bytes(65536) * 2 + b'\x77' * (3 * 65536)
         image = untile_sw27(raw, 1, 129, 257, pbx=0x5a)
-        self.assertEqual(image[:4], words(0x5a << 6))
+        self.assertEqual(image[:4], words(0x4a << 6))
         self.assertEqual(image[-4:], b'\x77' * 4)
         with self.assertRaises(ValueError):
             untile_sw27(indices[:-4], 128, 128, 128)

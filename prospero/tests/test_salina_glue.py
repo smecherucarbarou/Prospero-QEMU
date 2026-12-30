@@ -17,7 +17,7 @@ from prospero.tests.test_salina_ahci import TestSalinaAhci
 
 FLASH, EMC, SHARED = 0xf2000000, 0xf2400000, 0xf2800000
 DOORBELL, STATUS = EMC + 0x108004, EMC + 0x108014
-MDIO = 0xc2800000
+MDIO = 0xf2c00000
 RAM = 0x100000
 HOLD_MS = 200                      # power button, instead of the default 7 s
 
@@ -44,9 +44,11 @@ class TestSalinaGlue(unittest.TestCase):
         self.content = bytes((i * 7 + 1) & 255 for i in range(1 << 16))
         flash = work / 'flash.raw'
         flash.write_bytes(self.content)
+        self.guest_log = work / 'guest.log'
         with mock.patch.dict(os.environ, PROSPERO_POWER_HOLD_MS=str(HOLD_MS)):
             self.qt, self.qmp = self._launch(
-                work, 'glue', '-drive', f'if=none,id=salina-sflash,format=raw,readonly=on,file={flash}')
+                work, 'glue', '-d', 'guest_errors', '-D', str(self.guest_log),
+                '-drive', f'if=none,id=salina-sflash,format=raw,readonly=on,file={flash}')
         self.pci_setup()
 
     def pci_setup(self):
@@ -74,6 +76,17 @@ class TestSalinaGlue(unittest.TestCase):
         self.assertEqual(self.flash_command(0x9f, 3), b'\xef\x40\x20')
         self.assertEqual(self.flash_command(0x05, 1), b'\0')
         self.assertEqual(self.flash_command(0x03, 16, 0x1234), self.content[0x1234:0x1244])
+
+    def test_flash_command_read_failure_is_logged_and_recovers(self):
+        for opcode in (0x03, 0x0b):
+            with self.subTest(opcode=opcode):
+                self.assertEqual(self.flash_command(opcode, 4, len(self.content)), b'\xff' * 4)
+                self.assertEqual(self.flash_command(opcode, 4, 0), self.content[:4])
+        errors = [line for line in self.guest_log.read_text().splitlines()
+                  if 'prospero-sflash: command read failed' in line]
+        self.assertEqual(len(errors), 2)
+        for opcode, line in zip((0x03, 0x0b), errors):
+            self.assertIn(f'op=0x{opcode:02x} flash=0x00010000 bytes=4 err=-', line)
 
     def flash_dma(self, source, size):
         self.qt.writel(FLASH + 0x81c, source)
@@ -179,9 +192,14 @@ class TestSalinaGlue(unittest.TestCase):
         self.assertEqual(self.qt.readl(SHARED + 0x7f4), 1)
 
     def test_network_management_register_completes_without_a_link(self):
-        self.qt.writel(MDIO, 0x00010120)
-        self.assertEqual(self.qt.readl(MDIO), 0x8000)            # done, data 0
-        self.assertEqual(self.qt.readl(MDIO + 4), 0)
+        self._cfgw(self.qt, 0x40, 0, 2, 0x10, MDIO)              # Ethernet, BAR0
+        self._cfgw(self.qt, 0x40, 0, 2, 0x04, 0x0007)
+        for command in (0x00a21e20, 0x00001ee0):                 # register 1e.a2
+            self.qt.writel(MDIO, 0x8000)
+            self.qt.writel(MDIO, command)
+            self.assertTrue(self.qt.readl(MDIO) & 0x8000)        # done
+        self.assertEqual(self.qt.readl(MDIO) >> 16, 0)           # no cable
+        self.assertEqual(self.qt.readl(MDIO + 4) & 1, 0)         # no link
 
 
 if __name__ == '__main__':

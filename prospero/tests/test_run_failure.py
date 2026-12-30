@@ -28,7 +28,6 @@ class TestRunFailure(unittest.TestCase):
                     patch.object(run, 'Qmp', side_effect=lambda port: qmp(port, timeout=0.1)), \
                     patch.dict(run.os.environ), contextlib.redirect_stdout(io.StringIO()):
                 result = run.main(['--qemu', sys.executable, '--milestones', str(points),
-                                   '--kernel', str(points),
                                    '--out', str(root / 'run'), '--uart-archive='])
             summary = json.loads((root / 'run/summary.json').read_text())
             self.assertEqual(result, 1)

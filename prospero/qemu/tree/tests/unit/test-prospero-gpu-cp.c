@@ -49,9 +49,31 @@ static void test_surface_tiling_morton(void)
     g_assert_cmpuint(d01, ==, 16);
     g_assert_cmpuint(d40, ==, 128);
 
-    /* 64KB Z-order (_Z, sw_mode=8): y-bit before x-bit */
-    g_assert_cmpuint(prospero_surf_pixel_offset(0, 1, 128, 4, 8), ==, 4);
-    g_assert_cmpuint(prospero_surf_pixel_offset(1, 0, 128, 4, 8), ==, 8);
+    /* 64KB Z-order (_Z, sw_mode=8): x-bit before y-bit (AddrLib) */
+    g_assert_cmpuint(prospero_surf_pixel_offset(1, 0, 128, 4, 8), ==, 4);
+    g_assert_cmpuint(prospero_surf_pixel_offset(0, 1, 128, 4, 8), ==, 8);
+
+    /* No mode puts two elements of a tile in one place. */
+    for (uint32_t mode = 1; mode < 32u; mode++) {
+        for (uint32_t cpp = 1; cpp <= 16u; cpp *= 2u) {
+            uint32_t w, h, bytes, x, y;
+            g_autofree uint8_t *seen = NULL;
+
+            prospero_surf_tile_dims(cpp, mode, &w, &h, &bytes);
+            seen = g_new0(uint8_t, bytes);
+            for (y = 0; y < h; y++) {
+                for (x = 0; x < w; x++) {
+                    uint64_t off = prospero_surf_pixel_offset_pbx(
+                        x, y, w, cpp, mode, 0x45);
+
+                    g_assert_cmpuint(off % cpp, ==, 0);
+                    g_assert_cmpuint(off, <, bytes);
+                    g_assert_cmpuint(seen[off], ==, 0);
+                    seen[off] = 1;
+                }
+            }
+        }
+    }
 
     /* 64KB pipe/bank XOR (_X, sw_mode=25) with explicit pipeBankXor */
     uint64_t x0 = prospero_surf_pixel_offset_pbx(0, 0, 256, 4, 25, 0x00);
@@ -202,6 +224,47 @@ static uint32_t pm4_hdr(uint32_t op, uint32_t nwords)
     return (3u << 30) | (((nwords - 2u) & 0x3fffu) << 16) | ((op & 0xffu) << 8);
 }
 
+static void test_cp_pending_filter(void)
+{
+    static ProsperoPhysRun run[PROSPERO_PENDING_MAX];
+    int round, n, i, k, hits = 0, asked = 0;
+
+    for (round = 0; round < 40; round++) {
+        n = round ? g_random_int_range(0, PROSPERO_PENDING_MAX + 1) : 0;
+        for (i = 0; i < n; i++) {
+            uint64_t at = (uint64_t)g_random_int_range(0, 0x100000) << 14;
+            uint32_t shift = g_random_int_range(0, 27);
+
+            run[i].lo = at + g_random_int_range(0, 4096);
+            /* Also none, and more than the filter tells apart. */
+            run[i].hi = run[i].lo + (g_random_int() >> shift) *
+                        (g_random_int_range(0, 200) ? 1ull : 16ull);
+        }
+        prospero_gpu_pending_set(run, n);
+        for (k = 0; k < 2000; k++) {
+            uint64_t pa = (uint64_t)g_random_int_range(0, 0x100000) << 14;
+            uint64_t len = 1u + (g_random_int() >> g_random_int_range(0, 32));
+            bool want = false;
+
+            if (n && k % 2) {           /* next to the end of one */
+                pa = run[k % n].hi - 1u + k % 3u;
+                len = 1u + k % 5u;
+            }
+            for (i = 0; i < n; i++) {
+                want |= pa < run[i].hi && run[i].lo < pa + len &&
+                        run[i].lo < run[i].hi;
+            }
+            g_assert_cmpint(prospero_gpu_pending_hit(pa, len), ==, want);
+            hits += want;
+            asked++;
+        }
+    }
+    g_assert_cmpint(hits, >, 100);
+    g_assert_cmpint(hits, <, asked - 100);
+    prospero_gpu_pending_set(NULL, 0);
+    g_assert_false(prospero_gpu_pending_hit(0, UINT64_MAX));
+}
+
 static void test_cp_packet_keeps_targets(void)
 {
     /* WRITE_DATA dst_sel=0 to UCONFIG debug marker 0xc343 keeps targets */
@@ -227,6 +290,14 @@ static void test_cp_packet_keeps_targets(void)
     g_assert_false(prospero_cp_packet_keeps_targets(wd_vgt, 5));
     g_assert_false(prospero_cp_packet_keeps_targets(wd_me, 5));
     g_assert_false(prospero_cp_packet_keeps_targets(wd_span, 6));
+
+    /* EVENT_WRITE: which counters to use, but not what stores or flushes */
+    uint32_t ev_control[] = { pm4_hdr(0x46u, 4), 0x138u, 0x1000u, 0 };
+    uint32_t ev_dump[] = { pm4_hdr(0x46u, 4), 0x139u, 0x1000u, 0 };
+    uint32_t ev_zpass[] = { pm4_hdr(0x46u, 4), 0x115u, 0x1000u, 0 };
+    g_assert_true(prospero_cp_packet_keeps_targets(ev_control, 4));
+    g_assert_false(prospero_cp_packet_keeps_targets(ev_dump, 4));
+    g_assert_false(prospero_cp_packet_keeps_targets(ev_zpass, 4));
 
     /* WRITE_DATA dst_sel=2 (TC_L2 mem) and dst_sel=5 (mem) must flush */
     uint32_t wd_l2[] = { pm4_hdr(0x37u, 5), 0x06010200u, 0x1000u, 0, 1 };
@@ -262,10 +333,12 @@ static void test_cp_packet_keeps_buffers(void)
     const uint32_t keep_ops[] = {
         0x10u, 0x69u, 0x76u, 0x2du,         /* NOP, set regs, draw */
         0x15u, 0x16u, 0x43u, 0x58u, 0x3cu, 0x93u,
+        0x22u, 0x24u, 0x25u, 0x2cu, 0x38u,  /* read their own arguments */
+        0x75u,                              /* pipe lock */
     };
     /* Memory and signalling packets. */
     const uint32_t store_ops[] = {
-        0x22u, 0x40u, 0x47u, 0x48u, 0x49u, 0x50u, 0x1eu,
+        0x40u, 0x47u, 0x48u, 0x49u, 0x50u, 0x1eu,
     };
     uint32_t wd_marker[] = { pm4_hdr(0x37u, 5), 0x06010000u, 0xc343u, 0, 1 };
     uint32_t wd_mem[] = { pm4_hdr(0x37u, 5), 0x00000500u, 0x1000u, 0, 1 };
@@ -285,6 +358,48 @@ static void test_cp_packet_keeps_buffers(void)
     g_assert_true(prospero_cp_packet_keeps_buffers(ev, 2));
     g_assert_false(prospero_cp_packet_keeps_buffers(ev, 4));
     g_assert_false(prospero_cp_packet_keeps_buffers(ev, 0));
+}
+
+static void test_cp_packet_small_write(void)
+{
+    uint32_t wd[4 + 65] = { pm4_hdr(0x37u, 6), 0x00100200u, 0x1002u, 0x20u,
+                            7, 8 };
+    uint32_t dma[] = { pm4_hdr(0x50u, 7), 0xc0300000u, 0x55u, 0,
+                       0x2000u, 0x20u, 12u };
+    ProsperoGpuSignal sig = { 0 };
+
+    g_assert_true(prospero_cp_packet_small_write(wd, 6, &sig));
+    g_assert_cmphex(sig.addr, ==, 0x2000001000ull);
+    g_assert_cmpuint(sig.data_sel, ==, PROSPERO_SIGNAL_DATA);
+    g_assert_cmpuint(prospero_gpu_signal_bytes(&sig), ==, 8);
+    g_assert_cmpuint(sig.data[0], ==, 7);
+    g_assert_cmpuint(sig.data[1], ==, 8);
+    g_assert_true(prospero_cp_packet_small_write(wd, 4 + 64, &sig));
+    g_assert_false(prospero_cp_packet_small_write(wd, 4 + 65, &sig));
+    g_assert_false(prospero_cp_packet_small_write(wd, 4, &sig));
+    wd[0] |= 1u;                                    /* predicated */
+    g_assert_false(prospero_cp_packet_small_write(wd, 6, &sig));
+    wd[0] &= ~1u;
+    wd[1] = 0x00108200u;                            /* one address for all */
+    g_assert_false(prospero_cp_packet_small_write(wd, 6, &sig));
+    wd[1] = 0x00100000u;                            /* a register */
+    g_assert_false(prospero_cp_packet_small_write(wd, 6, &sig));
+
+    g_assert_true(prospero_cp_packet_small_write(dma, 7, &sig));
+    g_assert_cmphex(sig.addr, ==, 0x2000002000ull);
+    g_assert_cmpuint(sig.ndata, ==, 3);
+    g_assert_cmpuint(sig.data[2], ==, 0x55);
+    dma[6] = 13u;                                   /* part of a dword */
+    g_assert_false(prospero_cp_packet_small_write(dma, 7, &sig));
+    dma[6] = 260u;
+    g_assert_false(prospero_cp_packet_small_write(dma, 7, &sig));
+    dma[6] = 12u | BIT(27);                         /* registers */
+    g_assert_false(prospero_cp_packet_small_write(dma, 7, &sig));
+    dma[6] = 12u;
+    dma[1] = 0x80100000u;                           /* GDS */
+    g_assert_false(prospero_cp_packet_small_write(dma, 7, &sig));
+    dma[1] = 0x00300000u;                           /* a copy */
+    g_assert_false(prospero_cp_packet_small_write(dma, 7, &sig));
 }
 
 /*
@@ -434,7 +549,21 @@ static bool leaf_sync(MemoryRegion *mr, hwaddr xlat, hwaddr gpa, uint64_t len,
     return true;
 }
 
-static const ProsperoDirtyOps leaf_dirty_ops = { .sync = leaf_sync };
+static bool leaf_exact;
+static unsigned leaf_exact_asked;
+
+static bool leaf_set_exact(bool on)
+{
+    bool was = leaf_exact;
+
+    leaf_exact_asked += on;
+    leaf_exact = on;
+    return was;
+}
+
+static const ProsperoDirtyOps leaf_dirty_ops = {
+    .sync = leaf_sync, .exact = leaf_set_exact,
+};
 
 /* Mark the physical page behind VA offset `off` as written. */
 static void leaf_write(uint32_t off)
@@ -474,6 +603,14 @@ static void test_cp_mem_written(void)
     g_assert_cmpint(prospero_cp_mem_written(e->cp, LEAF_VMID, va, len, &w,
                                             map), ==, 0);
     g_assert_true(bitmap_empty(map, npages));
+    /* It asks for every write until now, and leaves that as it was. */
+    g_assert_cmpuint(leaf_exact_asked, >, 0);
+    g_assert_false(leaf_exact);
+    leaf_exact = true;
+    g_assert_cmpint(prospero_cp_mem_written(e->cp, LEAF_VMID, va, len, &w,
+                                            map), ==, 0);
+    g_assert_true(leaf_exact);
+    leaf_exact = false;
     /* Pages of the same leaves outside the range do not count. */
     leaf_write(first - 0x1000);
     leaf_write((start + len + 0xfff) & ~4095u);
@@ -744,6 +881,8 @@ int main(int argc, char **argv)
                     test_cp_scissor_and_vertex_stage);
     g_test_add_func("/prospero/gpu/vk_backend_selection",
                     test_vk_backend_selection);
+    g_test_add_func("/prospero/gpu-cp/pending-filter",
+                    test_cp_pending_filter);
     g_test_add_func("/prospero/gpu/cp_packet_keeps_targets",
                     test_cp_packet_keeps_targets);
     g_test_add_func("/prospero/gpu/cp_mem_page_table_leaves",
@@ -754,5 +893,7 @@ int main(int argc, char **argv)
     g_test_add_func("/prospero/gpu/cp_phys_merge", test_cp_phys_merge);
     g_test_add_func("/prospero/gpu/cp_packet_keeps_buffers",
                     test_cp_packet_keeps_buffers);
+    g_test_add_func("/prospero/gpu/cp_packet_small_write",
+                    test_cp_packet_small_write);
     return g_test_run();
 }

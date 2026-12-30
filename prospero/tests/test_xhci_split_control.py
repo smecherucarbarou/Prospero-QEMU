@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Focused qtest regression suite for split xHCI control-stage TDs.
 
 Exercises QEMU's hcd-xhci (with 0016-xhci-split-control-td.patch) directly via

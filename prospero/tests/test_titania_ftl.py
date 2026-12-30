@@ -15,7 +15,7 @@ import tempfile
 import unittest
 
 from prospero import savestate
-from prospero.tests import test_titania_nvme as nvme
+from prospero.tests import remove_tempdir, test_titania_nvme as nvme
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -28,7 +28,7 @@ class TitaniaFtlTests(unittest.TestCase):
 
     def provision(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='titania-native-ftl-')
-        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(remove_tempdir, self.tmp)
         self.root = Path(self.tmp.name)
         self.medium = self.root / 'media'
         subprocess.run([sys.executable, str(ROOT / 'scripts/provision-titania-ftl.py'),

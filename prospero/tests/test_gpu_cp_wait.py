@@ -227,8 +227,11 @@ int main(int argc, char **argv)
 
 class TestCpWait(unittest.TestCase):
     def test_wait_retires_before_mec_dispatch(self):
-        if not (ROOT / 'build/prospero-qemu/out/compile_commands.json').is_file():
-            self.skipTest('QEMU build compile_commands.json not present')
+        out = ROOT / 'build/prospero-qemu/out'
+        if not (out / 'compile_commands.json').is_file() or not (
+                (out / 'qemu-system-x86_64.exe').is_file() or
+                (out / 'qemu-system-x86_64').is_file()):
+            self.skipTest('built QEMU binary and compile_commands.json not present')
         spec = importlib.util.spec_from_file_location(
             'cp_unit_runner', ROOT / 'scripts/run-unit-tests.py')
         runner = importlib.util.module_from_spec(spec)

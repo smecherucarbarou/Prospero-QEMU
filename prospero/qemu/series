@@ -40,3 +40,9 @@ prospero/qemu/patches/0038-whpx-exit-stats.patch
 prospero/qemu/patches/0039-whpx-apic-fewer-bql-and-exits.patch
 prospero/qemu/patches/0040-whpx-guest-profiler.patch
 prospero/qemu/patches/0041-whpx-apic-in-hypervisor.patch
+prospero/qemu/patches/0042-whpx-hold-guest-for-host-stalls.patch
+prospero/qemu/patches/0043-whpx-cheaper-interrupts-and-exits.patch
+prospero/qemu/patches/0044-xhci-event-for-every-ioc-trb.patch
+prospero/qemu/patches/0045-x86-bapm-cac-weight-msrs.patch
+prospero/qemu/patches/0046-win32-ram-in-parts.patch
+prospero/qemu/patches/0047-ram-kept-elsewhere.patch

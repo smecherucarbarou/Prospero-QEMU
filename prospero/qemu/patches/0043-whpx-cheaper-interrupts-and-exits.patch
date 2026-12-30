@@ -1,0 +1,375 @@
+From: Prospero
+Subject: [PATCH] whpx, ui: less host time for each interrupt, system call and frame
+
+- MSIs to physical destination 0xff (the 13.20 kernel's xHCI, SBL, flash and
+  eMMC interrupts) go to one CPU, not to every CPU.
+- The save of the MSRs c0000110..117 at interrupt and system call entry finds
+  the stack by reading the page tables: 2.8 us instead of 11.6 us.
+- An MMIO read into a register sets it and RIP with one hypervisor call.
+- PROSPERO_EXIT_STATS also shows the time in QEMU for each kind of exit, and
+  which interrupt entries ran.
+- The SDL 2D window draws without the BQL, and so does the write that sends an
+  MSI: it only calls the hypervisor.
+
+--- a/include/system/whpx-common.h
++++ b/include/system/whpx-common.h
+@@ -14,6 +14,8 @@
+     uint64_t pbp_step_gpa;
+     bool in_guest;          /* between whpx_guest_enter and _leave */
+     bool fast_reentry;      /* last exit touched no interrupt/APIC state */
++    int stat_slot;          /* whpx_exit_stats: 1 + slot of this exit, or 0 */
++    int64_t stat_start;
+     /* Must be the last field as it may have a tail */
+     WHV_RUN_VP_EXIT_CONTEXT exit_ctx;
+ };
+--- a/include/ui/console.h
++++ b/include/ui/console.h
+@@ -313,6 +313,17 @@
+ int dpy_set_ui_info(QemuConsole *con, QemuUIInfo *info, bool delay);
+ 
+ void dpy_gfx_update(QemuConsole *con, int x, int y, int w, int h);
++
++/*
++ * What a window does with a finished picture takes ms and needs no BQL: only
++ * the main thread replaces surfaces. `hold` keeps it (to compare).
++ */
++typedef struct DisplayPresentStats {
++    bool hold;
++    uint32_t count;
++    int64_t us;
++} DisplayPresentStats;
++extern DisplayPresentStats dpy_present;
+ void dpy_gfx_update_full(QemuConsole *con);
+ void dpy_gfx_replace_surface(QemuConsole *con,
+                              DisplaySurface *surface);
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -1451,6 +1451,21 @@
+     if (d.map == 0 && d.op == 0x8b && !write) {               /* mov r, m */
+         address_space_read(&address_space_memory, ctx->Gpa,
+                            MEMTXATTRS_UNSPECIFIED, &v, sz);
++        if (sz != 2) {
++            /* The clock is read this way 70000 times per second: one call. */
++            WHV_REGISTER_NAME names[2] = {
++                WHvX64RegisterRip, (WHV_REGISTER_NAME)(WHvX64RegisterRax + d.reg)
++            };
++            WHV_REGISTER_VALUE values[2] = {};
++
++            values[0].Reg64 = exit_ctx->VpContext.Rip + len;
++            values[1].Reg64 = v;
++            if (SUCCEEDED(whp_dispatch.WHvSetVirtualProcessorRegisters(
++                    whpx_global.partition, cpu->cpu_index, names, 2, values))) {
++                qatomic_inc(&whpx_global.stat_mmio_mov);
++                return 1;
++            }
++        }
+         whpx_gpr_put(cpu, d.reg, sz, v);
+     } else if (d.map == 1 && (d.op == 0xb6 || d.op == 0xb7) && !write) {
+         unsigned msz = d.op == 0xb6 ? 1 : 2;                  /* movzx */
+@@ -3472,6 +3487,38 @@
+     return (uint8_t *)memory_region_get_ram_ptr(mr) + xlat;
+ }
+ 
++/*
++ * The guest-physical address of a kernel stack address the CPU has just
++ * written near, by reading the page tables (4 levels) here: WHvTranslateGva
++ * takes 10 us. False unless every level is present and writable and the page
++ * is already marked dirty, so that no table has to change.
++ */
++static bool whpx_walk_stack(uint64_t cr3, uint64_t gva, hwaddr *gpa)
++{
++    uint64_t entry = cr3;
++
++    for (int shift = 39; shift >= 12; shift -= 9) {
++        MemTxResult res;
++
++        entry = address_space_ldq_le(&address_space_memory,
++                                     (entry & 0xffffffffff000ull) +
++                                     ((gva >> shift) & 0x1ff) * 8,
++                                     MEMTXATTRS_UNSPECIFIED, &res);
++        if (res != MEMTX_OK ||
++            (entry & (PG_PRESENT_MASK | PG_RW_MASK | PG_ACCESSED_MASK)) !=
++            (PG_PRESENT_MASK | PG_RW_MASK | PG_ACCESSED_MASK)) {
++            return false;
++        }
++        if (shift == 12 || (shift < 39 && (entry & PG_PSE_MASK))) {
++            uint64_t in_page = (1ull << shift) - 1;
++
++            *gpa = (entry & 0xffffffffff000ull & ~in_page) | (gva & in_page);
++            return entry & PG_DIRTY_MASK;
++        }
++    }
++    return false;
++}
++
+ static bool whpx_fold_sony_reads(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *ctx)
+ {
+     static struct {
+@@ -3487,10 +3534,14 @@
+     unsigned h = (rip >> 5) & 0xff;
+     const uint8_t *code;
+     uint8_t save[SONY_FOLD_READS * 8];
+-    WHV_REGISTER_VALUE rsp;
++    static const WHV_REGISTER_NAME stack[3] = {
++        WHvX64RegisterRsp, WHvX64RegisterCr3, WHvX64RegisterCr4
++    };
++    WHV_REGISTER_VALUE rsp[3] = {};
+     WHV_REGISTER_NAME names[4] = { WHvX64RegisterRip, WHvX64RegisterRax,
+                                    WHvX64RegisterRdx, WHvX64RegisterRcx };
+     WHV_REGISTER_VALUE values[4] = {};
++    uint64_t to;
+     hwaddr gpa;
+ 
+     if (on < 0) {
+@@ -3541,8 +3592,15 @@
+     if (memcmp(code, want, sizeof(want))) {
+         return false;
+     }
+-    whpx_get_reg(cpu, WHvX64RegisterRsp, &rsp);
+-    if (!whpx_gva_to_ram(cpu, rsp.Reg64 + 0xa0, sizeof(save),
++    if (FAILED(whp_dispatch.WHvGetVirtualProcessorRegisters(
++            whpx_global.partition, cpu->cpu_index, stack, 3, rsp))) {
++        return false;
++    }
++    to = rsp[0].Reg64 + 0xa0;
++    if (((to & 0xfff) > 0x1000 - sizeof(save) ||
++         (rsp[2].Reg64 & CR4_LA57_MASK) ||
++         !whpx_walk_stack(rsp[1].Reg64, to, &gpa)) &&
++        !whpx_gva_to_ram(cpu, to, sizeof(save),
+                          WHvTranslateGvaFlagValidateWrite |
+                          WHvTranslateGvaFlagSetPageTableBits, &gpa)) {
+         return false;
+@@ -4188,7 +4246,7 @@
+ #define EXIT_STAT_SLOTS 16384u
+ 
+ static struct {
+-    uint64_t key, n, last;
++    uint64_t key, n, last, ns, last_ns;     /* ns: in QEMU for these exits */
+ } exit_stat[EXIT_STAT_SLOTS];
+ static int64_t exit_stat_next;
+ 
+@@ -4196,19 +4254,27 @@
+ {
+     static int64_t before;
+     double secs = before ? (now - before) / 1e9 : 5.0;
+-    uint64_t total = 0;
++    uint64_t total = 0, total_ns = 0;
+     g_autofree uint64_t *delta = g_new(uint64_t, EXIT_STAT_SLOTS);
++    g_autofree uint64_t *ns = g_new(uint64_t, EXIT_STAT_SLOTS);
+     g_autoptr(GString) out = g_string_new(NULL);
++    g_autoptr(GString) irq = g_string_new(NULL);
+ 
+     before = now;
+     for (unsigned i = 0; i < EXIT_STAT_SLOTS; i++) {
+         uint64_t n = qatomic_read(&exit_stat[i].n);
++        uint64_t t = qatomic_read(&exit_stat[i].ns);
+ 
+         delta[i] = n - exit_stat[i].last;
++        ns[i] = t - exit_stat[i].last_ns;
+         exit_stat[i].last = n;
+-        total += delta[i];
++        exit_stat[i].last_ns = t;
++        if ((exit_stat[i].key >> 56) != 4) {
++            total += delta[i];
++            total_ns += ns[i];
++        }
+     }
+-    for (unsigned k = 0; k < 24u; k++) {
++    for (unsigned k = 0; k < 48u; k++) {
+         unsigned best = 0;
+         uint64_t key;
+ 
+@@ -4221,13 +4287,49 @@
+             break;
+         }
+         key = exit_stat[best].key;
+-        g_string_append_printf(out, " %s%s:%" PRIx64 "=%.0f",
+-            (key >> 56) == 1 ? "mmio" : (key >> 56) == 2 ? "msr" : "exit",
+-            (key >> 56) > 2 ? "" : (key >> 55) & 1 ? "W" : "R",
+-            key & MAKE_64BIT_MASK(0, 55), delta[best] / secs);
++        if ((key >> 56) == 4) {
++            g_string_append_printf(irq, " %08x=%.0f", (uint32_t)key,
++                                   delta[best] / secs);
++        } else {
++            g_string_append_printf(out, " %s%s:%" PRIx64 "=%.0f/%.1fus",
++                (key >> 56) == 1 ? "mmio" : (key >> 56) == 2 ? "msr" : "exit",
++                (key >> 56) > 2 ? "" : (key >> 55) & 1 ? "W" : "R",
++                key & MAKE_64BIT_MASK(0, 55), delta[best] / secs,
++                ns[best] / 1000.0 / delta[best]);
++        }
+         delta[best] = 0;
+     }
+-    qemu_log("prospero-exits: %.0f/s%s\n", total / secs, out->str);
++    qemu_log("prospero-exits: %.0f/s, %.0f ms/s in QEMU%s\n", total / secs,
++             total_ns / 1e6 / secs, out->str);
++    qemu_log("prospero-irqs:%s\n", irq->str);
++}
++
++static int exit_stat_slot(uint64_t key)
++{
++    for (unsigned i = (key * 0x9e3779b97f4a7c15ull) >> 50, k = 0; k < 32u;
++         k++, i = (i + 1) % EXIT_STAT_SLOTS) {
++        uint64_t old = qatomic_read(&exit_stat[i].key);
++
++        if (!old) {
++            old = qatomic_cmpxchg(&exit_stat[i].key, 0, key);
++            old = old ? old : key;
++        }
++        if (old == key) {
++            qatomic_inc(&exit_stat[i].n);
++            return i;
++        }
++    }
++    return -1;
++}
++
++/* The guest runs again: note how long QEMU worked for the last exit. */
++static void whpx_exit_stats_done(AccelCPUState *vcpu)
++{
++    if (vcpu->stat_slot) {
++        qatomic_add(&exit_stat[vcpu->stat_slot - 1].ns,
++                    get_clock() - vcpu->stat_start);
++        vcpu->stat_slot = 0;
++    }
+ }
+ 
+ static void whpx_exit_stats(AccelCPUState *vcpu)
+@@ -4253,25 +4355,18 @@
+     case WHvRunVpExitReasonX64MsrAccess:
+         key = 2ull << 56 | x->MsrAccess.MsrNumber |
+               (uint64_t)x->MsrAccess.AccessInfo.IsWrite << 55;
++        if (x->MsrAccess.MsrNumber == 0xc0000110) {
++            /* one per interrupt: the entry tells which one */
++            exit_stat_slot(4ull << 56 | (uint32_t)x->VpContext.Rip);
++        }
+         break;
+     default:
+         key = 3ull << 56 | (uint32_t)x->ExitReason;
+         break;
+     }
+-    for (unsigned i = (key * 0x9e3779b97f4a7c15ull) >> 50, k = 0; k < 32u;
+-         k++, i = (i + 1) % EXIT_STAT_SLOTS) {
+-        uint64_t old = qatomic_read(&exit_stat[i].key);
+-
+-        if (!old) {
+-            old = qatomic_cmpxchg(&exit_stat[i].key, 0, key);
+-            old = old ? old : key;
+-        }
+-        if (old == key) {
+-            qatomic_inc(&exit_stat[i].n);
+-            break;
+-        }
+-    }
+     now = get_clock();
++    vcpu->stat_start = now;
++    vcpu->stat_slot = exit_stat_slot(key) + 1;
+     next = qatomic_read(&exit_stat_next);
+     if (now >= next && qatomic_cmpxchg(&exit_stat_next, next,
+                                        now + 5000000000ll) == next && next) {
+@@ -4643,6 +4738,7 @@
+ 
+         whpx_inject_exceptions(cpu);
+ 
++        whpx_exit_stats_done(vcpu);
+         whpx_guest_enter(vcpu);
+         hr = whp_dispatch.WHvRunVirtualProcessor(
+             whpx->partition, cpu->cpu_index,
+--- a/target/i386/whpx/whpx-apic.c
++++ b/target/i386/whpx/whpx-apic.c
+@@ -253,26 +253,18 @@
+ 
+     if (!dest_mode && dest == 0xff) {
+         /*
+-         * Physical destination 0xff is every CPU. WHvRequestInterrupt takes
+-         * the request and delivers it to none, so name them one by one.
++         * WHvRequestInterrupt takes physical destination 0xff and delivers it
++         * to no CPU. The 13.20 kernel gives this destination to some of its
++         * device interrupts (flash, eMMC, SBL, xHCI), each an ordinary
++         * interrupt with one handler. One for every CPU ran that handler 16
++         * times: 14000 interrupts per second for 900 USB events. The first
++         * CPU is always there, also before the others start and after they
++         * stop, and it gets the interrupts of the other devices too.
+          */
+-        CPUState *cs;
+-
+-        CPU_FOREACH(cs) {
+-            HRESULT one;
+-
+-            interrupt.Destination = X86_CPU(cs)->apic_id;
+-            one = whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
+-                                                   &interrupt,
+-                                                   sizeof(interrupt));
+-            if (FAILED(one)) {
+-                hr = one;
+-            }
+-        }
+-    } else {
+-        hr = whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
+-                                              &interrupt, sizeof(interrupt));
++        interrupt.Destination = X86_CPU(first_cpu)->apic_id;
+     }
++    hr = whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
++                                          &interrupt, sizeof(interrupt));
+     if (FAILED(hr)) {
+         fprintf(stderr, "whpx: injection failed, MSI (%llx, %x) delivery: %d, "
+                 "dest_mode: %d, trigger mode: %d, vector: %d, lost (%08lx)\n",
+@@ -313,6 +305,8 @@
+ 
+     memory_region_init_io(&s->io_memory, OBJECT(s), &whpx_apic_io_ops, s,
+                           "whpx-apic-msi", APIC_SPACE_SIZE);
++    /* whpx_send_msi() only calls the hypervisor: device threads need no BQL */
++    memory_region_enable_lockless_io(&s->io_memory);
+ 
+     msi_nonbroken = true;
+ }
+--- a/ui/console.c
++++ b/ui/console.c
+@@ -772,6 +772,8 @@
+     return 0;
+ }
+ 
++DisplayPresentStats dpy_present;
++
+ void dpy_gfx_update(QemuConsole *con, int x, int y, int w, int h)
+ {
+     DisplayState *s = con->ds;
+--- a/ui/sdl2-2d.c
++++ b/ui/sdl2-2d.c
+@@ -27,6 +27,7 @@
+ #include "ui/console.h"
+ #include "ui/input.h"
+ #include "ui/sdl2.h"
++#include "qemu/main-loop.h"
+ 
+ void sdl2_2d_update(DisplayChangeListener *dcl,
+                     int x, int y, int w, int h)
+@@ -35,6 +36,8 @@
+     DisplaySurface *surf = scon->surface;
+     SDL_Rect rect;
+     size_t surface_data_offset;
++    int64_t start = g_get_monotonic_time();
++    bool unlock = !dpy_present.hold && bql_locked();
+     assert(!scon->opengl);
+ 
+     if (!scon->texture) {
+@@ -48,12 +51,20 @@
+     rect.w = w;
+     rect.h = h;
+ 
++    if (unlock) {
++        bql_unlock();
++    }
+     SDL_UpdateTexture(scon->texture, &rect,
+                       surface_data(surf) + surface_data_offset,
+                       surface_stride(surf));
+     SDL_RenderClear(scon->real_renderer);
+     SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);
+     SDL_RenderPresent(scon->real_renderer);
++    if (unlock) {
++        bql_lock();
++    }
++    dpy_present.count++;
++    dpy_present.us += g_get_monotonic_time() - start;
+ }
+ 
+ void sdl2_2d_switch(DisplayChangeListener *dcl,

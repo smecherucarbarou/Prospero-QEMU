@@ -1,0 +1,50 @@
+target/i386: model AMD BAPM/CAC weight MSRs 0xc0011074-0xc0011077 and 0xc0011083 as RAZ/WI
+
+When launching a bigapp on 13.20, BAPM Param Set (K+0x9a9eeb..K+0x9a9f44)
+updates per-CPU AMD Zen2 power/CAC weight MSRs 0xc0011074, 0xc0011076,
+and 0xc0011077 across all cores. Without these in ps5lab-msr.c and the
+WHPX MSR intercept list, an Intel host injects #GP (Fatal trap 9) in
+kernel mode. Model them (and 0xc0011083) as RAZ/WI like IBS 0xc0011030-3a.
+
+diff --git a/target/i386/ps5lab-msr.c b/target/i386/ps5lab-msr.c
+--- a/target/i386/ps5lab-msr.c
++++ b/target/i386/ps5lab-msr.c
+@@ -75,6 +75,18 @@ X86MsrResult x86_ps5lab_rdmsr(X86CPU *cpu, uint32_t idx, uint64_t *val)
+         }
+         *val = 0;
+         return X86_MSR_OK;
++    case 0xc0011074 ... 0xc0011077:
++    case 0xc0011083:
++        /*
++         * AMD Zen2 BAPM/CAC weight & power telemetry MSRs. 13.20 BAPM
++         * Param Set (K+0x9a9eeb..K+0x9a9f44) updates 0xc0011074/76/77 on
++         * every CPU when switching to a bigapp. No power/BAPM model: RAZ/WI.
++         */
++        if (!cpu->ps5lab_sony_msr) {
++            return X86_MSR_NOT_MINE;
++        }
++        *val = 0;
++        return X86_MSR_OK;
+     case 0xc0010055:
+         /*
+          * Interrupt Pending / CMP-halt control (AMD family 10h BKDG
+@@ -171,6 +183,8 @@ X86MsrResult x86_ps5lab_wrmsr(X86CPU *cpu, uint32_t idx, uint64_t val)
+         }
+         return X86_MSR_OK;
+     case 0xc0011030 ... 0xc001103a: /* IBS (see x86_ps5lab_rdmsr) */
++    case 0xc0011074 ... 0xc0011077: /* BAPM/CAC weights (ditto) */
++    case 0xc0011083:                /* Zen2 power telemetry (ditto) */
+     case 0xc0010055:                /* Interrupt Pending (ditto) */
+         if (!cpu->ps5lab_sony_msr) {
+             return X86_MSR_NOT_MINE;
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -5441,6 +5441,7 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+             { 0xc000010f, 0xc0000117 }, { 0xc0010055, 0xc0010055 },
+             { 0xc0010064, 0xc001006b }, { 0xc0010114, 0xc0010114 },
+             { 0xc0010117, 0xc0010117 }, { 0xc0011030, 0xc001103a },
++            { 0xc0011074, 0xc0011077 }, { 0xc0011083, 0xc0011083 },
+             { 0xc00110ad, 0xc00110ad },
+             { 0x1, 0x1 }, { 0x52c, 0x52c }, { 0x539, 0x539 },
+             { 0x1107, 0x1107 }, { 0x110b, 0x110b },

@@ -1,0 +1,151 @@
+From: Prospero
+Subject: [PATCH] whpx: hold the guest and its clocks while the host is busy (x86_accel_freeze)
+
+The guest resets a GPU that is not idle within 50 ms. gpu_cp.c calls this when
+a backend call takes long, e.g. a first shader compilation by the host driver.
+
+--- a/include/system/whpx-common.h
++++ b/include/system/whpx-common.h
+@@ -12,6 +12,7 @@
+     unsigned hw_bp_gen;     /* debug-register slot table loaded (x86) */
+     bool pbp_step;          /* single-stepping over a physical breakpoint */
+     uint64_t pbp_step_gpa;
++    bool in_guest;          /* between whpx_guest_enter and _leave */
+     bool fast_reentry;      /* last exit touched no interrupt/APIC state */
+     /* Must be the last field as it may have a tail */
+     WHV_RUN_VP_EXIT_CONTEXT exit_ctx;
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -3171,5 +3171,11 @@
+ X86MsrResult x86_accel_wrmsr(X86CPU *cpu, uint32_t idx, uint64_t val);
+ /* Exit statistics of a hardware accelerator as JSON, or NULL (TCG). */
+ extern void (*x86_accel_stats)(GString *buf);
++/*
++ * Hold all vCPUs, the guest's time and the virtual clock, or let them go on,
++ * so that the guest does not notice a delay of the host. NULL with TCG. For
++ * one caller at a time, which needs no BQL. False if nothing was done.
++ */
++extern bool (*x86_accel_freeze)(bool on);
+ 
+ #endif /* I386_CPU_H */
+--- a/target/i386/ps5lab-msr.c
++++ b/target/i386/ps5lab-msr.c
+@@ -24,6 +24,7 @@
+ #include "hw/i386/apic.h"
+ 
+ void (*x86_accel_stats)(GString *buf);
++bool (*x86_accel_freeze)(bool on);
+ 
+ X86MsrResult x86_ps5lab_rdmsr(X86CPU *cpu, uint32_t idx, uint64_t *val)
+ {
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -19,6 +19,7 @@
+ #include "system/memory.h"
+ #include "system/whpx.h"
+ #include "system/cpus.h"
++#include "system/cpu-timers.h"
+ #include "system/hw_accel.h"
+ #include "system/runstate.h"
+ #include "qemu/main-loop.h"
+@@ -4450,6 +4451,79 @@
+     }
+ }
+ 
++/*
++ * x86_accel_freeze. A vCPU says that it runs guest code before it looks at
++ * `on`; the caller sets `on` before it looks at the vCPUs. So one of the two
++ * sees the other. vCPUs may hold or wait for the BQL meanwhile.
++ */
++static struct {
++    bool on;
++    bool ticks;                 /* the virtual clock was stopped here */
++    QemuEvent off;
++} whpx_freeze;
++
++static void whpx_guest_enter(AccelCPUState *vcpu)
++{
++    for (;;) {
++        qatomic_set(&vcpu->in_guest, true);
++        smp_mb();
++        if (likely(!qatomic_read(&whpx_freeze.on))) {
++            return;
++        }
++        qatomic_store_release(&vcpu->in_guest, false);
++        qemu_event_wait(&whpx_freeze.off);
++    }
++}
++
++static void whpx_guest_leave(AccelCPUState *vcpu)
++{
++    qatomic_store_release(&vcpu->in_guest, false);
++}
++
++static bool whpx_guest_freeze(bool on)
++{
++    int64_t end = g_get_monotonic_time() + 100000;
++    bool busy = true;
++    CPUState *cpu;
++
++    if (!on) {
++        if (whpx_freeze.ticks && runstate_is_running()) {
++            cpu_enable_ticks();
++        }
++        whpx_freeze.ticks = false;
++        qatomic_set(&whpx_freeze.on, false);
++        qemu_event_set(&whpx_freeze.off);
++        return true;
++    }
++    if (!whp_dispatch.WHvSuspendPartitionTime || !runstate_is_running()) {
++        return false;
++    }
++    qemu_event_reset(&whpx_freeze.off);
++    qatomic_set(&whpx_freeze.on, true);
++    smp_mb();
++    while (busy && g_get_monotonic_time() < end) {
++        busy = false;
++        CPU_FOREACH(cpu) {
++            if (cpu->accel && qatomic_load_acquire(&cpu->accel->in_guest)) {
++                whpx_vcpu_kick(cpu);
++                busy = true;
++            }
++        }
++        if (busy) {
++            g_usleep(50);
++        }
++    }
++    if (busy ||
++        FAILED(whp_dispatch.WHvSuspendPartitionTime(whpx_global.partition))) {
++        qatomic_set(&whpx_freeze.on, false);
++        qemu_event_set(&whpx_freeze.off);
++        return false;
++    }
++    cpu_disable_ticks();
++    whpx_freeze.ticks = true;
++    return true;
++}
++
+ int whpx_vcpu_run(CPUState *cpu)
+ {
+     HRESULT hr;
+@@ -4569,9 +4643,11 @@
+ 
+         whpx_inject_exceptions(cpu);
+ 
++        whpx_guest_enter(vcpu);
+         hr = whp_dispatch.WHvRunVirtualProcessor(
+             whpx->partition, cpu->cpu_index,
+             &vcpu->exit_ctx, sizeof(vcpu->exit_ctx));
++        whpx_guest_leave(vcpu);
+ 
+         if (FAILED(hr)) {
+             error_report("WHPX: Failed to exec a virtual processor,"
+@@ -5306,6 +5382,8 @@
+     }
+ 
+     x86_accel_stats = whpx_prospero_stats;
++    qemu_event_init(&whpx_freeze.off, true);
++    x86_accel_freeze = whpx_guest_freeze;
+     qemu_add_vm_change_state_handler(whpx_partition_time_state, NULL);
+ 
+     /*

@@ -1,0 +1,112 @@
+From: Prospero
+Subject: [PATCH] win32: guest RAM as adjacent allocations of 16 MiB
+
+VirtualQuery() walks the pages from an address to the end of its region: up to
+170 ms in one region of 16 GiB that is in use. A Vulkan driver asks twice for
+each piece of host memory it imports, so sharing a 4K target with the host GPU
+took 3 s (run 475) and the guest reset its GPU. In parts it takes 0.1 ms.
+
+--- a/util/oslib-win32.c
++++ b/util/oslib-win32.c
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/units.h"
+ #include <windows.h>
+ #include "qapi/error.h"
+ #include "qemu/main-loop.h"
+@@ -44,6 +45,63 @@
+     return system_info.dwAllocationGranularity;
+ }
+ 
++/*
++ * Guest RAM is made of adjacent allocations. VirtualQuery() walks every page
++ * from the address asked about to the end of its region: 170 ms with 16 GiB in
++ * use, and a GPU driver asks for each piece of host memory it is to share.
++ */
++#define RAM_PART (16 * MiB)
++
++#ifndef MEM_RESERVE_PLACEHOLDER
++#define MEM_RESERVE_PLACEHOLDER  0x00040000
++#define MEM_REPLACE_PLACEHOLDER  0x00004000
++#define MEM_PRESERVE_PLACEHOLDER 0x00000002
++#endif
++
++typedef PVOID (WINAPI *VirtualAlloc2Fn)(HANDLE, PVOID, SIZE_T, ULONG, ULONG,
++                                        void *, ULONG);
++
++static void ram_parts_free(char *ram, size_t size)
++{
++    size_t at;
++
++    /* The parts, or what is still a place for them. */
++    for (at = 0; at < size; at += RAM_PART) {
++        VirtualFree(ram + at, 0, MEM_RELEASE);
++    }
++}
++
++static void *ram_parts_alloc(size_t size)
++{
++    VirtualAlloc2Fn alloc2 = (VirtualAlloc2Fn)(void *)
++        GetProcAddress(GetModuleHandleA("kernelbase.dll"), "VirtualAlloc2");
++    char *ram;
++    size_t at;
++
++    if (!alloc2) {
++        return NULL;
++    }
++    ram = alloc2(NULL, NULL, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
++                 PAGE_NOACCESS, NULL, 0);
++    if (!ram) {
++        return NULL;
++    }
++    for (at = 0; at < size; at += RAM_PART) {
++        size_t part = MIN(size - at, RAM_PART);
++
++        if ((at + part < size &&
++             !VirtualFree(ram + at, part,
++                          MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) ||
++            !alloc2(NULL, ram + at, part,
++                    MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
++                    PAGE_READWRITE, NULL, 0)) {
++            ram_parts_free(ram, size);
++            return NULL;
++        }
++    }
++    return ram;
++}
++
+ void *qemu_anon_ram_alloc(size_t size, uint64_t *align, bool shared,
+                           bool noreserve)
+ {
+@@ -58,7 +116,11 @@
+         return NULL;
+     }
+ 
+-    ptr = VirtualAlloc(NULL, size, MEM_COMMIT, PAGE_READWRITE);
++    ptr = size > RAM_PART && QEMU_IS_ALIGNED(size, get_allocation_granularity())
++          ? ram_parts_alloc(size) : NULL;
++    if (!ptr) {
++        ptr = VirtualAlloc(NULL, size, MEM_COMMIT, PAGE_READWRITE);
++    }
+     trace_qemu_anon_ram_alloc(size, ptr);
+ 
+     if (ptr && align) {
+@@ -71,7 +133,15 @@
+ {
+     trace_qemu_anon_ram_free(ptr, size);
+     if (ptr) {
+-        VirtualFree(ptr, 0, MEM_RELEASE);
++        MEMORY_BASIC_INFORMATION info;
++
++        if (size > RAM_PART &&
++            VirtualQuery((char *)ptr + RAM_PART, &info, sizeof(info)) &&
++            info.AllocationBase != ptr) {
++            ram_parts_free(ptr, size);
++        } else {
++            VirtualFree(ptr, 0, MEM_RELEASE);
++        }
+     }
+ }
+ 

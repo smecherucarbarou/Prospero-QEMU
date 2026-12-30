@@ -1,0 +1,248 @@
+From: Prospero
+Subject: [PATCH] memory, whpx: guest RAM whose contents are elsewhere
+
+A device model may keep the newest contents of guest RAM in memory of its own,
+as the PS5's GPU does in that of the host GPU: RE3 stores 310 MB a frame that
+its CPU never reads, and the bus of the host moves 6.6 GB a second.
+
+Whoever uses such a page has it brought back first. vCPUs have no mapping for
+it (whpx_ram_take()), so an access is an exit that goes to prospero_ram_trap().
+The host's accesses pass prospero_ram_use(), and pointers that are kept, by
+address_space_map() or a MemoryRegionCache, are in a list: such memory is not
+to be taken away.
+
+--- a/accel/whpx/whpx-common.c
++++ b/accel/whpx/whpx-common.c
+@@ -312,6 +312,20 @@
+                DIV_ROUND_UP(size >> 12, 64) * 8));
+ }
+ 
++bool whpx_ram_take(uint64_t gpa, uint64_t size)
++{
++    return SUCCEEDED(whp_dispatch.WHvUnmapGpaRange(whpx_global.partition, gpa,
++                                                   size));
++}
++
++bool whpx_ram_give(void *host, uint64_t gpa, uint64_t size)
++{
++    return SUCCEEDED(whp_dispatch.WHvMapGpaRange(whpx_global.partition, host,
++        gpa, size, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite |
++        WHvMapGpaRangeFlagExecute |
++        (whpx_dirty_tracking() ? WHvMapGpaRangeFlagTrackDirtyPages : 0)));
++}
++
+ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
+ {
+     struct whpx_state *whpx = &whpx_global;
+@@ -324,6 +338,11 @@
+     HRESULT hr;
+     void *mem;
+ 
++    if (memory_region_is_ram(area)) {
++        /* Mapped as a whole: nothing of it may be away. */
++        prospero_ram_use(memory_region_get_ram_ptr(area) +
++                         section->offset_within_region, size, true);
++    }
+     if (!memory_region_is_ram(area)) {
+         if (writable) {
+             return;
+Only in a/include: exec
+--- a/include/system/memory.h
++++ b/include/system/memory.h
+@@ -2905,6 +2905,25 @@
+                                    MemoryRegion *mr);
+ void *qemu_map_ram_ptr(RAMBlock *ram_block, ram_addr_t addr);
+ 
++/*
++ * Guest RAM whose newest contents a device model still has elsewhere: this
++ * many pages. Whoever goes to RAM through a pointer calls prospero_ram_use()
++ * before; the functions of physmem.c do it by themselves.
++ */
++extern unsigned prospero_ram_away;
++extern void (*prospero_ram_need)(void *host, uint64_t size, bool write);
++/* Is any of it held by address_space_map() or a MemoryRegionCache? */
++bool prospero_ram_held(const void *host, uint64_t size);
++/* A vCPU ran into memory that is not mapped. True: it is there now. */
++extern bool (*prospero_ram_trap)(uint64_t gpa, bool write);
++
++static inline void prospero_ram_use(const void *host, uint64_t size, bool write)
++{
++    if (unlikely(qatomic_read(&prospero_ram_away))) {
++        prospero_ram_need((void *)host, size, write);
++    }
++}
++
+ int memory_access_size(MemoryRegion *mr, unsigned l, hwaddr addr);
+ bool prepare_mmio_access(MemoryRegion *mr);
+ 
+--- a/include/system/whpx.h
++++ b/include/system/whpx.h
+@@ -36,11 +36,21 @@
+  * writes made by QEMU itself. False when the range is not tracked.
+  */
+ bool whpx_query_dirty_bitmap(uint64_t gpa, uint64_t size, uint64_t *bitmap);
++/*
++ * Take guest RAM away from the vCPUs, or give it back. An access to it leaves
++ * the guest and goes to prospero_ram_trap(). What the hypervisor knew of
++ * writes to these pages is lost with either, and a query must not touch a page
++ * that is away.
++ */
++bool whpx_ram_take(uint64_t gpa, uint64_t size);
++bool whpx_ram_give(void *host, uint64_t gpa, uint64_t size);
+ #else /* !CONFIG_WHPX_IS_POSSIBLE */
+ #define whpx_enabled() 0
+ #define whpx_irqchip_in_kernel() (0)
+ #define whpx_dirty_tracking() (0)
+ #define whpx_query_dirty_bitmap(gpa, size, bitmap) (false)
++#define whpx_ram_take(gpa, size) (false)
++#define whpx_ram_give(host, gpa, size) (false)
+ #endif /* !CONFIG_WHPX_IS_POSSIBLE */
+ 
+ #endif /* QEMU_WHPX_H */
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -2702,6 +2702,75 @@
+ }
+ #endif /* !_WIN32 */
+ 
++unsigned prospero_ram_away;
++void (*prospero_ram_need)(void *host, uint64_t size, bool write);
++bool (*prospero_ram_trap)(uint64_t gpa, bool write);
++
++/* Pointers to guest RAM that are kept, for prospero_ram_held(). */
++static struct {
++    QemuSpin lock;
++    unsigned n, lost;                   /* lost: found no place */
++    struct {
++        uint8_t *host;
++        uint64_t size;
++    } e[256];
++} ram_holds;
++
++static void ram_hold(void *host, uint64_t size, bool write)
++{
++    if (!host) {
++        return;
++    }
++    qemu_spin_lock(&ram_holds.lock);
++    if (ram_holds.n < ARRAY_SIZE(ram_holds.e)) {
++        ram_holds.e[ram_holds.n].host = host;
++        ram_holds.e[ram_holds.n++].size = size;
++    } else {
++        ram_holds.lost++;
++    }
++    qemu_spin_unlock(&ram_holds.lock);
++    /* Whoever takes memory away looks at the list after that. */
++    smp_mb();
++    prospero_ram_use(host, size, write);
++}
++
++static void ram_unhold(void *host, uint64_t size)
++{
++    unsigned i, at = ARRAY_SIZE(ram_holds.e);
++
++    qemu_spin_lock(&ram_holds.lock);
++    for (i = 0; i < ram_holds.n; i++) {
++        /* Some give back less than they have got. */
++        if (ram_holds.e[i].host == host) {
++            at = i;
++            if (ram_holds.e[i].size == size) {
++                break;
++            }
++        }
++    }
++    if (at < ram_holds.n) {
++        ram_holds.e[at] = ram_holds.e[--ram_holds.n];
++    }
++    /* `lost` stays: nobody knows which one it was. */
++    qemu_spin_unlock(&ram_holds.lock);
++}
++
++bool prospero_ram_held(const void *host, uint64_t size)
++{
++    const uint8_t *lo = host, *hi = lo + size;
++    bool held;
++    unsigned i;
++
++    qemu_spin_lock(&ram_holds.lock);
++    held = ram_holds.lost != 0;
++    for (i = 0; i < ram_holds.n && !held; i++) {
++        held = ram_holds.e[i].host < hi &&
++               lo < ram_holds.e[i].host + ram_holds.e[i].size;
++    }
++    qemu_spin_unlock(&ram_holds.lock);
++    return held;
++}
++
+ /*
+  * Return a host pointer to guest's ram.
+  * For Xen, foreign mappings get created if they don't already exist.
+@@ -2753,6 +2822,10 @@
+                                     1, lock, is_write);
+     }
+ 
++    /* Without a size it is a small object, or the start of the block. */
++    prospero_ram_use(ramblock_ptr(block, addr),
++                     size ? len : MIN(4096, block->max_length - addr),
++                     is_write);
+     return ramblock_ptr(block, addr);
+ }
+ 
+@@ -3769,7 +3842,13 @@
+     *plen = flatview_extend_translation(fv, addr, len, mr, xlat,
+                                         l, is_write, attrs);
+     fuzz_dma_read_cb(addr, *plen, mr);
+-    return qemu_ram_ptr_length(mr->ram_block, xlat, plen, true, is_write);
++    {
++        void *ptr = qemu_ram_ptr_length(mr->ram_block, xlat, plen, true,
++                                        is_write);
++
++        ram_hold(ptr, *plen, is_write);
++        return ptr;
++    }
+ }
+ 
+ /* Unmaps a memory region previously mapped by address_space_map().
+@@ -3787,6 +3866,7 @@
+         if (is_write) {
+             invalidate_and_set_dirty(mr, addr1, access_len);
+         }
++        ram_unhold(buffer, len);
+         if (xen_map_cache_enabled()) {
+             xen_invalidate_map_cache_entry(buffer);
+         }
+@@ -3873,6 +3953,7 @@
+                                         MEMTXATTRS_UNSPECIFIED);
+         cache->ptr = qemu_ram_ptr_length(mr->ram_block, cache->xlat, &l, true,
+                                          is_write);
++        ram_hold(cache->ptr, l, is_write);
+     } else {
+         cache->ptr = NULL;
+     }
+@@ -3901,6 +3982,9 @@
+     if (xen_map_cache_enabled()) {
+         xen_invalidate_map_cache_entry(cache->ptr);
+     }
++    if (cache->ptr) {
++        ram_unhold(cache->ptr, cache->len);
++    }
+     memory_region_unref(cache->mrs.mr);
+     flatview_unref(cache->fv);
+     cache->mrs.mr = NULL;
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -4780,6 +4780,14 @@
+ 
+         switch (vcpu->exit_ctx.ExitReason) {
+         case WHvRunVpExitReasonMemoryAccess:
++            if (prospero_ram_trap &&
++                prospero_ram_trap(vcpu->exit_ctx.MemoryAccess.Gpa,
++                    vcpu->exit_ctx.MemoryAccess.AccessInfo.AccessType ==
++                    WHvMemoryAccessWrite)) {
++                ret = 0;
++                vcpu->fast_reentry = true;      /* the same instruction again */
++                break;
++            }
+             ret = whpx_handle_mmio(cpu, &vcpu->exit_ctx);
+             /* the local APIC page can change TPR/ISR state pre_run syncs */
+             vcpu->fast_reentry = !ret &&

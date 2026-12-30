@@ -14,7 +14,7 @@ prefix/REX/ModRM/SIB decoder (64-bit mode):
     MOVNTSD, with the TCG helper semantics (target/i386/ops_sse.h);
   - CLZERO (zeroes the 64-byte line at RAX);
   - MONITORX/MWAITX (no-ops, as allowed for MWAIT hints);
-  - RDPRU (ECX 0/1: MPERF/APERF read as the guest TSC, else 0).
+  - RDPRU (ECX 0/1: shared MPERF/APERF counters, else 0).
 "[WHPX-ZEN] emulated <name>" logs the first use of each encoding;
 accel-stats reports "zen_emulated" (it replaces "sha_emulated").
 
@@ -126,7 +126,7 @@ accel-stats reports "zen_emulated" (it replaces "sha_emulated").
          if (rm == 4) {
              unsigned sib, idx, base;
  
-@@ -3518,74 +3540,190 @@
+@@ -3518,74 +3540,206 @@
                  return false;
              }
              sib = b[i++];
@@ -221,7 +221,7 @@ accel-stats reports "zen_emulated" (it replaces "sha_emulated").
 + * Zen 2 instructions that Intel hosts lack, emulated on #UD so that the guest
 + * behaves as under TCG: SHA-NI (see whpx_sha_compute), SSE4a (EXTRQ, INSERTQ,
 + * MOVNTSS, MOVNTSD), CLZERO, MONITORX/MWAITX (no-ops, like MWAIT hints) and
-+ * RDPRU (MPERF/APERF from the guest TSC).  Returns a short name when the
++ * RDPRU (shared MPERF/APERF model).  Returns a short name when the
 + * instruction was emulated (env updated, vcpu dirty), NULL otherwise.
 + */
 +static const char *whpx_emulate_zen(CPUState *cpu, CPUX86State *env,
@@ -257,7 +257,23 @@ accel-stats reports "zen_emulated" (it replaces "sha_emulated").
 +            break;
 +        }
 +        case 0xfd: {                                        /* rdpru */
-+            uint64_t v = env->regs[R_ECX] <= 1 ? whpx_qemu_tsc(env) : 0;
++            uint32_t selector = env->regs[R_ECX];
++            uint64_t v = 0;
++
++            /* AMD APM vol. 3, RDPRU: ECX selects MPERF or APERF. */
++            if ((env->cr[4] & CR4_TSD_MASK) && (env->hflags & HF_CPL_MASK)) {
++                return NULL;
++            }
++            if (selector <= 1) {
++                X86MsrResult r = x86_ps5lab_rdmsr(X86_CPU(cpu),
++                                                  0xe7 + selector, &v);
++
++                if (r == X86_MSR_NOT_MINE) {
++                    v = whpx_qemu_tsc(env); /* Legacy model-off fallback. */
++                } else if (r != X86_MSR_OK) {
++                    return NULL;
++                }
++            }
 +
 +            env->regs[R_EAX] = (uint32_t)v;
 +            env->regs[R_EDX] = v >> 32;
@@ -353,7 +369,7 @@ accel-stats reports "zen_emulated" (it replaces "sha_emulated").
  }
  
  static int whpx_handle_ud(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *ctx)
-@@ -3596,6 +3734,8 @@
+@@ -3596,6 +3750,8 @@
      CPUX86State *env = &x86_cpu->env;
      uint8_t insn[16] = {};
      unsigned n = MIN(e->InstructionByteCount, sizeof(insn));
@@ -362,7 +378,7 @@ accel-stats reports "zen_emulated" (it replaces "sha_emulated").
  
      qatomic_inc(&whpx->stat_ud);
      whpx_get_registers(cpu, WHPX_LEVEL_FULL_STATE);
-@@ -3624,12 +3764,16 @@
+@@ -3624,12 +3780,16 @@
          }
      }
  
@@ -383,7 +399,7 @@ accel-stats reports "zen_emulated" (it replaces "sha_emulated").
          }
          return 0;
      }
-@@ -3729,7 +3873,7 @@
+@@ -3729,7 +3889,7 @@
          PRIu64 ",\"amd_emulated\":%" PRIu64 ",\"rdtsc\":%" PRIu64
          ",\"rdtsc_exit\":%s,\"gp\":%" PRIu64 ",\"msr_gp_fixed\":%" PRIu64
          ",\"mmio_simd\":%" PRIu64 ",\"mmio_gpr\":%" PRIu64
@@ -392,7 +408,7 @@ accel-stats reports "zen_emulated" (it replaces "sha_emulated").
          qatomic_read(&whpx->stat_cpuid), qatomic_read(&whpx->stat_msr),
          qatomic_read(&whpx->stat_msr_unhandled), qatomic_read(&whpx->stat_ud),
          qatomic_read(&whpx->stat_hypercall),
-@@ -3740,7 +3884,7 @@
+@@ -3740,7 +3900,7 @@
          qatomic_read(&whpx->stat_mmio_simd),
          qatomic_read(&whpx->stat_mmio_gpr),
          qatomic_read(&whpx->stat_mmio_mov),

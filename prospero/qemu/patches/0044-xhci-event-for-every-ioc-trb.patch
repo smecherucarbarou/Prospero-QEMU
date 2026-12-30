@@ -1,0 +1,17 @@
+diff -ru a/hw/usb/hcd-xhci.c b/hw/usb/hcd-xhci.c
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -1562,7 +1562,12 @@
+                 edtla = 0;
+             }
+             xhci_event(xhci, &event, TRB_INTR(*trb));
+-            reported = 1;
++            /*
++             * Every TRB with IOC completes with an event of its own; only a
++             * short packet ends the reports of a TD. The Prospero kernel sets
++             * IOC on each 64 KiB part of a TD and waits for the last event.
++             */
++            reported = shortpkt;
+             if (xfer->status != CC_SUCCESS) {
+                 return;
+             }
